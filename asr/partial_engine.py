@@ -900,6 +900,10 @@ class PartialEngine:
                 utterance.last_partial_voice_at = voice_snapshot
                 utterance.max_partial_ms = max(utterance.max_partial_ms, step.elapsed_ms)
                 if is_prompt_echo_hallucination(step.text, effective_cfg.system_prompt, utterance_seconds):
+                    # Critical: clear committed/tail tokens so a dropped prompt-echo partial
+                    # can never stay locked as the forced prefix of real speech that follows.
+                    session.reset()
+                    utterance.speculative_final = None
                     logger.warning("dropped prompt_echo partial u=%s audio_s=%.2f", utterance.utterance_id, utterance_seconds)
                     return
                 partial_text = utterance.transcript.update(step.text)
@@ -1144,6 +1148,8 @@ class PartialEngine:
             hypothesis
             and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds)
         )
+        if is_echo:
+            session.reset()
 
         # Refresh live partial text with the clean trimmed hypothesis so semantic endpointing sees closing punctuation.
         if hypothesis and not is_echo:
@@ -1214,12 +1220,12 @@ class PartialEngine:
         if speculative_hit:
             assert spec is not None
             cached_blocks = spec.cached_blocks
-            if utterance.streaming_session is not None:
-                utterance.streaming_session.reset()
             if spec.is_prompt_echo:
                 logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
                 if not utterance.transcript.committed:
                     self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
+                    if utterance.streaming_session is not None:
+                        utterance.streaming_session.reset()
                     return
                 hypothesis = ""
             else:
@@ -1242,13 +1248,13 @@ class PartialEngine:
                     hypothesis = generate_utterance_text(self._model, final_blocks, effective_cfg)
             else:
                 hypothesis = ""
-            if utterance.streaming_session is not None:
-                utterance.streaming_session.reset()
             if hypothesis and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds):
                 logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
                 hypothesis = ""
                 if not utterance.transcript.committed:
                     self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
+                    if utterance.streaming_session is not None:
+                        utterance.streaming_session.reset()
                     return
             final_text = utterance.transcript.finish(hypothesis)
             if final_text and not should_drop_final_text(final_text, cfg) and cfg.oral_polish_enabled:
@@ -1301,6 +1307,10 @@ class PartialEngine:
             self._callback.on_final(uid, final_text, utterance_started_at)
         else:
             self._callback.on_filtered(uid, "", "empty", utterance_started_at)
+
+        # Free MLX GPU block/KV buffers AFTER emitting on_final so mx.clear_cache() never adds 70-100ms tail latency.
+        if utterance.streaming_session is not None:
+            utterance.streaming_session.reset()
 
     def _final_audio_blocks(self, utterance: _UtteranceState) -> list[AudioBlock]:
         cfg = self._config

@@ -121,8 +121,21 @@ def is_prompt_echo_hallucination(text: str, system_prompt: str, audio_seconds: f
 
     compact_out = compact_text(norm_text)
     compact_prompt = compact_text(norm_prompt)
-    if audio_seconds <= 2.5 and len(compact_out) >= 10 and compact_out in compact_prompt:
+    if audio_seconds <= 3.5 and len(compact_out) >= 10 and compact_out in compact_prompt:
         return True
+    # Also catch near-verbatim echoes of the previous-final "前文：" slot during brief breath/noise.
+    if audio_seconds <= 3.5 and CONTEXT_PREFIX_MARKER in norm_prompt and len(compact_out) >= 12:
+        prev_body = compact_text(norm_prompt.rsplit(CONTEXT_PREFIX_MARKER, 1)[1])
+        if len(prev_body) >= 12 and (
+            compact_out[:12] in prev_body or compact_out[-12:] in prev_body
+        ):
+            overlap_hits = sum(
+                1 for i in range(0, len(compact_out) - 5, 6)
+                if compact_out[i : i + 6] in prev_body
+            )
+            total_chunks = max(1, len(range(0, len(compact_out) - 5, 6)))
+            if overlap_hits / float(total_chunks) >= 0.60:
+                return True
     return False
 
 
