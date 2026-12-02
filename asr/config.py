@@ -42,7 +42,7 @@ class AsrConfig:
     streaming_seal_min_seconds: float = 40.0  # 超长连续口述遇短停顿可安全封窗的起始时长
     streaming_max_audio_seconds: float = 48.0  # 单段原生流式音频上限（超限封窗并续写）
     speculative_final_prefetch_enabled: bool = True  # 静音等待期内提前推测运行 final + 顺稿，定稿瞬间零等待命中
-    speculative_prefetch_silence_seconds: float = 0.35  # 停嘴超过该时长即在后台预跑（略大于尾部保留静音 0.30s）
+    speculative_prefetch_silence_seconds: float = 0.32  # 停嘴超过该时长即在后台预跑（略大于尾部保留静音 0.30s）
 
     # --- VAD ---
     vad_rms_threshold: float = 0.0  # 0 表示启动时由噪声校准覆盖
@@ -56,9 +56,9 @@ class AsrConfig:
 
     # --- 语义标点双速断句（Semantic Endpointing）---
     semantic_endpointing_enabled: bool = True  # 完整句末走快通道，未闭合/思考停顿保持完整等待
-    semantic_fast_silence_ratio: float = 0.50  # 完整陈述句快通道比例（如 2.0s → 1.0s）
-    semantic_fast_question_ratio: float = 0.45  # 问句/感叹句快通道比例（如 2.0s → 0.9s）
-    semantic_fast_min_silence_seconds: float = 0.80  # 快通道静音下限，避开正常换气停顿
+    semantic_fast_silence_ratio: float = 0.43  # 完整陈述句快通道比例（1.5s → 0.65s，2.0s → 0.86s）
+    semantic_fast_question_ratio: float = 0.40  # 问句/感叹句快通道比例（1.5s → 0.65s，2.0s → 0.80s）
+    semantic_fast_min_silence_seconds: float = 0.65  # 快通道静音下限，刚好覆盖后台预跑且避开换气停顿
 
     # --- 噪声校准 ---
     noise_calibration_seconds: float = 3.0  # 启动时校准时长

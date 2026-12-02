@@ -297,6 +297,34 @@ def warm_up_asr_model(model, config: AsrConfig) -> dict[str, float]:
         captured_at=time.perf_counter(),
     )
 
+    from asr.streaming_decoder import Qwen3StreamingSession, supports_native_streaming
+
+    # Real Qwen3-ASR uses native streaming in production; a single native decode warms
+    # AudioEncoder, Layer 1 static system_prompt KV cache, and Decoder Metal kernels at once.
+    if config.native_streaming_enabled and supports_native_streaming(model):
+        stream_start = time.perf_counter()
+        session = Qwen3StreamingSession(model)
+        try:
+            session.decode([block], config, is_final=True)
+        finally:
+            session.reset()
+        stream_ms = (time.perf_counter() - stream_start) * 1000.0
+        return {
+            "stream_ms": stream_ms,
+            "generate_ms": 0.0,
+        }
+
+    # Models exposing _tokenizer + generate route stream_utterance_text straight to generate;
+    # run once instead of paying twice.
+    if hasattr(model, "_tokenizer") and hasattr(model, "generate"):
+        generate_start = time.perf_counter()
+        generate_utterance_text(model, [block], config)
+        generate_ms = (time.perf_counter() - generate_start) * 1000.0
+        return {
+            "stream_ms": 0.0,
+            "generate_ms": generate_ms,
+        }
+
     stream_start = time.perf_counter()
     stream_utterance_text(model, [block], config)
     stream_ms = (time.perf_counter() - stream_start) * 1000.0

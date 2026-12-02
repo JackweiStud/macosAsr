@@ -444,13 +444,13 @@ class PartialEngine:
                 except Exception:
                     self._warmed_up = False
                     logger.exception("ASR warmup failed; continuing without warmup")
+            if cfg.oral_polish_enabled:
+                self._polisher.preload_if_cached(cfg.oral_polish_model)
             self._model_loaded = True
             self._set_load_status("calibrating")
             self._calibrate_noise(cfg)
             self._set_load_status("ready")
             self._close_mic_stream()
-            if cfg.oral_polish_enabled:
-                self._polisher.preload_if_cached(cfg.oral_polish_model)
             while not self._stop_event.is_set():
                 self._drain_control_queue()
                 self._drain_audio_blocks()
@@ -624,18 +624,51 @@ class PartialEngine:
             self._calibrated = True
             return
 
-        logger.info("Calibrating noise for %.1fs — stay quiet", cfg.noise_calibration_seconds)
-        calibration_deadline = time.perf_counter() + cfg.noise_calibration_seconds
+        block_seconds = max(0.005, float(cfg.input_block_seconds))
+        target_blocks = max(1, int(round(cfg.noise_calibration_seconds / block_seconds)))
+        max_block_age = max(cfg.noise_calibration_seconds * 2.0, 6.0)
+
+        # Reuse fresh ambient blocks already captured while model load + warmup ran in parallel.
+        # Stale blocks from a long first-run download (or empty queue on manual recalibrate)
+        # are skipped so calibration always reflects current room acoustics.
+        now = time.perf_counter()
         calibration_rms: list[float] = []
-        while time.perf_counter() < calibration_deadline and not self._stop_event.is_set():
-            remaining = max(0.0, calibration_deadline - time.perf_counter())
-            timeout = min(0.1, remaining) if remaining > 0 else 0.1
+        while True:
             try:
-                block = self._audio_queue.get(timeout=timeout)
+                block = self._audio_queue.get_nowait()
             except queue.Empty:
-                continue
-            calibration_rms.append(audio_rms(block.samples))
-            self._pre_roll.append(block)
+                break
+            if now - block.captured_at <= max_block_age:
+                calibration_rms.append(audio_rms(block.samples))
+                self._pre_roll.append(block)
+
+        if len(calibration_rms) > target_blocks:
+            calibration_rms = calibration_rms[-target_blocks:]
+
+        buffered_seconds = len(calibration_rms) * block_seconds
+        remaining_seconds = max(0.0, cfg.noise_calibration_seconds - buffered_seconds)
+        wait_started_at = time.perf_counter()
+        if remaining_seconds > 0.0:
+            logger.info(
+                "Calibrating noise for %.2fs (reused %.2fs buffered) — stay quiet",
+                remaining_seconds,
+                buffered_seconds,
+            )
+            calibration_deadline = wait_started_at + remaining_seconds
+            while (
+                len(calibration_rms) < target_blocks
+                and time.perf_counter() < calibration_deadline
+                and not self._stop_event.is_set()
+            ):
+                remaining = max(0.0, calibration_deadline - time.perf_counter())
+                timeout = min(0.1, remaining) if remaining > 0 else 0.1
+                try:
+                    block = self._audio_queue.get(timeout=timeout)
+                except queue.Empty:
+                    continue
+                calibration_rms.append(audio_rms(block.samples))
+                self._pre_roll.append(block)
+        waited_seconds = time.perf_counter() - wait_started_at
 
         # Use 60th percentile rather than 90th so a brief click or cough during
         # the 3s startup calibration cannot inflate the threshold 3x.
@@ -644,9 +677,12 @@ class PartialEngine:
         self._set_threshold(cfg, measured)
         self._calibrated = True
         logger.info(
-            "VAD threshold=%.3f noise_floor=%.4f",
+            "VAD threshold=%.3f noise_floor=%.4f samples=%d buffered_s=%.2f waited_s=%.2f",
             self._active_threshold,
             self._measured_noise_floor,
+            len(calibration_rms),
+            buffered_seconds,
+            waited_seconds,
         )
 
     def _set_threshold(self, cfg: AsrConfig, measured_noise_floor: float) -> None:
@@ -1111,7 +1147,7 @@ class PartialEngine:
         if max(utterance.audio_seconds, utterance_seconds) < cfg.vad_min_utterance_seconds:
             return False
         min_silence = max(
-            cfg.final_trailing_silence_keep_seconds + 0.04,
+            cfg.final_trailing_silence_keep_seconds + 0.02,
             cfg.speculative_prefetch_silence_seconds,
         )
         if utterance.silence_run_seconds < min_silence - 1e-9:

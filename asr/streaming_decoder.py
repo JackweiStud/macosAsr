@@ -83,10 +83,23 @@ def _project_asr_logits(inner: Any, hidden: Any) -> Any:
     return inner.model.embed_tokens.as_linear(hidden)
 
 
-def _snapshot_kv_cache(cache: list[Any]) -> list[tuple[Any, Any]]:
+def _snapshot_kv_cache(
+    cache: list[Any],
+    *,
+    limit_len: int | None = None,
+) -> list[tuple[Any, Any]]:
     import mlx.core as mx
 
-    states = [(mx.array(k), mx.array(v)) for k, v in (layer.state for layer in cache)]
+    states: list[tuple[Any, Any]] = []
+    for layer in cache:
+        k, v = layer.state
+        if limit_len is not None:
+            k = mx.contiguous(k[..., :limit_len, :])
+            v = mx.contiguous(v[..., :limit_len, :])
+        else:
+            k = mx.array(k)
+            v = mx.array(v)
+        states.append((k, v))
     mx.eval([arr for pair in states for arr in pair])
     return states
 
@@ -424,38 +437,6 @@ class Qwen3StreamingSession:
             except Exception:
                 pass
 
-    def _sync_frozen_decoder_kv(
-        self,
-        prompt_entry: _PromptKVEntry,
-        frozen_block_limit: int,
-    ) -> tuple[list[tuple[Any, Any]], int]:
-        """Extend the session's frozen Decoder KV states through all contiguous cached 8s audio blocks."""
-        import mlx.core as mx
-
-        if self._frozen_prompt_key != prompt_entry.key or self._frozen_kv_states is None:
-            self._frozen_prompt_key = prompt_entry.key
-            self._frozen_kv_states = prompt_entry.prefix_kv_states
-            self._frozen_audio_block_count = 0
-
-        # Advance contiguous frozen 8s audio blocks (0, 1, ..., frozen_block_limit - 1).
-        if frozen_block_limit > self._frozen_audio_block_count:
-            new_blocks = []
-            next_idx = self._frozen_audio_block_count
-            while next_idx < frozen_block_limit and next_idx in self._cached_blocks:
-                new_blocks.append(self._cached_blocks[next_idx])
-                next_idx += 1
-            if new_blocks:
-                dtype = prompt_entry.suffix_embeds.dtype
-                cat_audio = (new_blocks[0] if len(new_blocks) == 1 else mx.concatenate(new_blocks, axis=0)).astype(
-                    dtype
-                )
-                cache = _clone_kv_cache(self._inner, self._frozen_kv_states)
-                self._inner.model(inputs_embeds=cat_audio[None, :, :], cache=cache)
-                self._frozen_kv_states = _snapshot_kv_cache(cache)
-                self._frozen_audio_block_count = next_idx
-
-        return self._frozen_kv_states, self._frozen_audio_block_count
-
     def decode(
         self,
         blocks: list[AudioBlock],
@@ -570,9 +551,7 @@ class Qwen3StreamingSession:
         if prompt_entry is not None:
             # Never exceed available blocks for frozen KV cache (e.g. if final trim shrank num_blocks).
             safe_frozen_limit = min(contiguous_frozen_blocks, max(0, num_blocks - 1))
-            if mutate_session and safe_frozen_limit > self._frozen_audio_block_count:
-                frozen_states, kv_covered_blocks = self._sync_frozen_decoder_kv(prompt_entry, safe_frozen_limit)
-            elif (
+            if (
                 self._frozen_prompt_key == prompt_entry.key
                 and self._frozen_kv_states is not None
                 and self._frozen_audio_block_count <= safe_frozen_limit
@@ -582,6 +561,24 @@ class Qwen3StreamingSession:
             else:
                 frozen_states = prompt_entry.prefix_kv_states
                 kv_covered_blocks = 0
+
+            # Single-pass causal KV freeze: when new 8s audio blocks just became frozen,
+            # avoid running an extra inner.model() forward pass just to freeze their KV.
+            # Because decoder attention is strictly causal, those exact KV positions can be
+            # sliced straight out of this partial's single forward pass after decoding.
+            freeze_end_offset: int | None = None
+            if (
+                mutate_session
+                and not is_final
+                and safe_frozen_limit > kv_covered_blocks
+                and frozen_states
+            ):
+                base_kv_len = int(frozen_states[0][0].shape[2])
+                newly_frozen_tokens = sum(
+                    int(audio_parts[idx].shape[0]) for idx in range(kv_covered_blocks, safe_frozen_limit)
+                )
+                if newly_frozen_tokens > 0:
+                    freeze_end_offset = base_kv_len + newly_frozen_tokens
 
             embed_dtype = prompt_entry.suffix_embeds.dtype
             tail_parts: list[Any] = [part.astype(embed_dtype) for part in audio_parts[kv_covered_blocks:]]
@@ -630,6 +627,13 @@ class Qwen3StreamingSession:
                 if next_tok in _EOS_TOKEN_IDS:
                     break
                 generated.append(next_tok)
+
+            if freeze_end_offset is not None and all(
+                int(layer.state[0].shape[2]) >= freeze_end_offset for layer in cache
+            ):
+                self._frozen_prompt_key = prompt_entry.key
+                self._frozen_kv_states = _snapshot_kv_cache(cache, limit_len=freeze_end_offset)
+                self._frozen_audio_block_count = safe_frozen_limit
         else:
             # Fallback path for mock models in unit tests without make_cache()/model.
             from mlx_lm.generate import generate_step

@@ -321,5 +321,233 @@ class Tier1SwiftOptimizationGuardrails(unittest.TestCase):
         self.assertIn("IsSecureEventInputEnabled()", injector)
 
 
+class PlanASweetSpotPolishTests(unittest.TestCase):
+    def test_single_pass_8s_boundary_kv_freeze_avoids_double_forward(self) -> None:
+        import types
+        import mlx.core as mx
+        from mlx_lm.models.cache import KVCache
+        from asr.streaming_decoder import Qwen3StreamingSession, _PROMPT_KV_CACHE
+
+        class _FakeTok:
+            def encode(self, text: str) -> list[int]:
+                return [1, 2] if "system" in text else [3, 4]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return "".join("好" for _ in ids)
+
+        class _FakeEmbeds:
+            def __call__(self, ids: mx.array) -> mx.array:
+                # Shape: (batch, seq, dim=4)
+                return mx.ones((ids.shape[0], ids.shape[1], 4), dtype=mx.float32)
+
+        class _FakeBackbone:
+            def __init__(self) -> None:
+                self.embed_tokens = _FakeEmbeds()
+                self.forward_seq_lens: list[int] = []
+
+            def __call__(self, *, inputs_embeds: mx.array, cache: list[KVCache]) -> mx.array:
+                seq_len = int(inputs_embeds.shape[1])
+                self.forward_seq_lens.append(seq_len)
+                k = mx.ones((1, 1, seq_len, 4), dtype=mx.float32) * float(len(self.forward_seq_lens))
+                v = mx.ones((1, 1, seq_len, 4), dtype=mx.float32)
+                cache[0].update_and_fetch(k, v)
+                return inputs_embeds
+
+        class _FakeLMHead:
+            def __call__(self, hidden: mx.array) -> mx.array:
+                # Always predict EOS (151645) immediately so each decode step has 0 autoregressive loops.
+                b, s, _ = hidden.shape
+                logits = mx.zeros((b, s, 151646), dtype=mx.float32)
+                eos_col = mx.ones((b, s, 1), dtype=mx.float32) * 10.0
+                return mx.concatenate([logits[:, :, :151645], eos_col], axis=-1)
+
+        class _FakeFE:
+            n_fft = 400
+            hop_length = 160
+            mel_filters = np.ones((201, 128), dtype=np.float32)
+
+        class _FakeInner:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(
+                    audio_config=types.SimpleNamespace(n_window_infer=100),
+                    audio_token_id=151676,
+                    support_languages=["Chinese"],
+                )
+                self._feature_extractor = _FakeFE()
+                self._tokenizer = _FakeTok()
+                self.model = _FakeBackbone()
+                self.lm_head = _FakeLMHead()
+
+            def make_cache(self) -> list[KVCache]:
+                return [KVCache()]
+
+            def get_audio_features(self, sub_mel: mx.array, _mask) -> mx.array:
+                # 1 audio token per 10 mel frames.
+                n_tokens = max(1, int(sub_mel.shape[2]) // 10)
+                return mx.ones((n_tokens, 4), dtype=mx.float32)
+
+            def _build_prompt(self, *_args, **_kwargs):
+                raise AssertionError("fast 3-layer KV path should not fall back to _build_prompt")
+
+        inner = _FakeInner()
+        _PROMPT_KV_CACHE.pop(id(inner), None)
+        try:
+            sess = Qwen3StreamingSession(inner)
+            cfg = AsrConfig(stream_min_chunk_duration=0.0, streaming_unfixed_chunks=10)
+
+            # Step 1: 110 frames (>= block_frames=100 + edge margin 4) -> block 0 (10 audio tokens)
+            # freezes right here and block 1 (1 audio token) is the active tail.
+            blocks_step1 = [AudioBlock(np.zeros(160 * 110, dtype=np.float32), captured_at=0.0)]
+            sess.decode(blocks_step1, cfg, is_final=False)
+            # Forward #1 builds Layer 1 prompt KV (len=2); Forward #2 is the SINGLE partial pass
+            # (10 frozen audio + 1 tail audio + 2 suffix = 13). NO extra freeze forward pass!
+            self.assertEqual(inner.model.forward_seq_lens, [2, 13])
+            self.assertEqual(sess._frozen_audio_block_count, 1)
+            self.assertIsNotNone(sess._frozen_kv_states)
+            self.assertEqual(int(sess._frozen_kv_states[0][0].shape[2]), 2 + 10)
+
+            # Step 2: 140 frames -> block 0 is skipped from delta_embeds (only 4 tail audio + 2 suffix = 6)!
+            blocks_step2 = [AudioBlock(np.zeros(160 * 140, dtype=np.float32), captured_at=0.0)]
+            sess.decode(blocks_step2, cfg, is_final=False)
+            self.assertEqual(inner.model.forward_seq_lens, [2, 13, 6])
+        finally:
+            _PROMPT_KV_CACHE.pop(id(inner), None)
+
+    def test_parallel_noise_calibration_reuses_fresh_buffered_blocks_and_skips_stale_blocks(self) -> None:
+        import time
+
+        class _CB:
+            def on_partial(self, _u, _t, _s): pass
+            def on_final(self, _u, _t, _s): pass
+            def on_filtered(self, _u, _t, _r, _s): pass
+            def on_warning(self, _m, _c): pass
+            def on_error(self, m): raise AssertionError(m)
+
+        # Case 1: 3.0s of fresh ambient audio already buffered during model load -> instant calibration.
+        cfg = AsrConfig(
+            sample_rate=16_000,
+            input_block_seconds=0.02,
+            noise_calibration_seconds=3.0,
+            noise_multiplier=3.0,
+            noise_margin=0.003,
+        )
+        engine = PartialEngine(cfg, _CB())
+        engine._configure_pre_roll()
+        now = time.perf_counter()
+        for i in range(150):
+            engine._audio_queue.put_nowait(
+                AudioBlock(np.full(320, 0.004, dtype=np.float32), captured_at=now - (150 - i) * 0.02)
+            )
+        t0 = time.perf_counter()
+        engine._calibrate_noise(cfg)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.25)
+        self.assertTrue(engine.calibrated)
+        self.assertAlmostEqual(engine.noise_floor, 0.004, places=5)
+        self.assertAlmostEqual(engine.active_threshold, 0.004 * 3.0 + 0.003, places=5)
+
+        # Case 2: stale loud blocks from a long download (> 6s old) must be ignored.
+        cfg_short = AsrConfig(
+            sample_rate=16_000,
+            input_block_seconds=0.02,
+            noise_calibration_seconds=0.06,
+            noise_multiplier=3.0,
+            noise_margin=0.003,
+        )
+        engine2 = PartialEngine(cfg_short, _CB())
+        engine2._configure_pre_roll()
+        now2 = time.perf_counter()
+        for _ in range(10):
+            engine2._audio_queue.put_nowait(
+                AudioBlock(np.full(320, 0.5, dtype=np.float32), captured_at=now2 - 20.0)
+            )
+        for i in range(3):
+            engine2._audio_queue.put_nowait(
+                AudioBlock(np.full(320, 0.002, dtype=np.float32), captured_at=now2 - (3 - i) * 0.02)
+            )
+        engine2._calibrate_noise(cfg_short)
+        self.assertAlmostEqual(engine2.noise_floor, 0.002, places=5)
+
+    def test_warm_up_asr_model_uses_single_native_streaming_pass_for_qwen3(self) -> None:
+        import types
+        from asr.asr_core import warm_up_asr_model
+
+        class _NativeStub:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(
+                    audio_config=types.SimpleNamespace(n_window_infer=800),
+                )
+                self._feature_extractor = object()
+                self._tokenizer = object()
+
+            def get_audio_features(self, *_a, **_kw):
+                raise AssertionError("stubbed session should handle decode")
+
+            def _build_prompt(self, *_a, **_kw):
+                raise AssertionError("stubbed session should handle decode")
+
+            def stream_transcribe(self, *_a, **_kw):
+                raise AssertionError("native warmup must not call legacy stream_transcribe")
+
+            def generate(self, *_a, **_kw):
+                raise AssertionError("native warmup must not call legacy generate")
+
+        calls: list[tuple[bool, int]] = []
+        resets: list[bool] = []
+
+        class _StubSess:
+            def __init__(self, _model) -> None:
+                pass
+
+            def decode(self, blocks, _cfg, *, is_final: bool = False):
+                calls.append((is_final, len(blocks)))
+                return StreamingStepResult("", 0, 0, 0, 1, 12.0)
+
+            def reset(self) -> None:
+                resets.append(True)
+
+        with patch("asr.streaming_decoder.Qwen3StreamingSession", _StubSess):
+            stats = warm_up_asr_model(_NativeStub(), AsrConfig(native_streaming_enabled=True))
+
+        self.assertEqual(calls, [(True, 1)])
+        self.assertEqual(resets, [True])
+        self.assertGreaterEqual(stats["stream_ms"], 0.0)
+        self.assertEqual(stats["generate_ms"], 0.0)
+
+    def test_default_closed_sentence_endpointing_hits_065s_sweet_spot(self) -> None:
+        from asr.endpointing import compute_end_silence_threshold
+
+        cfg = AsrConfig()
+        self.assertAlmostEqual(cfg.speculative_prefetch_silence_seconds, 0.32)
+        self.assertAlmostEqual(cfg.semantic_fast_min_silence_seconds, 0.65)
+
+        dec = compute_end_silence_threshold(
+            cfg.vad_end_silence_seconds,
+            "今天把性能优化全都做完了。",
+            partial_fresh=True,
+            config=cfg,
+        )
+        self.assertEqual(dec.mode, "fast_close")
+        self.assertAlmostEqual(dec.threshold_seconds, 0.65)
+
+        q = compute_end_silence_threshold(
+            cfg.vad_end_silence_seconds,
+            "这次优化提速明显吗？",
+            partial_fresh=True,
+            config=cfg,
+        )
+        self.assertEqual(q.mode, "fast_question")
+        self.assertAlmostEqual(q.threshold_seconds, 0.65)
+
+        dangling = compute_end_silence_threshold(
+            cfg.vad_end_silence_seconds,
+            "今天把性能优化做完以后，然后。",
+            partial_fresh=True,
+            config=cfg,
+        )
+        self.assertEqual(dangling.mode, "full_wait")
+        self.assertAlmostEqual(dangling.threshold_seconds, 1.50)
+
+
 if __name__ == "__main__":
     unittest.main()
