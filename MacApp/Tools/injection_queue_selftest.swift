@@ -28,7 +28,8 @@ struct InjectionQueueSelfTest {
         testPreviousSessionCannotChangeCurrentSession()
         testClickCancelsInFlightCharactersAndQueuedWork()
         testMismatchedStopAlwaysCompletesBarrier()
-        print("PASS: injection queue ordering and send-residual regression self-test (9 cases)")
+        testTextInjectorUTF16Chunking()
+        print("PASS: injection queue ordering, UTF-16 chunking, and send-residual regression self-test (10 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -206,5 +207,19 @@ struct InjectionQueueSelfTest {
         gate.release()
         check(completedWhilePaused, "user interruption waited for blocked keyboard injection")
         check(session.get() == "session-a", "interruption did not return the affected session")
+    }
+
+    private static func testTextInjectorUTF16Chunking() {
+        let sample = "我们今天把 Git Commit 和 PostgreSQL 配置核对清楚🚀！\n第二行测试"
+        let chunks = TextInjector.chunkUTF16(sample, maxCodeUnits: 16)
+        check(chunks.count < sample.count / 3, "expected chunked batching to collapse HID events, got \(chunks.count)")
+        for chunk in chunks {
+            check(chunk.count <= 16, "chunk exceeded 16 UTF-16 code units: \(chunk.count)")
+        }
+        let reconstructed = chunks.map { String(utf16CodeUnits: $0, count: $0.count) }.joined()
+        check(reconstructed == sample, "chunked UTF-16 roundtrip mismatch: \(reconstructed)")
+        // Newline must remain isolated in its own chunk so editors handle line breaks reliably.
+        let newlineChunks = chunks.filter { $0 == Array("\n".utf16) }
+        check(newlineChunks.count == 1, "expected isolated newline chunk, got \(newlineChunks.count)")
     }
 }

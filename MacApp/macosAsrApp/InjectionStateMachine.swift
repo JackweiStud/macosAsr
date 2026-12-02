@@ -156,11 +156,13 @@ final class InjectionStateMachine {
     private func applyText(_ text: String, utterance: DictationUtterance, token: UInt64) -> Bool {
         guard isCurrent(utterance, token: token) else { return false }
         if pendingUtterance != utterance { clearPending() }
-        let (backspaceCount, suffix) = diff(old: pendingText, new: text)
+        let (removedSuffix, suffix) = diff(old: pendingText, new: text)
         let shouldContinue = { self.isCurrent(utterance, token: token) }
-        guard injector.backspace(count: backspaceCount, shouldContinue: shouldContinue),
-              injector.typeText(suffix, shouldContinue: shouldContinue)
-        else {
+        guard injector.replaceSuffix(
+            removedSuffix: removedSuffix,
+            insertText: suffix,
+            shouldContinue: shouldContinue
+        ) else {
             clearPending()
             return false
         }
@@ -185,7 +187,7 @@ final class InjectionStateMachine {
         pendingUtterance = nil
     }
 
-    private func diff(old: String, new: String) -> (Int, String) {
+    private func diff(old: String, new: String) -> (String, String) {
         let oldChars = Array(old)
         let newChars = Array(new)
         var commonLen = 0
@@ -194,6 +196,6 @@ final class InjectionStateMachine {
         {
             commonLen += 1
         }
-        return (oldChars.count - commonLen, String(newChars[commonLen...]))
+        return (String(oldChars[commonLen...]), String(newChars[commonLen...]))
     }
 }

@@ -1,13 +1,17 @@
-"""Native MLX streaming decoder for Qwen3-ASR.
+"""Native MLX streaming decoder for Qwen3-ASR (Tier 2 optimized).
 
-Exploits two architectural properties of Qwen3-ASR:
+Exploits four architectural properties of Qwen3-ASR:
 1. AudioEncoder applies block-diagonal self-attention in disjoint windows of
    ``n_window_infer`` mel frames (800 frames = 8.0s). Completed 8s blocks
    produce invariant embeddings and are cached across partials.
-2. The text decoder accepts an assistant prefix right after ``<asr_text>``.
-   Advancing a monotonic ``committed_token_ids`` prefix while keeping the last
-   ``unfixed_tokens`` revisable eliminates audio-cut stitching and turns long
-   utterance partials into fast parallel prefill + short tail decode.
+2. Incremental Whisper STFT/Mel computes only newly captured audio frames
+   while preserving exact global log-mel max normalization.
+3. Three-layer Decoder Prefix KV Cache freezes both the static system prompt
+   (hotwords/context) and completed 8s audio block KV states across ticks,
+   eliminating redundant prefill and CPU-GPU index syncs.
+4. Monotonic Assistant Prefix Rollback + 1-Pass Partial-Draft Speculative
+   Verification verifies the previous partial's unfixed tail in a single
+   forward pass on ``final`` (mathematically bit-exact to greedy decode).
 """
 
 from __future__ import annotations
@@ -20,9 +24,14 @@ import numpy as np
 
 from asr.asr_core import AudioBlock, normalize_text
 from asr.config import AsrConfig
+from asr.oral_polisher import verify_speculative_step
 
-_EOS_TOKEN_IDS = (151645, 151643)
+_EOS_TOKEN_IDS = {151645, 151643}
 _STFT_EDGE_MARGIN_FRAMES = 4
+_WHISPER_N_FFT = 400
+_WHISPER_HOP = 160
+_WHISPER_PAD = _WHISPER_N_FFT // 2
+_HANN_WINDOW = np.hanning(_WHISPER_N_FFT + 1)[:-1].astype(np.float32)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -33,6 +42,20 @@ class StreamingStepResult:
     cached_blocks: int
     encoded_blocks: int
     elapsed_ms: float
+    speculative_verified: int = 0
+
+
+@dataclasses.dataclass
+class _PromptKVEntry:
+    key: tuple[int, str | None, str]
+    prefix_ids: list[int]
+    suffix_ids: list[int]
+    suffix_embeds: Any
+    prefix_kv_states: list[tuple[Any, Any]]
+
+
+# Module-level single-entry cache for the active model's static system-prompt KV states.
+_PROMPT_KV_CACHE: dict[int, _PromptKVEntry] = {}
 
 
 def _unwrap_qwen3_model(model: Any) -> Any | None:
@@ -51,6 +74,224 @@ def _unwrap_qwen3_model(model: Any) -> Any | None:
 def supports_native_streaming(model: Any) -> bool:
     """Return True when model exposes the MLX Qwen3-ASR internals for block-cached streaming."""
     return _unwrap_qwen3_model(model) is not None
+
+
+def _project_asr_logits(inner: Any, hidden: Any) -> Any:
+    lm_head = getattr(inner, "lm_head", None)
+    if lm_head is not None:
+        return lm_head(hidden)
+    return inner.model.embed_tokens.as_linear(hidden)
+
+
+def _snapshot_kv_cache(cache: list[Any]) -> list[tuple[Any, Any]]:
+    import mlx.core as mx
+
+    states = [(mx.array(k), mx.array(v)) for k, v in (layer.state for layer in cache)]
+    mx.eval([arr for pair in states for arr in pair])
+    return states
+
+
+def _clone_kv_cache(inner: Any, states: list[tuple[Any, Any]]) -> list[Any]:
+    import mlx.core as mx
+
+    cloned = inner.make_cache()
+    for dst, (k, v) in zip(cloned, states):
+        dst.state = (mx.array(k), mx.array(v))
+    return cloned
+
+
+def _build_prompt_parts(
+    inner: Any,
+    language: str | None,
+    system_prompt: str | None,
+) -> tuple[list[int], list[int]]:
+    system_content = f"{system_prompt}\n" if system_prompt else ""
+    if language is not None:
+        supported = inner.config.support_languages or []
+        supported_lower = {lang.lower(): lang for lang in supported}
+        lang_name = supported_lower.get(language.lower(), language)
+        assistant_prefix = f"language {lang_name}<asr_text>"
+    else:
+        assistant_prefix = ""
+
+    prefix_str = f"<|im_start|>system\n{system_content}<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+    suffix_str = f"<|audio_end|><|im_end|>\n<|im_start|>assistant\n{assistant_prefix}"
+    prefix_ids = [int(t) for t in inner._tokenizer.encode(prefix_str)]
+    suffix_ids = [int(t) for t in inner._tokenizer.encode(suffix_str)]
+    return prefix_ids, suffix_ids
+
+
+def _get_or_build_prompt_kv(
+    inner: Any,
+    language: str | None,
+    system_prompt: str | None,
+) -> _PromptKVEntry | None:
+    """Cache Layer 1 Decoder KV states for the static system prompt across ticks/utterances."""
+    if not hasattr(inner, "make_cache") or not hasattr(inner, "model"):
+        return None
+    import mlx.core as mx
+
+    model_key = id(inner)
+    norm_sys = system_prompt or ""
+    entry_key = (model_key, language, norm_sys)
+    cached = _PROMPT_KV_CACHE.get(model_key)
+    if cached is not None and cached.key == entry_key:
+        return cached
+
+    prefix_ids, suffix_ids = _build_prompt_parts(inner, language, system_prompt)
+    if not prefix_ids or not suffix_ids:
+        return None
+
+    prefix_arr = mx.array([prefix_ids], dtype=mx.int32)
+    prefix_embeds = inner.model.embed_tokens(prefix_arr)
+    suffix_arr = mx.array([suffix_ids], dtype=mx.int32)
+    suffix_embeds = inner.model.embed_tokens(suffix_arr)[0]
+
+    base_cache = inner.make_cache()
+    inner.model(inputs_embeds=prefix_embeds, cache=base_cache)
+    prefix_states = _snapshot_kv_cache(base_cache)
+    mx.eval(suffix_embeds)
+
+    entry = _PromptKVEntry(
+        key=entry_key,
+        prefix_ids=prefix_ids,
+        suffix_ids=suffix_ids,
+        suffix_embeds=suffix_embeds,
+        prefix_kv_states=prefix_states,
+    )
+    _PROMPT_KV_CACHE[model_key] = entry
+    return entry
+
+
+class _IncrementalWhisperMel:
+    """Incrementally computes Whisper raw log10 mel frames without re-running STFT on old audio."""
+
+    def __init__(self, mel_filters: np.ndarray) -> None:
+        self._mel_filters = np.asarray(mel_filters, dtype=np.float32)  # (201, 128)
+        self._raw_log_mel: np.ndarray | None = None  # (128, n_frames)
+        self._first_block_id: int | None = None
+        self._wave_len: int = 0
+        self._wave_buf: np.ndarray | None = None
+        self._block_count: int = 0
+
+    def reset(self) -> None:
+        self._raw_log_mel = None
+        self._first_block_id = None
+        self._wave_len = 0
+        self._wave_buf = None
+        self._block_count = 0
+
+    def compute_slice_and_total(
+        self,
+        blocks: list[AudioBlock],
+        min_samples: int,
+    ) -> tuple[np.ndarray, float, int]:
+        """Return ``(raw_log_mel_2d, global_max, total_frames)`` for the current utterance blocks."""
+        first_id = id(blocks[0])
+        # Build or incrementally extend wave buffer.
+        if (
+            self._wave_buf is not None
+            and self._first_block_id == first_id
+            and len(blocks) >= self._block_count
+            and self._block_count > 0
+        ):
+            if len(blocks) > self._block_count:
+                new_samples = np.concatenate([b.samples for b in blocks[self._block_count :]]).astype(
+                    np.float32, copy=False
+                )
+                self._wave_buf = np.concatenate([self._wave_buf, new_samples])
+                self._block_count = len(blocks)
+            wave = self._wave_buf
+        else:
+            wave = np.concatenate([b.samples for b in blocks]).astype(np.float32, copy=False)
+            if len(blocks) < self._block_count and self._first_block_id == first_id and self._raw_log_mel is not None:
+                # Trailing-silence trim on final: strictly shorter prefix of already-computed mel!
+                target_len = max(min_samples, len(wave))
+                if target_len <= self._wave_len:
+                    target_frames = target_len // _WHISPER_HOP
+                    if 0 < target_frames <= self._raw_log_mel.shape[1]:
+                        trimmed = self._raw_log_mel[:, :target_frames]
+                        return trimmed, float(trimmed.max()), target_frames
+            self._wave_buf = wave
+            self._first_block_id = first_id
+            self._block_count = len(blocks)
+            self._raw_log_mel = None
+            self._wave_len = 0
+
+        if min_samples > 0 and len(wave) < min_samples:
+            padded_wave = np.pad(wave, (0, min_samples - len(wave)))
+        else:
+            padded_wave = wave
+
+        total_samples = len(padded_wave)
+        target_frames = total_samples // _WHISPER_HOP
+        if target_frames <= 0:
+            return np.zeros((self._mel_filters.shape[1], 0), dtype=np.float32), -10.0, 0
+
+        # Check if we can incrementally compute only the newly arrived tail frames.
+        if (
+            self._raw_log_mel is not None
+            and self._wave_len > 0
+            and total_samples >= self._wave_len
+            and self._raw_log_mel.shape[1] >= 4
+        ):
+            if total_samples == self._wave_len:
+                return self._raw_log_mel, float(self._raw_log_mel.max()), self._raw_log_mel.shape[1]
+            # Recompute from (prev_frames - 2) onward so reflect-pad boundary frames are refreshed cleanly.
+            stable_frames = max(0, self._raw_log_mel.shape[1] - 2)
+            tail_raw = self._stft_log_mel(padded_wave, start_frame=stable_frames, end_frame=target_frames)
+            if stable_frames > 0:
+                self._raw_log_mel = np.concatenate([self._raw_log_mel[:, :stable_frames], tail_raw], axis=1)
+            else:
+                self._raw_log_mel = tail_raw
+            self._wave_len = total_samples
+            return self._raw_log_mel, float(self._raw_log_mel.max()), self._raw_log_mel.shape[1]
+
+        self._raw_log_mel = self._stft_log_mel(padded_wave, start_frame=0, end_frame=target_frames)
+        self._wave_len = total_samples
+        return self._raw_log_mel, float(self._raw_log_mel.max()), self._raw_log_mel.shape[1]
+
+    def _stft_log_mel(self, wave: np.ndarray, *, start_frame: int, end_frame: int) -> np.ndarray:
+        n_frames = end_frame - start_frame
+        if n_frames <= 0:
+            return np.zeros((self._mel_filters.shape[1], 0), dtype=np.float32)
+
+        # Whisper center reflect-pad by 200 samples on both ends.
+        # Frame k reads padded[k*160 : k*160 + 400] == wave[k*160 - 200 : k*160 + 200].
+        first_src = start_frame * _WHISPER_HOP - _WHISPER_PAD
+        last_src = (end_frame - 1) * _WHISPER_HOP + _WHISPER_PAD
+        left_pad = max(0, -first_src)
+        right_pad = max(0, last_src - len(wave))
+        slice_start = max(0, first_src)
+        slice_end = min(len(wave), last_src)
+        segment = wave[slice_start:slice_end]
+        if left_pad > 0 or right_pad > 0:
+            # Match np.pad(wave, (200, 200), mode="reflect") at utterance edges.
+            if left_pad > 0 and right_pad > 0:
+                segment = np.pad(wave, (left_pad, right_pad), mode="reflect")[
+                    first_src + left_pad : last_src + left_pad
+                ]
+            elif left_pad > 0:
+                prefix_len = min(len(wave), _WHISPER_PAD + (end_frame * _WHISPER_HOP))
+                segment = np.pad(wave[:prefix_len], (left_pad, 0), mode="reflect")[: last_src - first_src]
+            else:
+                # Only right edge needs reflect padding from the tail of `wave`.
+                tail_src = wave[slice_start:]
+                segment = np.pad(tail_src, (0, right_pad), mode="reflect")[: last_src - first_src]
+
+        segment = np.ascontiguousarray(segment, dtype=np.float32)
+        stride = segment.strides[0]
+        frames = np.lib.stride_tricks.as_strided(
+            segment,
+            shape=(n_frames, _WHISPER_N_FFT),
+            strides=(_WHISPER_HOP * stride, stride),
+        )
+        windowed = frames * _HANN_WINDOW
+        spec = np.fft.rfft(windowed, axis=-1)
+        mags = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32, copy=False)
+        mel_spec = mags @ self._mel_filters
+        log_spec = np.log10(np.maximum(mel_spec, 1e-10), dtype=np.float32)
+        return log_spec.T  # (128, n_frames)
 
 
 def _trim_safe_prefix_tokens(
@@ -128,7 +369,7 @@ def _fast_merge_audio_embeds(inner: Any, input_ids: Any, audio_features: Any) ->
 
 
 class Qwen3StreamingSession:
-    """Stateful block-cached + prefix-rollback streaming decoder for one utterance window."""
+    """Stateful block-cached + 3-layer KV-cached + 1-pass speculative streaming decoder."""
 
     def __init__(self, model: Any) -> None:
         inner = _unwrap_qwen3_model(model)
@@ -138,7 +379,23 @@ class Qwen3StreamingSession:
         self._block_frames = max(100, int(inner.config.audio_config.n_window_infer))
         self._cached_blocks: dict[int, Any] = {}
         self._committed_token_ids: list[int] = []
+        self._last_tail_tokens: list[int] = []
+        self._last_tail_audio: tuple[int, int, Any] | None = None  # (block_idx, seg_frames, encoded)
+        self._frozen_prompt_key: tuple[int, str | None, str] | None = None
+        self._frozen_audio_block_count: int = 0
+        self._frozen_kv_states: list[tuple[Any, Any]] | None = None
         self._step_count = 0
+
+        fe = getattr(inner, "_feature_extractor", None)
+        mel_filters = getattr(fe, "mel_filters", None)
+        if (
+            mel_filters is not None
+            and getattr(fe, "n_fft", None) == _WHISPER_N_FFT
+            and getattr(fe, "hop_length", None) == _WHISPER_HOP
+        ):
+            self._inc_mel: _IncrementalWhisperMel | None = _IncrementalWhisperMel(mel_filters)
+        else:
+            self._inc_mel = None
 
     @property
     def cached_block_count(self) -> int:
@@ -149,10 +406,17 @@ class Qwen3StreamingSession:
         return len(self._committed_token_ids)
 
     def reset(self) -> None:
-        had_cache = bool(self._cached_blocks)
+        had_cache = bool(self._cached_blocks) or self._frozen_kv_states is not None
         self._cached_blocks.clear()
         self._committed_token_ids.clear()
+        self._last_tail_tokens.clear()
+        self._last_tail_audio = None
+        self._frozen_prompt_key = None
+        self._frozen_audio_block_count = 0
+        self._frozen_kv_states = None
         self._step_count = 0
+        if self._inc_mel is not None:
+            self._inc_mel.reset()
         if had_cache:
             try:
                 import mlx.core as mx
@@ -160,111 +424,255 @@ class Qwen3StreamingSession:
             except Exception:
                 pass
 
+    def _sync_frozen_decoder_kv(
+        self,
+        prompt_entry: _PromptKVEntry,
+        frozen_block_limit: int,
+    ) -> tuple[list[tuple[Any, Any]], int]:
+        """Extend the session's frozen Decoder KV states through all contiguous cached 8s audio blocks."""
+        import mlx.core as mx
+
+        if self._frozen_prompt_key != prompt_entry.key or self._frozen_kv_states is None:
+            self._frozen_prompt_key = prompt_entry.key
+            self._frozen_kv_states = prompt_entry.prefix_kv_states
+            self._frozen_audio_block_count = 0
+
+        # Advance contiguous frozen 8s audio blocks (0, 1, ..., frozen_block_limit - 1).
+        if frozen_block_limit > self._frozen_audio_block_count:
+            new_blocks = []
+            next_idx = self._frozen_audio_block_count
+            while next_idx < frozen_block_limit and next_idx in self._cached_blocks:
+                new_blocks.append(self._cached_blocks[next_idx])
+                next_idx += 1
+            if new_blocks:
+                dtype = prompt_entry.suffix_embeds.dtype
+                cat_audio = (new_blocks[0] if len(new_blocks) == 1 else mx.concatenate(new_blocks, axis=0)).astype(
+                    dtype
+                )
+                cache = _clone_kv_cache(self._inner, self._frozen_kv_states)
+                self._inner.model(inputs_embeds=cat_audio[None, :, :], cache=cache)
+                self._frozen_kv_states = _snapshot_kv_cache(cache)
+                self._frozen_audio_block_count = next_idx
+
+        return self._frozen_kv_states, self._frozen_audio_block_count
+
     def decode(
         self,
         blocks: list[AudioBlock],
         config: AsrConfig,
         *,
         is_final: bool = False,
+        mutate_session: bool = True,
     ) -> StreamingStepResult:
         if not blocks:
             return StreamingStepResult("", 0, 0, 0, 0, 0.0)
 
         import mlx.core as mx
-        from mlx_lm.generate import generate_step
-        from mlx_lm.sample_utils import make_sampler
 
         start_at = time.perf_counter()
-        self._step_count += 1
+        if mutate_session:
+            self._step_count += 1
+        step_num = self._step_count if mutate_session else (self._step_count + 1)
         inner = self._inner
 
-        audio_wave = np.concatenate([block.samples for block in blocks]).astype(np.float32, copy=False)
         min_samples = int(max(0.0, config.stream_min_chunk_duration) * config.sample_rate)
-        if min_samples > 0 and len(audio_wave) < min_samples:
-            audio_wave = np.pad(audio_wave, (0, min_samples - len(audio_wave)))
+        audio_seconds = sum(len(b.samples) for b in blocks) / float(config.sample_rate)
 
-        audio_inputs = inner._feature_extractor(
-            audio_wave,
-            sampling_rate=config.sample_rate,
-            return_attention_mask=True,
-            truncation=False,
-            padding=True,
-            return_tensors="np",
-        )
-        mel = audio_inputs["input_features"]
-        total_frames = int(audio_inputs["attention_mask"].sum())
+        # 1. Incremental Mel extraction (fallback to HF feature_extractor for non-Whisper stubs).
+        if self._inc_mel is not None:
+            raw_log_mel, mel_max, total_frames = self._inc_mel.compute_slice_and_total(blocks, min_samples)
+            mel_full = None
+        else:
+            audio_wave = np.concatenate([block.samples for block in blocks]).astype(np.float32, copy=False)
+            if min_samples > 0 and len(audio_wave) < min_samples:
+                audio_wave = np.pad(audio_wave, (0, min_samples - len(audio_wave)))
+            audio_inputs = inner._feature_extractor(
+                audio_wave,
+                sampling_rate=config.sample_rate,
+                return_attention_mask=True,
+                truncation=False,
+                padding=True,
+                return_tensors="np",
+            )
+            mel_full = audio_inputs["input_features"]
+            total_frames = int(audio_inputs["attention_mask"].sum())
+            raw_log_mel = None
+            mel_max = 0.0
+
         if total_frames <= 0:
             return StreamingStepResult("", 0, 0, 0, 0, (time.perf_counter() - start_at) * 1000.0)
 
-        audio_parts = []
+        # 2. Block-cached AudioEncoder (8s disjoint blocks + exact tail reuse on final).
+        audio_parts: list[Any] = []
         cached_hits = 0
         encoded_count = 0
         num_blocks = (total_frames + self._block_frames - 1) // self._block_frames
+        contiguous_frozen_blocks = 0
+
         for block_idx in range(num_blocks):
             seg_start = block_idx * self._block_frames
             seg_end = min((block_idx + 1) * self._block_frames, total_frames)
-            is_full_block = (seg_end - seg_start) == self._block_frames
+            seg_frames = seg_end - seg_start
+            is_full_block = seg_frames == self._block_frames
             if is_full_block and block_idx in self._cached_blocks:
                 audio_parts.append(self._cached_blocks[block_idx])
                 cached_hits += 1
+                if block_idx == contiguous_frozen_blocks:
+                    contiguous_frozen_blocks += 1
                 continue
 
-            sub_mel = mx.array(mel[:, :, seg_start:seg_end])
+            # Reuse last partial's encoded active tail block on final when trimmed frames match exactly.
+            if (
+                is_final
+                and block_idx == num_blocks - 1
+                and self._last_tail_audio is not None
+                and self._last_tail_audio[0] == block_idx
+                and self._last_tail_audio[1] == seg_frames
+            ):
+                audio_parts.append(self._last_tail_audio[2])
+                cached_hits += 1
+                continue
+
+            if raw_log_mel is not None:
+                raw_slice = raw_log_mel[:, seg_start:seg_end]
+                norm_slice = (np.maximum(raw_slice, mel_max - 8.0) + 4.0) * 0.25
+                sub_mel = mx.array(norm_slice[None, :, :], dtype=mx.float32)
+            else:
+                assert mel_full is not None
+                sub_mel = mx.array(mel_full[:, :, seg_start:seg_end])
+
             encoded = inner.get_audio_features(sub_mel, None)
             mx.eval(encoded)
             encoded_count += 1
-            if is_full_block and not is_final and total_frames >= seg_end + _STFT_EDGE_MARGIN_FRAMES:
+            if (
+                mutate_session
+                and is_full_block
+                and not is_final
+                and total_frames >= seg_end + _STFT_EDGE_MARGIN_FRAMES
+            ):
                 self._cached_blocks[block_idx] = encoded
+                if block_idx == contiguous_frozen_blocks:
+                    contiguous_frozen_blocks += 1
+            elif mutate_session and not is_final and block_idx == num_blocks - 1:
+                self._last_tail_audio = (block_idx, seg_frames, encoded)
             audio_parts.append(encoded)
-
-        audio_features = audio_parts[0] if len(audio_parts) == 1 else mx.concatenate(audio_parts, axis=0)
-        num_audio_tokens = int(audio_features.shape[0])
 
         use_prefix = (
             bool(self._committed_token_ids)
-            and (is_final or self._step_count > max(0, config.streaming_unfixed_chunks))
+            and (is_final or step_num > max(0, config.streaming_unfixed_chunks))
         )
         prefix_tokens = list(self._committed_token_ids) if use_prefix else []
-
-        input_ids = inner._build_prompt(
-            num_audio_tokens,
-            language=config.language,
-            system_prompt=config.system_prompt or None,
-        )
-        if prefix_tokens:
-            prefix_arr = mx.array([prefix_tokens], dtype=input_ids.dtype)
-            input_ids = mx.concatenate([input_ids, prefix_arr], axis=1)
-
-        inputs_embeds = _fast_merge_audio_embeds(inner, input_ids, audio_features)
-        mx.eval(inputs_embeds)
-
-        audio_seconds = len(audio_wave) / float(config.sample_rate)
         max_new_tokens = min(512, max(64, int(audio_seconds * 14) - len(prefix_tokens) + 64))
-        sampler = make_sampler(0.0)
 
-        generated: list[int] = []
-        for token, _ in generate_step(
-            prompt=input_ids[0],
-            input_embeddings=inputs_embeds[0],
-            model=inner,
-            max_tokens=max_new_tokens,
-            sampler=sampler,
-        ):
-            token_id = int(token)
-            if token_id in _EOS_TOKEN_IDS:
-                break
-            generated.append(token_id)
+        # 3. Fast 3-layer Decoder KV Cache + 1-Pass Partial-Draft Speculative Verification path.
+        prompt_entry = _get_or_build_prompt_kv(inner, config.language, config.system_prompt or None)
+        spec_verified = 0
+        if prompt_entry is not None:
+            # Never exceed available blocks for frozen KV cache (e.g. if final trim shrank num_blocks).
+            safe_frozen_limit = min(contiguous_frozen_blocks, max(0, num_blocks - 1))
+            if mutate_session and safe_frozen_limit > self._frozen_audio_block_count:
+                frozen_states, kv_covered_blocks = self._sync_frozen_decoder_kv(prompt_entry, safe_frozen_limit)
+            elif (
+                self._frozen_prompt_key == prompt_entry.key
+                and self._frozen_kv_states is not None
+                and self._frozen_audio_block_count <= safe_frozen_limit
+            ):
+                frozen_states = self._frozen_kv_states
+                kv_covered_blocks = self._frozen_audio_block_count
+            else:
+                frozen_states = prompt_entry.prefix_kv_states
+                kv_covered_blocks = 0
+
+            embed_dtype = prompt_entry.suffix_embeds.dtype
+            tail_parts: list[Any] = [part.astype(embed_dtype) for part in audio_parts[kv_covered_blocks:]]
+            tail_parts.append(prompt_entry.suffix_embeds)
+
+            if prefix_tokens:
+                prefix_arr = mx.array([prefix_tokens], dtype=mx.int32)
+                tail_parts.append(inner.model.embed_tokens(prefix_arr)[0])
+
+            # Verify the previous partial's unfixed tail tokens in ONE parallel pass on both partials and finals!
+            draft_tail: list[int] = []
+            if self._last_tail_tokens and max_new_tokens > 1:
+                draft_tail = list(self._last_tail_tokens[: max_new_tokens - 1])
+                draft_arr = mx.array([draft_tail], dtype=mx.int32)
+                tail_parts.append(inner.model.embed_tokens(draft_arr)[0])
+
+            delta_embeds = mx.concatenate(tail_parts, axis=0)[None, :, :]
+            cache = _clone_kv_cache(inner, frozen_states)
+
+            hidden = inner.model(inputs_embeds=delta_embeds, cache=cache)
+            pred_count = 1 + len(draft_tail)
+            tail_logits = _project_asr_logits(inner, hidden[:, -pred_count:, :])
+            preds = [int(x) for x in mx.argmax(tail_logits[0], axis=-1).tolist()]
+
+            generated: list[int] = []
+            if draft_tail:
+                accepted, hit_eos, trim = verify_speculative_step(draft_tail, preds, _EOS_TOKEN_IDS)
+                if trim > 0:
+                    for layer_cache in cache:
+                        layer_cache.offset -= trim
+                spec_verified = min(len(draft_tail), len(accepted))
+                generated.extend(accepted)
+            else:
+                first_tok = preds[0]
+                hit_eos = first_tok in _EOS_TOKEN_IDS
+                if not hit_eos:
+                    generated.append(first_tok)
+
+            # Decode only the remaining unverified tail tokens (often 0 steps on final!).
+            while not hit_eos and len(generated) < max_new_tokens:
+                step_arr = mx.array([[generated[-1]]], dtype=mx.int32)
+                step_embeds = inner.model.embed_tokens(step_arr)
+                step_hidden = inner.model(inputs_embeds=step_embeds, cache=cache)
+                step_logits = _project_asr_logits(inner, step_hidden)
+                next_tok = int(mx.argmax(step_logits[0, -1, :]).item())
+                if next_tok in _EOS_TOKEN_IDS:
+                    break
+                generated.append(next_tok)
+        else:
+            # Fallback path for mock models in unit tests without make_cache()/model.
+            from mlx_lm.generate import generate_step
+            from mlx_lm.sample_utils import make_sampler
+
+            audio_features = audio_parts[0] if len(audio_parts) == 1 else mx.concatenate(audio_parts, axis=0)
+            num_audio_tokens = int(audio_features.shape[0])
+            input_ids = inner._build_prompt(
+                num_audio_tokens,
+                language=config.language,
+                system_prompt=config.system_prompt or None,
+            )
+            if prefix_tokens:
+                prefix_arr = mx.array([prefix_tokens], dtype=input_ids.dtype)
+                input_ids = mx.concatenate([input_ids, prefix_arr], axis=1)
+            inputs_embeds = _fast_merge_audio_embeds(inner, input_ids, audio_features)
+            mx.eval(inputs_embeds)
+
+            generated = []
+            for token, _ in generate_step(
+                prompt=input_ids[0],
+                input_embeddings=inputs_embeds[0],
+                model=inner,
+                max_tokens=max_new_tokens,
+                sampler=make_sampler(0.0),
+            ):
+                token_id = int(token)
+                if token_id in _EOS_TOKEN_IDS:
+                    break
+                generated.append(token_id)
 
         full_tokens = prefix_tokens + generated
-        if not is_final and self._step_count >= max(1, config.streaming_unfixed_chunks):
-            candidate = _trim_safe_prefix_tokens(
-                full_tokens,
-                max(0, config.streaming_unfixed_tokens),
-                inner._tokenizer,
-                min_len=len(self._committed_token_ids),
-            )
-            if len(candidate) > len(self._committed_token_ids):
-                self._committed_token_ids = candidate
+        if mutate_session and not is_final:
+            if step_num >= max(1, config.streaming_unfixed_chunks):
+                candidate = _trim_safe_prefix_tokens(
+                    full_tokens,
+                    max(0, config.streaming_unfixed_tokens),
+                    inner._tokenizer,
+                    min_len=len(self._committed_token_ids),
+                )
+                if len(candidate) > len(self._committed_token_ids):
+                    self._committed_token_ids = candidate
+            self._last_tail_tokens = list(full_tokens[len(self._committed_token_ids) :])
 
         text = normalize_text(inner._tokenizer.decode(full_tokens, skip_special_tokens=True))
         elapsed_ms = (time.perf_counter() - start_at) * 1000.0
@@ -275,4 +683,5 @@ class Qwen3StreamingSession:
             cached_blocks=cached_hits,
             encoded_blocks=encoded_count,
             elapsed_ms=elapsed_ms,
+            speculative_verified=spec_verified,
         )

@@ -42,6 +42,7 @@ swiftc -Onone \
   -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework ApplicationServices \
+  -framework Carbon \
   MacApp/macosAsrApp/ProjectPaths.swift \
   MacApp/macosAsrApp/AppLogger.swift \
   MacApp/macosAsrApp/TextInjector.swift \
@@ -56,6 +57,7 @@ swiftc -Onone \
   -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework ApplicationServices \
+  -framework Carbon \
   MacApp/macosAsrApp/ProjectPaths.swift \
   MacApp/macosAsrApp/AppLogger.swift \
   MacApp/macosAsrApp/TextInjector.swift \

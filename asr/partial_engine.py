@@ -28,7 +28,7 @@ from asr.asr_core import (
 )
 from asr.config import AsrConfig
 from asr.endpointing import EndpointDecision, compute_end_silence_threshold
-from asr.oral_polisher import OralPolisher
+from asr.oral_polisher import OralPolisher, PolishResult
 from asr.streaming_decoder import Qwen3StreamingSession, supports_native_streaming
 from asr.transcript import RollingTranscript
 
@@ -46,6 +46,19 @@ class EventCallback(Protocol):
     def on_filtered(self, utterance_id: int, text: str, reason: str, utterance_started_at: float) -> None: ...
     def on_error(self, message: str) -> None: ...
     def on_warning(self, message: str, code: str) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class _SpeculativeFinal:
+    last_voice_at: float
+    final_block_count: int
+    system_prompt: str
+    oral_polish_enabled: bool
+    hypothesis: str
+    is_prompt_echo: bool
+    polish_result: PolishResult | None
+    asr_ms: float
+    cached_blocks: int
 
 
 @dataclasses.dataclass
@@ -70,6 +83,7 @@ class _UtteranceState:
     streaming_session: Qwen3StreamingSession | None = None
     max_partial_ms: float = 0.0
     native_seal_count: int = 0
+    speculative_final: _SpeculativeFinal | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -143,6 +157,7 @@ class PartialEngine:
         self._stream: object | None = None
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._lock = threading.Lock()
         self._stream_lock = threading.Lock()
         self._mic_open_attempts = 3
@@ -220,6 +235,7 @@ class PartialEngine:
                 self._level_peak_rms = 0.0
                 self._max_listen_rms = 0.0
                 self._mic_silent_warned = False
+        self._wake_event.set()
         logger.info("listening=%s", listening)
 
     def is_listening(self) -> bool:
@@ -234,17 +250,20 @@ class PartialEngine:
         if before is None:
             before = time.perf_counter()
         self._control_queue.put(_FlushUtterance(before=before, done=done))
+        self._wake_event.set()
         if not done.wait(timeout=30.0):
             logger.warning("flush_on_stop timed out waiting for worker")
 
     def discard_utterance(self, before: float) -> None:
         """Queue an input reset without stopping the microphone or touching MLX here."""
         self._control_queue.put(_DiscardUtterance(before=before))
+        self._wake_event.set()
 
     def set_oral_polish_enabled(self, enabled: bool) -> None:
         """Queue polisher load/unload on the MLX worker thread."""
         self._config.oral_polish_enabled = bool(enabled)
         self._control_queue.put(_ConfigurePolisher(enabled=bool(enabled)))
+        self._wake_event.set()
 
     def request_recalibrate_noise(self) -> bool:
         """Queue an on-demand background noise recalibration when idle."""
@@ -253,6 +272,7 @@ class PartialEngine:
                 return False
             self._recalibrating = True
         self._control_queue.put(_RecalibrateNoise())
+        self._wake_event.set()
         return True
 
     def start_recording(self) -> None:
@@ -333,6 +353,7 @@ class PartialEngine:
             )
             try:
                 self._audio_queue.put_nowait(block)
+                self._wake_event.set()
             except queue.Full:
                 pass
 
@@ -394,6 +415,7 @@ class PartialEngine:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         self._close_mic_stream()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
@@ -434,12 +456,20 @@ class PartialEngine:
                 self._drain_audio_blocks()
                 self._maybe_warn_silent_mic()
                 if not self.is_listening():
-                    time.sleep(0.01)
+                    if self._control_queue.empty():
+                        self._wake_event.wait(timeout=0.25)
+                        self._wake_event.clear()
                     continue
                 # A discard may have arrived while draining a long audio backlog.
                 self._drain_control_queue()
                 self._process_active_utterance(max(0.05, cfg.vad_end_silence_seconds))
-                time.sleep(0.01)
+                if (
+                    self._audio_queue.empty()
+                    and not self._pending_audio_blocks
+                    and self._control_queue.empty()
+                ):
+                    self._wake_event.wait(timeout=0.02)
+                    self._wake_event.clear()
         except Exception as exc:
             logger.exception("worker loop failed")
             self._callback.on_error(str(exc))
@@ -748,6 +778,7 @@ class PartialEngine:
                     utterance.window_has_voice = True
                     utterance.last_voice_at = block.captured_at
                     utterance.silence_run_seconds = 0.0
+                    utterance.speculative_final = None
                 else:
                     utterance.silence_run_seconds += len(block.samples) / float(cfg.sample_rate)
         return False
@@ -847,6 +878,15 @@ class PartialEngine:
             return
 
         if self._use_native_streaming():
+            if self._should_prefetch_speculative_final(utterance, utterance_seconds, end_decision):
+                self._prefetch_speculative_final(utterance)
+                return
+            # Avoid redundant partial decodes during silence once speculative final is ready for this pause.
+            if (
+                utterance.speculative_final is not None
+                and utterance.speculative_final.last_voice_at == utterance.last_voice_at
+            ):
+                return
             if (
                 utterance_seconds >= cfg.partial_min_audio_seconds
                 and now - utterance.last_partial_at >= cfg.partial_interval_seconds
@@ -913,6 +953,7 @@ class PartialEngine:
         session.reset()
         utterance.blocks = []
         utterance.window_has_voice = False
+        utterance.speculative_final = None
         utterance.last_partial_at = called_at
         utterance.native_seal_count += 1
         self._publish_partial(utterance, visible, called_at)
@@ -1054,6 +1095,87 @@ class PartialEngine:
             utterance.speech_started_at_unix = utterance.speech_started_at + self._clock_offset()
         return utterance.speech_started_at_unix
 
+    def _should_prefetch_speculative_final(
+        self,
+        utterance: _UtteranceState,
+        utterance_seconds: float,
+        end_decision: EndpointDecision,
+    ) -> bool:
+        cfg = self._config
+        if not cfg.speculative_final_prefetch_enabled or not utterance.window_has_voice:
+            return False
+        if max(utterance.audio_seconds, utterance_seconds) < cfg.vad_min_utterance_seconds:
+            return False
+        min_silence = max(
+            cfg.final_trailing_silence_keep_seconds + 0.04,
+            cfg.speculative_prefetch_silence_seconds,
+        )
+        if utterance.silence_run_seconds < min_silence - 1e-9:
+            return False
+        if utterance.silence_run_seconds >= end_decision.threshold_seconds - 1e-9:
+            return False
+        effective_cfg = self._config_for_utterance(utterance)
+        spec = utterance.speculative_final
+        if (
+            spec is not None
+            and spec.last_voice_at == utterance.last_voice_at
+            and spec.system_prompt == effective_cfg.system_prompt
+            and spec.oral_polish_enabled == cfg.oral_polish_enabled
+        ):
+            return False
+        return True
+
+    def _prefetch_speculative_final(self, utterance: _UtteranceState) -> None:
+        """Speculatively run final ASR + oral polish inside the silence window without emitting final yet."""
+        cfg = self._config
+        final_blocks = self._final_audio_blocks(utterance)
+        if not final_blocks:
+            return
+        final_audio_seconds = self._audio_seconds(final_blocks)
+        effective_cfg = self._config_for_utterance(utterance)
+        voice_snapshot = utterance.last_voice_at
+        called_at = time.perf_counter()
+
+        session = self._get_streaming_session(utterance)
+        step = session.decode(final_blocks, effective_cfg, is_final=True, mutate_session=False)
+        hypothesis = step.text
+        cached_blocks = step.cached_blocks
+        is_echo = bool(
+            hypothesis
+            and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds)
+        )
+
+        # Refresh live partial text with the clean trimmed hypothesis so semantic endpointing sees closing punctuation.
+        if hypothesis and not is_echo:
+            utterance.last_partial_at = called_at
+            utterance.last_partial_voice_at = voice_snapshot
+            partial_text = utterance.transcript.update(hypothesis)
+            self._publish_partial(utterance, partial_text, called_at)
+
+        polish_result: PolishResult | None = None
+        if not is_echo and cfg.oral_polish_enabled:
+            candidate_final = utterance.transcript.preview_finish(hypothesis)
+            if candidate_final and not should_drop_final_text(candidate_final, cfg):
+                polish_result = self._polisher.polish(candidate_final, cfg)
+
+        utterance.speculative_final = _SpeculativeFinal(
+            last_voice_at=voice_snapshot,
+            final_block_count=len(final_blocks),
+            system_prompt=effective_cfg.system_prompt,
+            oral_polish_enabled=cfg.oral_polish_enabled,
+            hypothesis="" if is_echo else hypothesis,
+            is_prompt_echo=is_echo,
+            polish_result=polish_result,
+            asr_ms=step.elapsed_ms,
+            cached_blocks=cached_blocks,
+        )
+        logger.debug(
+            "speculative_prefetch u=%s asr_ms=%.1f polish_ms=%.1f",
+            utterance.utterance_id,
+            step.elapsed_ms,
+            polish_result.elapsed_ms if polish_result is not None else 0.0,
+        )
+
     def _finalize_utterance(
         self,
         utterance: _UtteranceState,
@@ -1077,34 +1199,66 @@ class PartialEngine:
         effective_cfg = self._config_for_utterance(utterance)
         native_streaming = self._use_native_streaming()
         cached_blocks = 0
-        if final_blocks and utterance.window_has_voice:
-            if native_streaming:
-                session = self._get_streaming_session(utterance)
-                step = session.decode(final_blocks, effective_cfg, is_final=True)
-                hypothesis = step.text
-                cached_blocks = step.cached_blocks
-            else:
-                hypothesis = generate_utterance_text(self._model, final_blocks, effective_cfg)
-        else:
-            hypothesis = ""
-        if utterance.streaming_session is not None:
-            utterance.streaming_session.reset()
-        if hypothesis and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds):
-            logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
-            hypothesis = ""
-            if not utterance.transcript.committed:
-                self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
-                return
-        final_text = utterance.transcript.finish(hypothesis)
+
+        spec = utterance.speculative_final
+        speculative_hit = (
+            spec is not None
+            and spec.last_voice_at == utterance.last_voice_at
+            and spec.final_block_count == len(final_blocks)
+            and spec.system_prompt == effective_cfg.system_prompt
+            and spec.oral_polish_enabled == cfg.oral_polish_enabled
+        )
+        utterance.speculative_final = None
+
         polish_suffix = ""
-        if final_text and not should_drop_final_text(final_text, cfg) and cfg.oral_polish_enabled:
-            if len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
-                on_polishing = getattr(self._callback, "on_polishing", None)
-                if callable(on_polishing):
-                    on_polishing(utterance.utterance_id)
-            polish_res = self._polisher.polish(final_text, cfg)
-            final_text = polish_res.text
-            polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
+        if speculative_hit:
+            assert spec is not None
+            cached_blocks = spec.cached_blocks
+            if utterance.streaming_session is not None:
+                utterance.streaming_session.reset()
+            if spec.is_prompt_echo:
+                logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
+                if not utterance.transcript.committed:
+                    self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
+                    return
+                hypothesis = ""
+            else:
+                hypothesis = spec.hypothesis
+            final_text = utterance.transcript.finish(hypothesis)
+            if spec.polish_result is not None and final_text and not should_drop_final_text(final_text, cfg):
+                final_text = spec.polish_result.text
+                polish_suffix = (
+                    f" polish={spec.polish_result.mode}"
+                    f"({spec.polish_result.reason},{spec.polish_result.elapsed_ms:.0f}ms)"
+                )
+        else:
+            if final_blocks and utterance.window_has_voice:
+                if native_streaming:
+                    session = self._get_streaming_session(utterance)
+                    step = session.decode(final_blocks, effective_cfg, is_final=True)
+                    hypothesis = step.text
+                    cached_blocks = step.cached_blocks
+                else:
+                    hypothesis = generate_utterance_text(self._model, final_blocks, effective_cfg)
+            else:
+                hypothesis = ""
+            if utterance.streaming_session is not None:
+                utterance.streaming_session.reset()
+            if hypothesis and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds):
+                logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
+                hypothesis = ""
+                if not utterance.transcript.committed:
+                    self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
+                    return
+            final_text = utterance.transcript.finish(hypothesis)
+            if final_text and not should_drop_final_text(final_text, cfg) and cfg.oral_polish_enabled:
+                if len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
+                    on_polishing = getattr(self._callback, "on_polishing", None)
+                    if callable(on_polishing):
+                        on_polishing(utterance.utterance_id)
+                polish_res = self._polisher.polish(final_text, cfg)
+                final_text = polish_res.text
+                polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
         final_ms = (time.perf_counter() - final_start) * 1000.0
         uid = utterance.utterance_id
         utterance_started_at = self._utterance_timestamp(utterance)
@@ -1113,10 +1267,11 @@ class PartialEngine:
             if endpoint is not None
             else ""
         )
+        spec_suffix = " speculative_hit=True" if speculative_hit else ""
         logger.info(
             "final_metrics u=%s reason=%s utterance_seconds=%.2f final_audio_seconds=%.2f "
             "trimmed_seconds=%.2f final_ms=%.1f partial_count=%s final_len=%s silence_seconds=%.2f"
-            "%s%s%s",
+            "%s%s%s%s",
             uid,
             reason,
             utterance_seconds,
@@ -1128,6 +1283,7 @@ class PartialEngine:
             utterance.silence_run_seconds,
             endpoint_suffix,
             polish_suffix,
+            spec_suffix,
             (
                 f" native_streaming=True max_partial_ms={utterance.max_partial_ms:.1f} "
                 f"cached_blocks={cached_blocks} seals={utterance.native_seal_count}"

@@ -105,6 +105,14 @@ class RollingTranscript:
         self.last_error = None
         return self.text
 
+    def preview_finish(self, hypothesis: str) -> str:
+        """Return what ``finish(hypothesis)`` would produce without mutating state."""
+        if self._finished:
+            return self.text
+        if _content_positions(hypothesis)[0]:
+            return self._compose(hypothesis)
+        return self._committed
+
     def can_anchor_overlap(self, hypothesis: str, overlap_hypothesis: str) -> bool:
         """Return True when overlap_hypothesis is a non-empty content suffix of hypothesis."""
         if self._finished:

@@ -13,7 +13,7 @@ cd "$ROOT"
 sed '/^final class DaemonClient/,$d' MacApp/macosAsrApp/DaemonClient.swift > "$FIXTURE/DaemonEvent.swift"
 swiftc -Onone \
   -target arm64-apple-macosx15.0 \
-  -framework Cocoa -framework ApplicationServices \
+  -framework Cocoa -framework ApplicationServices -framework Carbon \
   "$FIXTURE/DaemonEvent.swift" \
   MacApp/macosAsrApp/TextInjector.swift \
   MacApp/macosAsrApp/InjectionStateMachine.swift \

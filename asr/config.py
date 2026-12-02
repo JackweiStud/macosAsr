@@ -41,6 +41,8 @@ class AsrConfig:
     streaming_unfixed_tokens: int = 6  # 尾部保留可修订的 Token 数（约 2~3 秒）
     streaming_seal_min_seconds: float = 40.0  # 超长连续口述遇短停顿可安全封窗的起始时长
     streaming_max_audio_seconds: float = 48.0  # 单段原生流式音频上限（超限封窗并续写）
+    speculative_final_prefetch_enabled: bool = True  # 静音等待期内提前推测运行 final + 顺稿，定稿瞬间零等待命中
+    speculative_prefetch_silence_seconds: float = 0.35  # 停嘴超过该时长即在后台预跑（略大于尾部保留静音 0.30s）
 
     # --- VAD ---
     vad_rms_threshold: float = 0.0  # 0 表示启动时由噪声校准覆盖
@@ -121,5 +123,6 @@ class AsrConfig:
             f"warmup_audio={self.warmup_audio_seconds:.2f}s "
             f"min_final_chars={self.min_final_chars} "
             f"filter_fillers={self.filter_fillers} "
-            f"oral_polish={self.oral_polish_enabled}"
+            f"oral_polish={self.oral_polish_enabled} "
+            f"speculative_prefetch={self.speculative_final_prefetch_enabled}"
         )

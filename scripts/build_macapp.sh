@@ -10,7 +10,7 @@ SRC="$ROOT/MacApp/macosAsrApp"
 
 mkdir -p "$BUILD_DIR"
 PLIST="$SRC/Info.plist"
-swiftc -Onone \
+swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework ApplicationServices \

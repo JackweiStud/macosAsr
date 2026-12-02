@@ -226,10 +226,12 @@ def should_drop_final_text(text: str, config: AsrConfig) -> bool:
 
 
 def audio_rms(samples: np.ndarray) -> float:
-    if len(samples) == 0:
+    n = len(samples)
+    if n == 0:
         return 0.0
-    samples = np.asarray(samples, dtype=np.float32)
-    return float(np.sqrt(np.mean(np.square(samples), dtype=np.float32)))
+    arr = np.asarray(samples, dtype=np.float32)
+    energy = float(np.dot(arr, arr))
+    return float(np.sqrt(energy / n)) if energy > 0.0 else 0.0
 
 
 def stream_utterance_text(model, blocks: list[AudioBlock], config: AsrConfig) -> str:
