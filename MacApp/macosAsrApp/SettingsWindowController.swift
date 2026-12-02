@@ -185,7 +185,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         hudCheckbox.translatesAutoresizingMaskIntoConstraints = false
 
         let hudHint = NSTextField(
-            wrappingLabelWithString: "Non-activating obsidian glass capsule showing live mic waveform, polishing status, and calibration progress. Drag to move anywhere (double-click to recenter); never steals focus."
+            wrappingLabelWithString: "Non-activating obsidian glass capsule that appears slightly above the cursor on whichever display you start from. Drag freely across displays (double-click to re-anchor near cursor); never steals focus."
         )
         hudHint.font = NSFont.systemFont(ofSize: 11)
         hudHint.textColor = .secondaryLabelColor

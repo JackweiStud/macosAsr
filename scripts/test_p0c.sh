@@ -66,6 +66,19 @@ swiftc -Onone \
   -o /tmp/macosAsr_session_lifecycle_selftest
 /tmp/macosAsr_session_lifecycle_selftest
 
+echo "== HUD-1: multi-display HUD anchor & cross-display drag self-test =="
+swiftc -Onone \
+  -target arm64-apple-macosx15.0 \
+  -framework Cocoa \
+  MacApp/macosAsrApp/ProjectPaths.swift \
+  MacApp/macosAsrApp/AppLogger.swift \
+  MacApp/macosAsrApp/AppConfig.swift \
+  MacApp/macosAsrApp/ConfigManager.swift \
+  MacApp/macosAsrApp/FloatingHUDController.swift \
+  MacApp/Tools/hud_multiscreen_selftest.swift \
+  -o /tmp/macosAsr_hud_multiscreen_selftest
+/tmp/macosAsr_hud_multiscreen_selftest
+
 echo ""
 echo "All automated P0c checks passed."
 echo "Build .app: ./scripts/build_macapp.sh"

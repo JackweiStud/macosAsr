@@ -1,8 +1,145 @@
 import Cocoa
 
+/// Screen geometry snapshot for deterministic, testable multi-display HUD layout.
+struct HUDScreenBounds: Equatable {
+    let frame: CGRect
+    let visibleFrame: CGRect
+}
+
+/// Pure multi-display geometry helpers for mouse-anchored HUD placement and
+/// seamless cross-display dragging (no invisible single-screen "glass walls").
+enum HUDMultiScreenLayout {
+    static let defaultVerticalGap: CGFloat = 26
+    static let defaultEdgeMargin: CGFloat = 12
+
+    /// Returns the display containing `point`, or the nearest display if `point` lies on a boundary/notch.
+    static func screen(for point: CGPoint, screens: [HUDScreenBounds]) -> HUDScreenBounds? {
+        if let containing = screens.first(where: { $0.frame.contains(point) }) {
+            return containing
+        }
+        return screens.min { lhs, rhs in
+            squaredDistance(from: point, to: lhs.frame) < squaredDistance(from: point, to: rhs.frame)
+        }
+    }
+
+    /// Places the pill centered horizontally on `mouse` and slightly above it.
+    /// Automatically flips below `mouse` if near the top edge (e.g., menu bar) and clamps inside the target screen.
+    static func anchoredPillOrigin(
+        near mouse: CGPoint,
+        pillSize: CGSize,
+        screens: [HUDScreenBounds],
+        verticalGap: CGFloat = defaultVerticalGap,
+        edgeMargin: CGFloat = defaultEdgeMargin
+    ) -> CGPoint {
+        guard let target = screen(for: mouse, screens: screens) else {
+            return CGPoint(
+                x: round(mouse.x - pillSize.width / 2.0),
+                y: round(mouse.y + verticalGap)
+            )
+        }
+        let visible = target.visibleFrame
+        let minX = visible.minX + edgeMargin
+        let maxX = max(minX, visible.maxX - pillSize.width - edgeMargin)
+        let minY = visible.minY + edgeMargin
+        let maxY = max(minY, visible.maxY - pillSize.height - edgeMargin)
+
+        let rawX = mouse.x - pillSize.width / 2.0
+        let clampedX = min(max(rawX, minX), maxX)
+
+        let aboveY = mouse.y + verticalGap
+        let preferredY: CGFloat
+        if aboveY + pillSize.height <= visible.maxY - edgeMargin {
+            preferredY = aboveY
+        } else {
+            preferredY = mouse.y - verticalGap - pillSize.height
+        }
+        let clampedY = min(max(preferredY, minY), maxY)
+        return CGPoint(x: round(clampedX), y: round(clampedY))
+    }
+
+    /// Computes free 1:1 panel origin during dragging without clamping across shared display seams.
+    static func draggedPanelOrigin(
+        startPanelOrigin: CGPoint,
+        startMouse: CGPoint,
+        currentMouse: CGPoint
+    ) -> CGPoint {
+        CGPoint(
+            x: round(startPanelOrigin.x + (currentMouse.x - startMouse.x)),
+            y: round(startPanelOrigin.y + (currentMouse.y - startMouse.y))
+        )
+    }
+
+    /// Settles a pill cleanly inside the display where the drag/resize ended (prefers pill center, then mouse).
+    static func settledPillOrigin(
+        pillOrigin: CGPoint,
+        pillSize: CGSize,
+        mouse: CGPoint?,
+        screens: [HUDScreenBounds],
+        edgeMargin: CGFloat = defaultEdgeMargin
+    ) -> CGPoint {
+        let pillCenter = CGPoint(
+            x: pillOrigin.x + pillSize.width / 2.0,
+            y: pillOrigin.y + pillSize.height / 2.0
+        )
+        let target: HUDScreenBounds?
+        if let byCenter = screens.first(where: { $0.frame.contains(pillCenter) }) {
+            target = byCenter
+        } else if let mouse, let byMouse = screen(for: mouse, screens: screens) {
+            target = byMouse
+        } else {
+            target = screen(for: pillCenter, screens: screens)
+        }
+        guard let visible = target?.visibleFrame else {
+            return CGPoint(x: round(pillOrigin.x), y: round(pillOrigin.y))
+        }
+        let minX = visible.minX + edgeMargin
+        let maxX = max(minX, visible.maxX - pillSize.width - edgeMargin)
+        let minY = visible.minY + edgeMargin
+        let maxY = max(minY, visible.maxY - pillSize.height - edgeMargin)
+
+        let clampedX = min(max(pillOrigin.x, minX), maxX)
+        let clampedY = min(max(pillOrigin.y, minY), maxY)
+        return CGPoint(x: round(clampedX), y: round(clampedY))
+    }
+
+    /// Converts an AppKit global pill rect (bottom-left primary origin) into Quartz top-left coordinates.
+    static func quartzHitRect(
+        forAppKitPillFrame pillGlobal: CGRect,
+        primaryScreenHeight: CGFloat,
+        expand: CGFloat = 4
+    ) -> CGRect {
+        CGRect(
+            x: pillGlobal.minX,
+            y: primaryScreenHeight - pillGlobal.maxY,
+            width: pillGlobal.width,
+            height: pillGlobal.height
+        ).insetBy(dx: -expand, dy: -expand)
+    }
+
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let dx: CGFloat
+        if point.x < rect.minX {
+            dx = rect.minX - point.x
+        } else if point.x > rect.maxX {
+            dx = point.x - rect.maxX
+        } else {
+            dx = 0
+        }
+        let dy: CGFloat
+        if point.y < rect.minY {
+            dy = rect.minY - point.y
+        } else if point.y > rect.maxY {
+            dy = point.y - rect.maxY
+        } else {
+            dy = 0
+        }
+        return dx * dx + dy * dy
+    }
+}
+
 /// Product-grade, non-activating, draggable floating status HUD capsule.
 /// Renders a dark-obsidian frosted glass pill with soft ambient shadow,
-/// live acoustic waveform bars, and smooth hover/drag without ever stealing focus.
+/// live acoustic waveform bars, and smooth cross-display drag without ever stealing focus.
 final class FloatingHUDController {
     static let shared = FloatingHUDController()
 
@@ -40,6 +177,9 @@ final class FloatingHUDController {
     private var smoothedLevel: CGFloat = 0
     private var phase: CGFloat = 0
     private var isDragging = false
+    private var sessionAnchorCenter: NSPoint?
+    private var dragStartPanelOrigin: NSPoint?
+    private var dragStartMouse: NSPoint?
 
     // Thread-safe hit rect in Quartz global display coordinates for GlobalHotkeyMonitor.
     private let hitRectLock = NSLock()
@@ -52,8 +192,8 @@ final class FloatingHUDController {
     private let minPillWidth: CGFloat = 136
     private let maxPillWidth: CGFloat = 310
 
-    private static let savedCenterXKey = "macosAsr.hudCenterX"
-    private static let savedCenterYKey = "macosAsr.hudCenterY"
+    private static let legacySavedCenterXKey = "macosAsr.hudCenterX"
+    private static let legacySavedCenterYKey = "macosAsr.hudCenterY"
 
     private init() {
         let initialPillSize = NSSize(width: 156, height: pillHeight)
@@ -146,22 +286,24 @@ final class FloatingHUDController {
         rootView.addSubview(pillContainer)
         panel.contentView = rootView
 
+        // Clean up legacy single-screen persisted coordinates so every session anchors cleanly near the cursor.
+        UserDefaults.standard.removeObject(forKey: Self.legacySavedCenterXKey)
+        UserDefaults.standard.removeObject(forKey: Self.legacySavedCenterYKey)
+
         rootView.onHoverChanged = { [weak self] hovering in
             self?.applyHoverStyle(hovering)
         }
-        rootView.onDragBegan = { [weak self] in
-            self?.isDragging = true
-            self?.applyHoverStyle(true)
+        rootView.onDragBegan = { [weak self] startMouse in
+            self?.beginDrag(at: startMouse)
         }
-        rootView.onDragged = { [weak self] delta in
-            self?.movePanel(by: delta)
+        rootView.onDragged = { [weak self] currentMouse in
+            self?.continueDrag(to: currentMouse)
         }
-        rootView.onDragEnded = { [weak self] in
-            self?.isDragging = false
-            self?.persistCurrentPillCenter()
+        rootView.onDragEnded = { [weak self] endMouse in
+            self?.endDrag(at: endMouse)
         }
         rootView.onDoubleClick = { [weak self] in
-            self?.resetPositionToDefault(animated: true)
+            self?.reanchorNearCurrentMouse(animated: true)
         }
     }
 
@@ -343,15 +485,15 @@ final class FloatingHUDController {
 
         let panelWidth = pillWidth + shadowInsetX * 2
         let panelHeight = pillHeight + shadowInsetTop + shadowInsetBottom
+        let pillSize = CGSize(width: pillWidth, height: pillHeight)
 
-        let center = preferredPillCenter(forPillSize: NSSize(width: pillWidth, height: pillHeight))
+        let pillOrigin = resolvedPillOrigin(for: pillSize)
         let panelOrigin = NSPoint(
-            x: round(center.x - panelWidth / 2.0),
-            y: round(center.y - pillHeight / 2.0 - shadowInsetBottom)
+            x: round(pillOrigin.x - shadowInsetX),
+            y: round(pillOrigin.y - shadowInsetBottom)
         )
-        let clampedOrigin = clampPanelOrigin(panelOrigin, panelSize: NSSize(width: panelWidth, height: panelHeight))
 
-        panel.setFrame(NSRect(origin: clampedOrigin, size: NSSize(width: panelWidth, height: panelHeight)), display: false)
+        panel.setFrame(NSRect(origin: panelOrigin, size: NSSize(width: panelWidth, height: panelHeight)), display: true)
         rootView.frame = NSRect(origin: .zero, size: NSSize(width: panelWidth, height: panelHeight))
 
         let pillFrame = NSRect(x: shadowInsetX, y: shadowInsetBottom, width: pillWidth, height: pillHeight)
@@ -410,69 +552,110 @@ final class FloatingHUDController {
         updateQuartzHitRect()
     }
 
-    // MARK: - Positioning & Dragging
+    // MARK: - Positioning & Cross-Display Dragging
 
-    private func preferredPillCenter(forPillSize pillSize: NSSize) -> NSPoint {
-        if panel.isVisible && isDragging {
-            return currentPillCenter()
-        }
-        let defaults = UserDefaults.standard
-        if defaults.object(forKey: Self.savedCenterXKey) != nil,
-           defaults.object(forKey: Self.savedCenterYKey) != nil
-        {
-            let saved = NSPoint(
-                x: defaults.double(forKey: Self.savedCenterXKey),
-                y: defaults.double(forKey: Self.savedCenterYKey)
-            )
-            if NSScreen.screens.contains(where: { $0.visibleFrame.insetBy(dx: -40, dy: -40).contains(saved) }) {
-                return saved
-            }
-        }
-        return defaultPillCenter()
+    private func allScreenBounds() -> [HUDScreenBounds] {
+        NSScreen.screens.map { HUDScreenBounds(frame: $0.frame, visibleFrame: $0.visibleFrame) }
     }
 
-    private func defaultPillCenter() -> NSPoint {
-        let screen = targetScreen()
-        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        return NSPoint(x: visible.midX, y: visible.minY + 64.0)
+    private func primaryDisplayHeight() -> CGFloat {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) {
+            return primary.frame.height
+        }
+        return NSScreen.screens.first?.frame.height ?? 0
+    }
+
+    private func resolvedPillOrigin(for pillSize: CGSize) -> CGPoint {
+        let screens = allScreenBounds()
+        if isDragging {
+            return currentPillOrigin()
+        }
+        if let anchor = sessionAnchorCenter {
+            let rawOrigin = CGPoint(
+                x: anchor.x - pillSize.width / 2.0,
+                y: anchor.y - pillSize.height / 2.0
+            )
+            let settled = HUDMultiScreenLayout.settledPillOrigin(
+                pillOrigin: rawOrigin,
+                pillSize: pillSize,
+                mouse: nil,
+                screens: screens
+            )
+            sessionAnchorCenter = NSPoint(
+                x: settled.x + pillSize.width / 2.0,
+                y: settled.y + pillSize.height / 2.0
+            )
+            return settled
+        }
+        let anchored = HUDMultiScreenLayout.anchoredPillOrigin(
+            near: NSEvent.mouseLocation,
+            pillSize: pillSize,
+            screens: screens
+        )
+        sessionAnchorCenter = NSPoint(
+            x: anchored.x + pillSize.width / 2.0,
+            y: anchored.y + pillSize.height / 2.0
+        )
+        return anchored
+    }
+
+    private func currentPillOrigin() -> CGPoint {
+        CGPoint(
+            x: panel.frame.minX + shadowInsetX,
+            y: panel.frame.minY + shadowInsetBottom
+        )
     }
 
     private func currentPillCenter() -> NSPoint {
-        let frame = panel.frame
+        let origin = currentPillOrigin()
         return NSPoint(
-            x: frame.minX + shadowInsetX + pillContainer.frame.width / 2.0,
-            y: frame.minY + shadowInsetBottom + pillHeight / 2.0
+            x: origin.x + pillContainer.frame.width / 2.0,
+            y: origin.y + pillHeight / 2.0
         )
     }
 
-    private func movePanel(by delta: NSPoint) {
-        let nextOrigin = NSPoint(x: panel.frame.origin.x + delta.x, y: panel.frame.origin.y + delta.y)
-        let clamped = clampPanelOrigin(nextOrigin, panelSize: panel.frame.size)
-        panel.setFrameOrigin(clamped)
+    private func beginDrag(at startMouse: NSPoint) {
+        isDragging = true
+        dragStartPanelOrigin = panel.frame.origin
+        dragStartMouse = startMouse
+        applyHoverStyle(true)
+    }
+
+    private func continueDrag(to currentMouse: NSPoint) {
+        guard let startOrigin = dragStartPanelOrigin, let startMouse = dragStartMouse else { return }
+        let nextOrigin = HUDMultiScreenLayout.draggedPanelOrigin(
+            startPanelOrigin: startOrigin,
+            startMouse: startMouse,
+            currentMouse: currentMouse
+        )
+        panel.setFrameOrigin(nextOrigin)
         updateQuartzHitRect()
     }
 
-    private func persistCurrentPillCenter() {
-        let center = currentPillCenter()
-        UserDefaults.standard.set(Double(center.x), forKey: Self.savedCenterXKey)
-        UserDefaults.standard.set(Double(center.y), forKey: Self.savedCenterYKey)
-    }
+    private func endDrag(at endMouse: NSPoint) {
+        isDragging = false
+        dragStartPanelOrigin = nil
+        dragStartMouse = nil
 
-    private func resetPositionToDefault(animated: Bool) {
-        UserDefaults.standard.removeObject(forKey: Self.savedCenterXKey)
-        UserDefaults.standard.removeObject(forKey: Self.savedCenterYKey)
-        let center = defaultPillCenter()
-        let targetOrigin = clampPanelOrigin(
-            NSPoint(
-                x: round(center.x - panel.frame.width / 2.0),
-                y: round(center.y - pillHeight / 2.0 - shadowInsetBottom)
-            ),
-            panelSize: panel.frame.size
+        let pillSize = pillContainer.frame.size
+        let settledPill = HUDMultiScreenLayout.settledPillOrigin(
+            pillOrigin: currentPillOrigin(),
+            pillSize: pillSize,
+            mouse: endMouse,
+            screens: allScreenBounds()
+        )
+        let targetOrigin = NSPoint(
+            x: round(settledPill.x - shadowInsetX),
+            y: round(settledPill.y - shadowInsetBottom)
         )
         let targetFrame = NSRect(origin: targetOrigin, size: panel.frame.size)
-        if animated {
+        sessionAnchorCenter = NSPoint(
+            x: settledPill.x + pillSize.width / 2.0,
+            y: settledPill.y + pillSize.height / 2.0
+        )
+        if abs(targetOrigin.x - panel.frame.origin.x) > 1 || abs(targetOrigin.y - panel.frame.origin.y) > 1 {
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.22
+                ctx.duration = 0.14
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().setFrame(targetFrame, display: true)
             }, completionHandler: { [weak self] in
@@ -484,32 +667,34 @@ final class FloatingHUDController {
         }
     }
 
-    private func clampPanelOrigin(_ origin: NSPoint, panelSize: NSSize) -> NSPoint {
-        let pillCenter = NSPoint(
-            x: origin.x + panelSize.width / 2.0,
-            y: origin.y + shadowInsetBottom + pillHeight / 2.0
+    private func reanchorNearCurrentMouse(animated: Bool) {
+        let pillSize = pillContainer.frame.size
+        let anchored = HUDMultiScreenLayout.anchoredPillOrigin(
+            near: NSEvent.mouseLocation,
+            pillSize: pillSize,
+            screens: allScreenBounds()
         )
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(pillCenter) }) ?? targetScreen()
-        guard let visible = screen?.visibleFrame else { return origin }
-
-        let pillWidth = panelSize.width - shadowInsetX * 2
-        let margin: CGFloat = 12
-        let minPillX = visible.minX + margin
-        let maxPillX = visible.maxX - pillWidth - margin
-        let minPillY = visible.minY + margin
-        let maxPillY = visible.maxY - pillHeight - margin
-
-        let clampedPillX = min(max(origin.x + shadowInsetX, minPillX), max(minPillX, maxPillX))
-        let clampedPillY = min(max(origin.y + shadowInsetBottom, minPillY), max(minPillY, maxPillY))
-        return NSPoint(x: round(clampedPillX - shadowInsetX), y: round(clampedPillY - shadowInsetBottom))
-    }
-
-    private func targetScreen() -> NSScreen? {
-        let mouse = NSEvent.mouseLocation
-        if let underMouse = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) {
-            return underMouse
+        sessionAnchorCenter = NSPoint(
+            x: anchored.x + pillSize.width / 2.0,
+            y: anchored.y + pillSize.height / 2.0
+        )
+        let targetOrigin = NSPoint(
+            x: round(anchored.x - shadowInsetX),
+            y: round(anchored.y - shadowInsetBottom)
+        )
+        let targetFrame = NSRect(origin: targetOrigin, size: panel.frame.size)
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self] in
+                self?.updateQuartzHitRect()
+            })
+        } else {
+            panel.setFrame(targetFrame, display: true)
+            updateQuartzHitRect()
         }
-        return NSScreen.main ?? NSScreen.screens.first
     }
 
     private func updateQuartzHitRect() {
@@ -517,20 +702,16 @@ final class FloatingHUDController {
             clearQuartzHitRect()
             return
         }
-        // Convert AppKit global pill frame (bottom-left primary origin) to Quartz top-left origin.
-        let pillGlobal = NSRect(
+        let pillGlobal = CGRect(
             x: panel.frame.minX + shadowInsetX,
             y: panel.frame.minY + shadowInsetBottom,
             width: pillContainer.frame.width,
             height: pillContainer.frame.height
         )
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let quartzRect = CGRect(
-            x: pillGlobal.minX,
-            y: primaryHeight - pillGlobal.maxY,
-            width: pillGlobal.width,
-            height: pillGlobal.height
-        ).insetBy(dx: -4, dy: -4)
+        let quartzRect = HUDMultiScreenLayout.quartzHitRect(
+            forAppKitPillFrame: pillGlobal,
+            primaryScreenHeight: primaryDisplayHeight()
+        )
 
         hitRectLock.lock()
         quartzHitRect = quartzRect
@@ -570,6 +751,10 @@ final class FloatingHUDController {
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
+        sessionAnchorCenter = nil
+        isDragging = false
+        dragStartPanelOrigin = nil
+        dragStartMouse = nil
         clearQuartzHitRect()
         guard panel.isVisible else { return }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -589,6 +774,10 @@ final class FloatingHUDController {
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
+        sessionAnchorCenter = nil
+        isDragging = false
+        dragStartPanelOrigin = nil
+        dragStartMouse = nil
         clearQuartzHitRect()
         panel.alphaValue = 0
         panel.orderOut(nil)
@@ -637,13 +826,13 @@ private final class _NonActivatingHUDPanel: NSPanel {
 private final class _HUDRootView: NSView {
     weak var pillContainer: NSView?
     var onHoverChanged: ((Bool) -> Void)?
-    var onDragBegan: (() -> Void)?
+    var onDragBegan: ((NSPoint) -> Void)?
     var onDragged: ((NSPoint) -> Void)?
-    var onDragEnded: (() -> Void)?
+    var onDragEnded: ((NSPoint) -> Void)?
     var onDoubleClick: (() -> Void)?
 
     private var trackingArea: NSTrackingArea?
-    private var lastMouseLocation: NSPoint?
+    private var dragStartMouse: NSPoint?
     private var draggedDuringPress = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -669,7 +858,7 @@ private final class _HUDRootView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if lastMouseLocation != nil {
+        if dragStartMouse != nil {
             NSCursor.closedHand.set()
         } else {
             NSCursor.openHand.set()
@@ -682,7 +871,7 @@ private final class _HUDRootView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        if lastMouseLocation == nil {
+        if dragStartMouse == nil {
             onHoverChanged?(false)
             NSCursor.arrow.set()
         }
@@ -693,30 +882,27 @@ private final class _HUDRootView: NSView {
             onDoubleClick?()
             return
         }
-        lastMouseLocation = NSEvent.mouseLocation
+        let start = NSEvent.mouseLocation
+        dragStartMouse = start
         draggedDuringPress = false
         NSCursor.closedHand.push()
-        onDragBegan?()
+        onDragBegan?(start)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let previous = lastMouseLocation else { return }
+        guard let start = dragStartMouse else { return }
         let current = NSEvent.mouseLocation
-        let delta = NSPoint(x: current.x - previous.x, y: current.y - previous.y)
-        if abs(delta.x) > 0.2 || abs(delta.y) > 0.2 {
+        if abs(current.x - start.x) > 0.2 || abs(current.y - start.y) > 0.2 {
             draggedDuringPress = true
-            onDragged?(delta)
         }
-        lastMouseLocation = current
+        onDragged?(current)
     }
 
     override func mouseUp(with event: NSEvent) {
-        if lastMouseLocation != nil {
+        if dragStartMouse != nil {
             NSCursor.pop()
-            lastMouseLocation = nil
-            if draggedDuringPress {
-                onDragEnded?()
-            }
+            dragStartMouse = nil
+            onDragEnded?(NSEvent.mouseLocation)
         }
         let local = convert(event.locationInWindow, from: nil)
         let inside = pillContainer?.frame.contains(local) == true

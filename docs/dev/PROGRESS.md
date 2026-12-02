@@ -70,7 +70,7 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | semantic_endpointing | — | **True**（闭合句末快通道 `0.50x`/问句 `0.45x`，下限 `0.80s`；未闭合/悬空词保持完整 `vad_end_silence`） |
 | 自定义热词 / 屏幕语境 | — | Settings 预置开发热词热更新；屏幕/光标语境默认 **OFF**（本地只读、自动跳过密码框） |
 | 本地口语顺稿 (`oral_polish`) | — | 默认 **Off**（0 MB 额外内存）；Settings 两档热切 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV Cache + 强守卫，关即卸载） |
-| 悬浮状态 HUD (`hud_enabled`) | — | 默认 **ON**；黑曜石毛玻璃非抢焦可拖动胶囊（7 柱声波、`Polishing…`、下载/校准进度，双击归位），Settings 即时开关 |
+| 悬浮状态 HUD (`hud_enabled`) | — | 默认 **ON**；黑曜石毛玻璃非抢焦胶囊，每次启动自动弹在当前鼠标正上方（主副多屏跟随 + 贴顶翻转），支持跨屏自由拖动、双击归位到鼠标上方，Settings 即时开关 |
 | 噪音重校准 | — | 菜单栏空闲可点 **Recalibrate Noise…**，原地 3s 60 分位重测底噪与 VAD 阈值并热更新 |
 | 识别语言 | Chinese | Settings…；持久化 Application Support |
 | ASR 模型 | Qwen3-ASR-0.6B | Settings…；默认 `mlx-community/Qwen3-ASR-0.6B-8bit`，可选 `mlx-community/Qwen3-ASR-1.7B-8bit` |

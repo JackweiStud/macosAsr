@@ -217,6 +217,10 @@ class FloatingHUDGuardrailTests(unittest.TestCase):
         self.assertIn("panel.orderFrontRegardless()", hud_src)
         self.assertIn("containsQuartzPoint", hud_src)
         self.assertIn("override func mouseDragged", hud_src)
+        self.assertIn("enum HUDMultiScreenLayout", hud_src)
+        self.assertIn("anchoredPillOrigin", hud_src)
+        self.assertIn("draggedPanelOrigin", hud_src)
+        self.assertIn("sessionAnchorCenter", hud_src)
         self.assertNotIn("makeKeyAndOrderFront", hud_src)
 
         hotkey_src = (root / "MacApp/macosAsrApp/GlobalHotkeyMonitor.swift").read_text()

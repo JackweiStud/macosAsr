@@ -152,7 +152,7 @@ Without this, the menu still works; **⌥Z** only works globally after authoriza
 3. Speak (Chinese or English — set language under **Settings…**)
 4. Press **⌥Z** again to stop (or **Stop Live Dictation**)
 
-While dictating, the menu bar shows **`🟢 Dictating…`** alongside a minimal non-activating floating HUD capsule (showing a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` status; drag to move anywhere with saved position, double-click to recenter, never steals focus or interrupts dictation).
+While dictating, the menu bar shows **`🟢 Dictating…`** alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` status; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
 
 After startup calibration, the microphone is closed while idle; the macOS recording indicator should only appear during calibration or active dictation. If you type or click while dictating, the app discards the current uncommitted ASR pending text and only appends afterward, so it does not backspace over what you just entered.
 
