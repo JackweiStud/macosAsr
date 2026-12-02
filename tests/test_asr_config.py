@@ -25,6 +25,7 @@ class AsrConfigTests(unittest.TestCase):
         self.assertIn("sample_rate=16000", summary)
         self.assertIn("partial_interval=0.50s", summary)
         self.assertIn("partial_min_audio=0.60s", summary)
+        self.assertIn("partial_min_voiced=0.45s", summary)
         self.assertIn("partial_max_audio=8.00s", summary)
         self.assertIn("partial_roll_min=8.00s", summary)
         self.assertIn("partial_roll_silence=0.40s", summary)

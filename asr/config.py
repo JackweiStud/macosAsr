@@ -24,6 +24,7 @@ class AsrConfig:
     input_block_seconds: float = 0.02  # 麦克风每次读块时长
     partial_interval_seconds: float = 0.5  # live 刷新间隔；可用 MACOSASR_PARTIAL_INTERVAL 覆盖
     partial_min_audio_seconds: float = 0.60  # 发出 partial 所需最短音频
+    partial_min_voiced_seconds: float = 0.45  # 首个 partial 前所需有效人声时长（排除 pre-roll 静音，防句首提示词回声）
     # 计算窗口目标长度；到期滚动音频并保留可修改尾部，不结束逻辑句。
     # 0 仅关闭目标滚动，资源硬上限仍然生效。
     partial_max_audio_seconds: float = 8.0
@@ -93,6 +94,7 @@ class AsrConfig:
             f"input_block={self.input_block_seconds:.2f}s "
             f"partial_interval={self.partial_interval_seconds:.2f}s "
             f"partial_min_audio={self.partial_min_audio_seconds:.2f}s "
+            f"partial_min_voiced={self.partial_min_voiced_seconds:.2f}s "
             f"partial_max_audio={self.partial_max_audio_seconds:.2f}s "
             f"partial_roll_min={self.partial_roll_min_seconds:.2f}s "
             f"partial_roll_silence={self.partial_roll_silence_seconds:.2f}s "

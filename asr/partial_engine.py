@@ -78,6 +78,7 @@ class _UtteranceState:
     last_partial_voice_at: float | None = None
     transcript: RollingTranscript = dataclasses.field(default_factory=RollingTranscript)
     audio_seconds: float = 0.0
+    voiced_seconds: float | None = None
     last_checkpoint_audio_seconds: float | None = None
     window_has_voice: bool = True
     streaming_session: Qwen3StreamingSession | None = None
@@ -790,6 +791,7 @@ class PartialEngine:
                                 speech_started_at=self._voiced_run_started_at,
                                 speech_started_at_unix=self._voiced_run_started_at + self._clock_offset(),
                                 audio_seconds=self._audio_seconds(list(self._pre_roll)),
+                                voiced_seconds=self._voiced_run_seconds,
                             )
                             self._voiced_run_seconds = 0.0
                             self._voiced_run_started_at = None
@@ -815,12 +817,27 @@ class PartialEngine:
                     utterance.last_voice_at = block.captured_at
                     utterance.silence_run_seconds = 0.0
                     utterance.speculative_final = None
+                    if utterance.voiced_seconds is not None:
+                        utterance.voiced_seconds += len(block.samples) / float(cfg.sample_rate)
                 else:
                     utterance.silence_run_seconds += len(block.samples) / float(cfg.sample_rate)
         return False
 
     def _audio_seconds(self, blocks: list[AudioBlock]) -> float:
         return sum(len(block.samples) for block in blocks) / float(self._config.sample_rate)
+
+    def _has_min_partial_audio(self, utterance: _UtteranceState, utterance_seconds: float) -> bool:
+        cfg = self._config
+        if utterance_seconds < cfg.partial_min_audio_seconds:
+            return False
+        if utterance.voiced_seconds is None:
+            return True
+        # Pre-roll silence (default 0.50s = ~0.30s silence + 0.20s speech) inflates
+        # utterance_seconds at utterance start; require enough genuine voiced speech
+        # before the first partial so Qwen3-ASR does not decode a mostly-silent clip
+        # and echo system_prompt.
+        min_voiced = min(cfg.partial_min_audio_seconds, max(0.0, cfg.partial_min_voiced_seconds))
+        return utterance.voiced_seconds >= min_voiced - 1e-9
 
     def _use_native_streaming(self) -> bool:
         return (
@@ -924,7 +941,7 @@ class PartialEngine:
             ):
                 return
             if (
-                utterance_seconds >= cfg.partial_min_audio_seconds
+                self._has_min_partial_audio(utterance, utterance_seconds)
                 and now - utterance.last_partial_at >= cfg.partial_interval_seconds
             ):
                 partial_call_at = time.perf_counter()
@@ -933,7 +950,6 @@ class PartialEngine:
                 session = self._get_streaming_session(utterance)
                 step = session.decode(utterance.blocks, effective_cfg, is_final=False)
                 utterance.last_partial_at = partial_call_at
-                utterance.last_partial_voice_at = voice_snapshot
                 utterance.max_partial_ms = max(utterance.max_partial_ms, step.elapsed_ms)
                 if is_prompt_echo_hallucination(step.text, effective_cfg.system_prompt, utterance_seconds):
                     # Critical: clear committed/tail tokens so a dropped prompt-echo partial
@@ -942,6 +958,7 @@ class PartialEngine:
                     utterance.speculative_final = None
                     logger.warning("dropped prompt_echo partial u=%s audio_s=%.2f", utterance.utterance_id, utterance_seconds)
                     return
+                utterance.last_partial_voice_at = voice_snapshot
                 partial_text = utterance.transcript.update(step.text)
                 self._publish_partial(utterance, partial_text, partial_call_at)
                 logger.debug(
@@ -967,7 +984,7 @@ class PartialEngine:
         )
 
         if (
-            utterance_seconds >= cfg.partial_min_audio_seconds
+            self._has_min_partial_audio(utterance, utterance_seconds)
             and within_partial_window
             and now - utterance.last_partial_at >= cfg.partial_interval_seconds
         ):

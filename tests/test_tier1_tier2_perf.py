@@ -548,6 +548,171 @@ class PlanASweetSpotPolishTests(unittest.TestCase):
         self.assertEqual(dangling.mode, "full_wait")
         self.assertAlmostEqual(dangling.threshold_seconds, 1.50)
 
+    def test_first_partial_waits_for_min_voiced_audio_past_preroll(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        class _CB:
+            def on_partial(self, _u, t, _s): events.append(("partial", t))
+            def on_final(self, _u, t, _s): events.append(("final", t))
+            def on_filtered(self, _u, _t, r, _s): events.append(("filtered", r))
+            def on_warning(self, _m, _c): pass
+            def on_error(self, m): raise AssertionError(m)
+
+        cfg = AsrConfig(
+            sample_rate=100,
+            input_block_seconds=0.05,
+            partial_interval_seconds=0.0,
+            partial_min_audio_seconds=0.60,
+            partial_min_voiced_seconds=0.45,
+            vad_pre_roll_seconds=0.50,
+            vad_start_speech_seconds=0.20,
+            vad_end_silence_seconds=1.50,
+            speculative_final_prefetch_enabled=False,
+        )
+        engine = PartialEngine(cfg, _CB())
+        engine._model = object()
+        engine._active_threshold = 0.05
+        engine._calibrated = True
+        engine._configure_pre_roll()
+        engine.set_listening(True)
+
+        decode_calls: list[int] = []
+
+        class _CountSession:
+            def decode(self, blocks, _cfg, *, is_final=False, mutate_session=True):
+                decode_calls.append(len(blocks))
+                return StreamingStepResult("现在开始测试。", 0, 6, 0, 1, 20.0)
+
+            def reset(self) -> None:
+                pass
+
+        silence = np.zeros(5, dtype=np.float32)
+        speech = np.full(5, 0.2, dtype=np.float32)
+
+        # 0.30s pre-roll silence + 0.30s speech = 0.60s total, but only 0.30s voiced (< 0.45s).
+        for i in range(6):
+            engine._audio_queue.put_nowait(AudioBlock(silence, i * 0.05))
+        for i in range(6, 12):
+            engine._audio_queue.put_nowait(AudioBlock(speech, i * 0.05))
+        engine._drain_audio_blocks()
+        self.assertIsNotNone(engine._utterance)
+        assert engine._utterance is not None
+        engine._utterance.streaming_session = _CountSession()  # type: ignore[assignment]
+
+        with patch.object(engine, "_use_native_streaming", return_value=True):
+            engine._process_active_utterance(1.5)
+            # Must NOT fire premature partial at 0.60s when voiced audio is only 0.30s.
+            self.assertEqual(decode_calls, [])
+
+            # Add 0.15s silence (total 0.75s, still 0.30s voiced): still suppressed.
+            for i in range(12, 15):
+                engine._audio_queue.put_nowait(AudioBlock(silence, i * 0.05))
+            engine._drain_audio_blocks()
+            engine._process_active_utterance(1.5)
+            self.assertEqual(decode_calls, [])
+
+            # Add 0.15s more speech (now 0.45s voiced): first partial fires cleanly.
+            for i in range(15, 18):
+                engine._audio_queue.put_nowait(AudioBlock(speech, i * 0.05))
+            engine._drain_audio_blocks()
+            engine._process_active_utterance(1.5)
+            self.assertEqual(len(decode_calls), 1)
+            self.assertEqual(events, [("partial", "现在开始测试。")])
+
+    def test_streaming_decoder_early_aborts_prompt_echo_without_polluting_state(self) -> None:
+        import types
+        import mlx.core as mx
+        from mlx_lm.models.cache import KVCache
+        from asr.streaming_decoder import Qwen3StreamingSession, _PROMPT_KV_CACHE
+
+        # Token ids 10..29 decode to an echo of the system_prompt ("常用术语：FastAPI").
+        echo_pieces = [
+            "常", "用", "术", "语", "：", "Fast", "API", "，", "Post", "gre",
+            "SQL", "，", "Dock", "er", "，", "Ng", "inx", "。",
+        ]
+
+        class _FakeTok:
+            def encode(self, text: str) -> list[int]:
+                return [1, 2] if "system" in text else [3, 4]
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+                return "".join(echo_pieces[i - 10] for i in ids if 10 <= i < 10 + len(echo_pieces))
+
+        class _FakeEmbeds:
+            def __call__(self, ids: mx.array) -> mx.array:
+                return mx.ones((ids.shape[0], ids.shape[1], 4), dtype=mx.float32)
+
+        class _FakeBackbone:
+            def __init__(self) -> None:
+                self.embed_tokens = _FakeEmbeds()
+                self.step_calls = 0
+
+            def __call__(self, *, inputs_embeds: mx.array, cache: list[KVCache]) -> mx.array:
+                seq_len = int(inputs_embeds.shape[1])
+                self.step_calls += 1
+                k = mx.ones((1, 1, seq_len, 4), dtype=mx.float32)
+                v = mx.ones((1, 1, seq_len, 4), dtype=mx.float32)
+                cache[0].update_and_fetch(k, v)
+                return inputs_embeds
+
+        class _SequentialEchoLMHead:
+            def __init__(self) -> None:
+                self.next_tok = 10
+
+            def __call__(self, hidden: mx.array) -> mx.array:
+                b, s, _ = hidden.shape
+                tok = min(self.next_tok, 10 + len(echo_pieces) - 1)
+                self.next_tok += 1
+                logits = np.zeros((b, s, 151646), dtype=np.float32)
+                logits[:, :, tok] = 10.0
+                return mx.array(logits)
+
+        class _FakeFE:
+            n_fft = 400
+            hop_length = 160
+            mel_filters = np.ones((201, 128), dtype=np.float32)
+
+        class _FakeInner:
+            def __init__(self) -> None:
+                self.config = types.SimpleNamespace(
+                    audio_config=types.SimpleNamespace(n_window_infer=800),
+                    audio_token_id=151676,
+                    support_languages=["Chinese"],
+                )
+                self._feature_extractor = _FakeFE()
+                self._tokenizer = _FakeTok()
+                self.model = _FakeBackbone()
+                self.lm_head = _SequentialEchoLMHead()
+
+            def make_cache(self) -> list[KVCache]:
+                return [KVCache()]
+
+            def get_audio_features(self, sub_mel: mx.array, _mask) -> mx.array:
+                return mx.ones((max(1, int(sub_mel.shape[2]) // 10), 4), dtype=mx.float32)
+
+            def _build_prompt(self, *_a, **_kw):
+                raise AssertionError("fast 3-layer KV path expected")
+
+        inner = _FakeInner()
+        _PROMPT_KV_CACHE.pop(id(inner), None)
+        try:
+            sess = Qwen3StreamingSession(inner)
+            cfg = AsrConfig(
+                system_prompt="常用术语：FastAPI, PostgreSQL, Docker, Nginx",
+                stream_min_chunk_duration=0.0,
+                streaming_unfixed_chunks=1,
+            )
+            blocks = [AudioBlock(np.zeros(160 * 80, dtype=np.float32), captured_at=0.0)]  # 0.8s
+            res = sess.decode(blocks, cfg, is_final=False)
+            # Must early-abort at 10 generated tokens instead of running the full token budget.
+            self.assertEqual(res.generated_tokens, 10)
+            self.assertIn("常用术语：FastAPI", res.text)
+            # Aborted echo must never commit tokens or pollute tail draft state.
+            self.assertEqual(sess.committed_token_count, 0)
+            self.assertEqual(sess._last_tail_tokens, [])
+        finally:
+            _PROMPT_KV_CACHE.pop(id(inner), None)
+
 
 if __name__ == "__main__":
     unittest.main()

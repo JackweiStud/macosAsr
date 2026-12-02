@@ -30,9 +30,42 @@ _COMPLETE_SHORT_CLOSURES = frozenset({
 # than an unfinished "modifier + 的 + [noun]" phrase.
 _COMPLETE_DE_ENDINGS = (
     "好的", "对的", "是的", "可以的", "没问题的", "不错的", "挺不错的",
-    "挺好的", "合理的", "正常的", "一样的", "一样的", "正确的", "准确的",
-    "流畅的", "明显的", "有效的", "成功的", "满意的", "认可的", "可以的",
+    "挺好的", "合理的", "正常的", "一样的", "正确的", "准确的",
+    "流畅的", "明显的", "有效的", "成功的", "满意的", "认可的",
     "没关系的", "知道的", "明白的", "可能的", "必须的", "需要的", "值得的",
+    "没毛病的", "挺快的", "蛮快的", "挺顺手的", "够用的", "确实的",
+)
+
+# Subordinate/conditional clause openers that should remain on full_wait when
+# ending in "的。" even if they contain "是...的" or degree adverbs.
+_SUBORDINATE_DE_OPENERS = (
+    "如果", "假如", "要是", "只要", "虽然", "尽管", "既然", "因为",
+    "由于", "为了", "关于", "针对", "对于", "按照", "根据", "当",
+)
+
+# Polar / existential "...的" closures (e.g. "还有没有其他需要做突破的。",
+# "看看有没有需要补充的。", "你觉得是不是这样设计的。").
+_CLOSED_DE_POLAR_RE = re.compile(
+    r"(?:还有没有|有没有|是不是|能不能|会不会|要不要|需不需要|值不值得|可不可以)"
+    r"(?!(?:一个|这个|那个|这种|那种))"
+    r".+的$"
+)
+
+# Copular / cleft "是...的" closures (e.g. "这个功能本来就是这样实现的。",
+# "它默认不是开启的。"), excluding conjunctions like "但是/可是/要是" and
+# unfinished determiner modifiers like "是一个比较快的".
+_CLOSED_DE_COPULAR_RE = re.compile(
+    r"(?:不是|就是|都是|也是|应该是|确实是|本来是|算是|(?<![但可要于或若凡])是)"
+    r"(?!(?:一个|两个|几个|这个|那个|这种|那种|某个|每个|一些|这些|那些))"
+    r".{2,}的$"
+)
+
+# Predicative degree-adverb "...的" closures (e.g. "响应速度蛮快的。", "用起来挺顺手的。"),
+# guarding against pre-nominal modifiers like "我想要一个很快的[方案]".
+_CLOSED_DE_DEGREE_RE = re.compile(
+    r"(?<!一个)(?<!两个)(?<!几个)(?<!这个)(?<!那个)(?<!这种)(?<!那种)"
+    r"(?<!某个)(?<!每个)(?<!一些)(?<!这些)(?<!那些)(?<!个)"
+    r"(?:还挺|还蛮|还算|挺|蛮|非常|特别|相当|很)[\u4e00-\u9fff]{1,4}的$"
 )
 
 # Multi-character Chinese transitions, conjunctions, auxiliaries, and
@@ -98,6 +131,18 @@ def _has_unclosed_delimiters(text: str) -> bool:
     return False
 
 
+def _is_closed_de_clause(last_clause: str) -> bool:
+    if any(last_clause.endswith(ok) for ok in _COMPLETE_DE_ENDINGS):
+        return True
+    if last_clause.startswith(_SUBORDINATE_DE_OPENERS):
+        return False
+    return bool(
+        _CLOSED_DE_POLAR_RE.search(last_clause)
+        or _CLOSED_DE_COPULAR_RE.search(last_clause)
+        or _CLOSED_DE_DEGREE_RE.search(last_clause)
+    )
+
+
 def _is_dangling_ending(body: str, last_clause: str) -> str | None:
     ascii_match = _TRAILING_ASCII_WORD_RE.search(body)
     if ascii_match:
@@ -110,7 +155,7 @@ def _is_dangling_ending(body: str, last_clause: str) -> str | None:
             return "dangling_zh_phrase"
 
     if last_clause and last_clause[-1] == "的":
-        if any(last_clause.endswith(ok) for ok in _COMPLETE_DE_ENDINGS):
+        if _is_closed_de_clause(last_clause):
             return None
         return "dangling_de"
 

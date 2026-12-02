@@ -22,7 +22,7 @@ from typing import Any
 
 import numpy as np
 
-from asr.asr_core import AudioBlock, normalize_text
+from asr.asr_core import AudioBlock, is_prompt_echo_hallucination, normalize_text
 from asr.config import AsrConfig
 from asr.oral_polisher import verify_speculative_step
 
@@ -543,11 +543,15 @@ class Qwen3StreamingSession:
             and (is_final or step_num > max(0, config.streaming_unfixed_chunks))
         )
         prefix_tokens = list(self._committed_token_ids) if use_prefix else []
-        max_new_tokens = min(512, max(64, int(audio_seconds * 14) - len(prefix_tokens) + 64))
+        # Scale decode budget to actual audio duration so short clips cannot burn 64+
+        # runaway tokens on a prompt-echo hallucination while keeping plenty of headroom.
+        budget_total = max(24, int(audio_seconds * 14) + 16)
+        max_new_tokens = min(512, max(16, budget_total - len(prefix_tokens)))
 
         # 3. Fast 3-layer Decoder KV Cache + 1-Pass Partial-Draft Speculative Verification path.
         prompt_entry = _get_or_build_prompt_kv(inner, config.language, config.system_prompt or None)
         spec_verified = 0
+        aborted_prompt_echo = False
         if prompt_entry is not None:
             # Never exceed available blocks for frozen KV cache (e.g. if final trim shrank num_blocks).
             safe_frozen_limit = min(contiguous_frozen_blocks, max(0, num_blocks - 1))
@@ -618,6 +622,11 @@ class Qwen3StreamingSession:
                     generated.append(first_tok)
 
             # Decode only the remaining unverified tail tokens (often 0 steps on final!).
+            check_echo_abort = (
+                not prefix_tokens
+                and audio_seconds <= 3.5
+                and bool(config.system_prompt)
+            )
             while not hit_eos and len(generated) < max_new_tokens:
                 step_arr = mx.array([[generated[-1]]], dtype=mx.int32)
                 step_embeds = inner.model.embed_tokens(step_arr)
@@ -627,6 +636,11 @@ class Qwen3StreamingSession:
                 if next_tok in _EOS_TOKEN_IDS:
                     break
                 generated.append(next_tok)
+                if check_echo_abort and len(generated) == 10:
+                    probe = inner._tokenizer.decode(generated, skip_special_tokens=True)
+                    if is_prompt_echo_hallucination(probe, config.system_prompt, audio_seconds):
+                        aborted_prompt_echo = True
+                        break
 
             if freeze_end_offset is not None and all(
                 int(layer.state[0].shape[2]) >= freeze_end_offset for layer in cache
@@ -666,7 +680,7 @@ class Qwen3StreamingSession:
                 generated.append(token_id)
 
         full_tokens = prefix_tokens + generated
-        if mutate_session and not is_final:
+        if mutate_session and not is_final and not aborted_prompt_echo:
             if step_num >= max(1, config.streaming_unfixed_chunks):
                 candidate = _trim_safe_prefix_tokens(
                     full_tokens,

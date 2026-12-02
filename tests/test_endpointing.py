@@ -77,6 +77,40 @@ class SemanticEndpointingUnitTests(unittest.TestCase):
         )
         self.assertEqual(pred_de.mode, "fast_close")
 
+    def test_structural_closed_de_clauses_fast_close_while_modifiers_hold_full_wait(self) -> None:
+        closed_cases = [
+            "然后再用阿姆达尔定律再扫描一次，还有没有其他需要做突破的。",
+            "看看有没有需要补充的。",
+            "你觉得是不是这样设计的。",
+            "这个功能本来就是这样实现的。",
+            "这段日志是用新版本跑出来的。",
+            "它默认不是开启的。",
+            "整体响应速度蛮快的。",
+            "现在用起来挺顺手的。",
+        ]
+        for text in closed_cases:
+            with self.subTest(closed=text):
+                dec = compute_end_silence_threshold(2.0, text, partial_fresh=True, config=self.cfg)
+                self.assertEqual(dec.mode, "fast_close")
+                self.assertAlmostEqual(dec.threshold_seconds, 1.0)
+
+        dangling_cases = [
+            "我们正在优化的。",
+            "刚才修改完的。",
+            "这是一个比较快的。",
+            "我想要一个很快的。",
+            "但是我们正在优化的。",
+            "如果是这样设计的。",
+            "因为这是昨天改的。",
+            "是不是的。",
+            "有没有一个比较快的。",
+        ]
+        for text in dangling_cases:
+            with self.subTest(dangling=text):
+                dec = compute_end_silence_threshold(2.0, text, partial_fresh=True, config=self.cfg)
+                self.assertEqual(dec.mode, "full_wait")
+                self.assertAlmostEqual(dec.threshold_seconds, 2.0)
+
     def test_dangling_conjunctions_fragments_and_mid_thought_stay_on_full_wait(self) -> None:
         cases = [
             "我们使用。",
