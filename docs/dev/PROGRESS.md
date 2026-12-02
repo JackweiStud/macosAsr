@@ -11,8 +11,13 @@
 2. 落地 **Qwen3-ASR 原生 8s `AudioEncoder` 块缓存 + Assistant Prefix Rollback 流式引擎**（`asr/streaming_decoder.py`），32s 长句实测 `max_partial_ms=374ms`、0 次切窗对齐失败
 3. 落地 **语义标点双速断句**（`asr/endpointing.py`）与 60 分位抗噪启动校准 + 空闲底噪向下自愈
 4. 落地 **Settings 自定义热词词典热更新** + **可选本地屏幕/光标语境读取（默认关闭、跳过密码框）** + **短噪声 Prompt 回声幻觉过滤**
-5. **Top 1 — 可选两档本地口语顺稿器**（`asr/oral_polisher.py`）：`Off`（默认，0 内存）与 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV Cache 复用 + 强数学守卫），热切换按需加载/卸载，实测顺稿 `196–406 ms`
+5. **Top 1 — 可选两档本地口语顺稿器**（`asr/oral_polisher.py`）：`Off`（默认，0 内存）与 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV Cache + **Prompt-Lookup Copy-Speculative 无损推测解码** + 强数学守卫），热切换按需加载/卸载，实测顺稿 **`84–329 ms`** 且在静音期内被推测预跑完全隐藏
 6. **Top 2 — 非抢焦可拖动黑曜石悬浮 HUD + 首次下载进度 + 噪音重校准**（`FloatingHUDController.swift`、`asr/model_download.py`）：7 柱实时声波、`Polishing…` 状态、菜单栏 `⏳ XX%` 与 `Recalibrate Noise…` 原地重校准
+7. **Tier 1 + Tier 2 全链路提速与收口**：
+   - `asr/streaming_decoder.py`：增量 Whisper STFT/Mel + **三层 Decoder KV 缓存**（静态提示词 + 单次前向因果切片冻结 8s 音频块 KV）+ 1-Pass Partial-Draft 推测校验 + 短音频 token 上限收紧与 prompt 回声早停
+   - `asr/partial_engine.py`：静音期（`0.32s+`）后台推测预跑 `final + 顺稿`（实测 **100% 命中、`final_ms = 0.0–0.1 ms`**）+ `on_final` 后延迟清 GPU 缓存 + 首帧 `≥ 0.45s` 有效人声门槛防 `0.6s` 回声 + 并行底噪采样与单次原生预热（冷启动 **`6.9s → 3.5–3.7s`**）
+   - `asr/endpointing.py`：闭合句末 `0.65s` 快通道甜点 + 闭合中文「……的。」结构断句（保留悬空定语/从句 `1.5s` 保护）
+   - `MacApp/macosAsrApp/TextInjector.swift` & `scripts/build_macapp.sh`：Release `-O -whole-module-optimization` 编译 + 原子 AX 区间替换与 UTF-16 分块 `CGEvent` 注入（实测 `final → 落盘` 中位 `4 ms`）
 
 ## Next actions（后续候选）
 
@@ -44,6 +49,7 @@
 | 突破点 4：热词词典与可选屏幕语境 | ✅ | Settings 预置开发热词支持增删改即时热更新；`ScreenContextReader` 默认关闭、自动跳过密码框；增加 Prompt 回声过滤护栏 |
 | Top 1：两档本地口语顺稿器 | ✅ | `asr/oral_polisher.py` + Settings 两档热切换（`Off` / `Local LLM`）；`Qwen3-1.7B-4bit` Prefix KV Cache 复用（196–406ms）、按需加载/卸载与强守卫 |
 | Top 2：悬浮 HUD / 下载进度 / 噪音重校准 | ✅ | `FloatingHUDController.swift` 黑曜石非抢焦可拖动胶囊（7 柱声波 + LED 呼吸灯 + 记忆位置/双击复位）；`model_download.py` 字节级进度 `⏳ XX%`；`Recalibrate Noise…` |
+| Tier 1 + Tier 2 全链路提速 | ✅ | Copy-Speculative 顺稿 + 三层 ASR KV（单次前向 8s 冻结）+ 静音期推测预跑（`final_ms ≈ 0.1ms`）+ 并行校准/单次预热（冷启 `~3.6s`）+ `0.65s` 甜点与闭合「的。」断句 + `0.45s` 有效人声首帧防回声 + 原子 AX / 分块 CGEvent 注入 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
 
@@ -66,10 +72,10 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 参数 | SDD 默认 | 当前 |
 |------|----------|------|
 | partial_interval | 0.25s | **0.5s**（Settings 实时热更新；`MACOSASR_PARTIAL_INTERVAL` 可覆盖） |
-| native_streaming | — | **True**（`Qwen3StreamingSession`：8s 块缓存 + `unfixed_tokens=6` 前缀回退，单段上限 48s 自动封窗续写） |
-| semantic_endpointing | — | **True**（闭合句末快通道 `0.50x`/问句 `0.45x`，下限 `0.80s`；未闭合/悬空词保持完整 `vad_end_silence`） |
+| native_streaming | — | **True**（`Qwen3StreamingSession`：增量 Mel + 8s 块缓存 + 三层 Decoder KV 单次前向冻结 + `unfixed_tokens=6` 前缀回退 + 静音期 `0.32s` 推测预跑，首帧要求 `≥ 0.45s` 有效人声，单段上限 48s 自动封窗续写） |
+| semantic_endpointing | — | **True**（闭合句末快通道 `0.43x`/问句 `0.40x`，下限 **`0.65s`**，支持闭合「……的。」结构句式；未闭合/悬空词保持完整 `vad_end_silence`） |
 | 自定义热词 / 屏幕语境 | — | Settings 预置开发热词热更新；屏幕/光标语境默认 **OFF**（本地只读、自动跳过密码框） |
-| 本地口语顺稿 (`oral_polish`) | — | 默认 **Off**（0 MB 额外内存）；Settings 两档热切 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV Cache + 强守卫，关即卸载） |
+| 本地口语顺稿 (`oral_polish`) | — | 默认 **Off**（0 MB 额外内存）；Settings 两档热切 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV + Copy-Speculative 推测解码 + 强守卫，静音期预跑隐藏，关即卸载） |
 | 悬浮状态 HUD (`hud_enabled`) | — | 默认 **ON**；黑曜石毛玻璃非抢焦胶囊，每次启动自动弹在当前鼠标正上方（主副多屏跟随 + 贴顶翻转），支持跨屏自由拖动、双击归位到鼠标上方，Settings 即时开关 |
 | 噪音重校准 | — | 菜单栏空闲可点 **Recalibrate Noise…**，原地 3s 60 分位重测底噪与 VAD 阈值并热更新 |
 | 识别语言 | Chinese | Settings…；持久化 Application Support |
@@ -101,5 +107,6 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 2026-10-16 | `RollingTranscript`：分离 8s 计算窗口与语义定稿，跨窗保持同一 `utterance_id` |
 | 2026-11-24 | 四项核心突破落地：BPE 空格修复 + Qwen3-ASR 原生 8s 块缓存/Prefix Rollback 流式 + 语义标点双速断句 + Settings 热词热更新/可选 AX 屏幕语境/Prompt 回声过滤 |
 | 2026-11-24 | Top 1 & Top 2 落地：两档本地 `Qwen3-1.7B-4bit` 口语顺稿器（Prefix KV Cache + 强守卫）+ 黑曜石非抢焦可拖动悬浮 HUD + 首次下载字节级进度 `⏳ XX%` + `Recalibrate Noise…` |
+| 2026-12-02 | Tier 1 + Tier 2 全链路提速与收口：Copy-Speculative 顺稿、三层 ASR KV（单次前向 8s 冻结）、静音期推测预跑（`final_ms ≈ 0.1ms`）、并行校准与单次预热（冷启 `6.9s → 3.5–3.7s`）、`0.65s` 甜点与闭合「的。」结构断句、`0.45s` 有效人声首帧防回声、原子 AX / 分块 CGEvent 注入 |
 
 Agent 交接归档见 [`archive/AGENT_HANDOFF.md`](./archive/AGENT_HANDOFF.md)。

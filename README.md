@@ -126,7 +126,7 @@ Expected: `Signed with: macosAsr Local`
 ./scripts/launch_macapp.sh
 ```
 
-Menu bar shows **`⏳ ASR`** (or **`⏳ 42%`** with floating progress capsule on first-time model download), then **`🎤 ASR`** after ~30s (model load + warmup + 3s noise calibration — stay quiet).
+Menu bar shows **`⏳ ASR`** (or **`⏳ 42%`** with floating progress capsule on first-time model download), then **`🎤 ASR`** in ~**3.5–4s** once models are cached (parallel noise calibration + single-pass native warmup — stay quiet briefly).
 
 > You do **not** need to run `python -m asr_daemon` manually; the app starts it. If ambient noise changes later, click **Recalibrate Noise…** in the menu bar while idle for an instant 3s recalibration without restarting.
 
@@ -230,14 +230,15 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 - **Custom hotwords / terms**: pre-populated with common developer terms, editable and hot-applied via **Save & Apply** to improve mixed-language technical terminology accuracy
 - **Oral polish (2 modes, hot-switched without restart)**:
   - `Off (default, raw dictation)`: 0 extra RAM, 0 extra latency, verbatim dictation
-  - `Local LLM (rules + Qwen3 1.7B)`: end-of-utterance local smoothing (deterministic filler/stutter rules + lazy-loaded `mlx-community/Qwen3-1.7B-4bit` with Prefix KV Cache reuse + strict anti-truncation/anti-expansion/term-preservation guardrails; ~200–450 ms per utterance, ~1 GB RAM loaded on demand and freed immediately when switched back to `Off`)
+  - `Local LLM (rules + Qwen3 1.7B)`: end-of-utterance local smoothing (deterministic filler/stutter rules + lazy-loaded `mlx-community/Qwen3-1.7B-4bit` with Prefix KV Cache reuse + bit-exact Prompt-Lookup Copy-Speculative decoding + strict anti-truncation/anti-expansion/term-preservation guardrails; ~85–330 ms hidden inside the end-of-speech silence window via speculative prefetch, ~1 GB RAM loaded on demand and freed immediately when switched back to `Off`)
 - **Read active window & cursor context (off by default)**: opt-in local-only context capture at `⌥Z` start (reads active window title and up to 120 chars before the cursor; never logged; automatically skips password fields and credential managers)
 - **Show floating status HUD capsule while dictating (on by default)**: toggles the draggable non-activating HUD capsule immediately
 
 **Streaming & endpointing (enabled by default)**:
 
-- **Native Qwen3-ASR 8s block-cached + Prefix Rollback streaming**: caches completed 8s `AudioEncoder` blocks and monotonically commits stable prefix tokens while keeping the trailing ~6 tokens (2–3s) revisable, eliminating 8s pauses, BPE space loss, and large backspace flickers up to 48s per segment.
-- **Semantic dual-speed endpointing**: closes complete declarative/question sentences quickly (~0.9s–1.0s when end-wait is 2.0s) while holding the full configured `Sentence end wait` on mid-thought pauses, conjunctions, or unfinished clauses.
+- **Native Qwen3-ASR 8s block-cached + 3-layer KV + speculative streaming**: caches completed 8s `AudioEncoder` blocks, freezes static prompt + completed 8s audio block KV in a single causal pass, gates the first partial on `≥ 0.45s` voiced speech (with prompt-echo early-abort) to avoid cold-start hallucinations, and speculatively prefetches final ASR + oral polish during the trailing silence window (`0.32s+`) for `~0.1 ms` finalization tail latency.
+- **Semantic dual-speed endpointing**: closes complete declarative/question sentences (including closed Mandarin `……的。` predicates) quickly (`0.65s` on the default `1.5s` end-wait) while holding the full configured `Sentence end wait` on mid-thought pauses, conjunctions, or unfinished modifiers.
+- **Atomic AX + chunked CGEvent injection**: uses verified atomic Accessibility range replacement (`< 1 ms`, zero flicker) on native text inputs and falls back seamlessly to chunked UTF-16 `CGEvent` injection elsewhere.
 
 ---
 
