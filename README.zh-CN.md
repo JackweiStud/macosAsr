@@ -12,6 +12,7 @@
 
 - **本地推理**：Qwen3-ASR + MLX，音频不出本机。
 - **说哪写哪**：识别结果直接写到当前 App 的光标处，不用复制、切换、再粘贴。
+- **端侧实时跨语种翻译**：可选「中说英出 / 中说法出 / 英说中出」等模式，菜单栏一键热切换（`→ EN / → FR / → ZH`），零云端往返延迟直接把自然译文注入光标。
 - **菜单栏常驻**：轻量 Swift 壳 + Python Daemon，适合开发者自建，不依赖 App Store。
 
 > 当前版本可通过全局快捷键 **⌥Z**（Option+Z）在任意 App 中 Start/Stop，也可从菜单栏 **Start Live Dictation / Stop Live Dictation** 触发（菜单中同样显示 **⌥Z**）。
@@ -150,7 +151,7 @@ brew install portaudio
 3. 对着麦克风说话（中文或英文 — 在 **Settings…** 中选择语言）
 4. 再按 **⌥Z** 结束（或 **Stop Live Dictation**）
 
-听写中菜单栏显示 **`🟢 Dictating…`**，同时在当前鼠标指针正上方弹出极简非抢焦黑曜石悬浮 HUD 胶囊（主副多屏自动跟随，贴近屏幕顶部自动翻转至鼠标下方；展示 7 柱实时麦克风声波、`Listening` / `Speaking` / `Polishing…` 状态；支持跨主副屏自由拖动、双击回到鼠标上方，绝不抢焦点也不打断当前听写）。
+听写中菜单栏显示 **`🟢 Dictating…`**（开启跨语种翻译时显示 **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`**），同时在当前鼠标指针正上方弹出极简非抢焦黑曜石悬浮 HUD 胶囊（主副多屏自动跟随，贴近屏幕顶部自动翻转至鼠标下方；展示 7 柱实时麦克风声波、`Listening` / `Speaking` / `Polishing…` / `Translating…` 状态；支持跨主副屏自由拖动、双击回到鼠标上方，绝不抢焦点也不打断当前听写）。
 
 未听写时，启动校准完成后麦克风会关闭；macOS 录音橙点只应在校准或正在听写时出现。听写中如果你手动敲键盘或点击鼠标，App 会放弃当前未提交的 ASR pending 文本，后续只追加，避免退格删掉你刚输入的内容。
 
@@ -223,6 +224,10 @@ cd /path/to/macosAsr
 在菜单栏 **🎤 ASR → Settings…** 中可直接调整并持久保存至 `~/Library/Application Support/macosAsr/config.json`：
 
 - **Recognition language**：中文 / English
+- **Output language（端侧实时翻译，即时热切换无需重启）**：`Chinese` / `English` / `French` — 支持在 **Settings…** 或菜单栏 **Output Language** 子菜单随时切换（听写中途也可热切；支持环境变量 `MACOSASR_OUTPUT_LANGUAGE` 覆盖）。
+  - 当输出语言与识别语言不同（如中文口述 → 英文/法文输出）时，光标处先流式显示源语言，停嘴瞬间替换为地道目标语言译文，并在连续英文/法文句子之间自动补齐句间空格。
+  - 复用本地常驻 `mlx-community/Qwen3-1.7B-4bit` 与分语种 Prefix KV Cache，将翻译计算（`~115–440 ms`）藏入句末静音预取窗内完成，定稿尾延迟仍维持 **`~0.1 ms`**；硬护栏严格保留技术标识符（`FastAPI`、`PostgreSQL`、`Qwen3-ASR`）、专有技术品牌（`Docker`、`Nginx`）、大写缩写、小数与多位数字，同时放宽小数字数词与日常借词词形变化，避免误杀。
+  - 菜单栏与悬浮 HUD 常显 **`→ EN` / `→ FR` / `→ ZH`** 角标，防止忘记切回原语种。
 - **ASR model**：默认 `mlx-community/Qwen3-ASR-0.6B-8bit`（推荐，兼顾延迟与准确率），可选 `Qwen3-ASR-1.7B-8bit`（切换模型需重启 App）
 - **Sentence end wait / Live text refresh**：即时热更新，无需重启（默认 `1.5s` / `0.5s`，也支持启动前用 `MACOSASR_PARTIAL_INTERVAL`、`MACOSASR_VAD_END_SILENCE` 覆盖）
 - **Custom hotwords / terms**：预置常用开发与项目术语，支持自由增删改并点击 **Save & Apply** 即时生效，显著提升中英混说与专有名词识别率
@@ -236,7 +241,7 @@ cd /path/to/macosAsr
 
 - **Qwen3-ASR 原生 8 秒块缓存 + 三层 KV + 静音期推测预跑引擎**：缓存已完成 8 秒音频编码块，单次因果前向冻结静态提示词与已完成 8 秒音频块 KV；首帧以 `≥ 0.45s` 有效人声触发并带提示词回声早停保护；停嘴 `0.32s` 后在静音期内后台预跑定稿与顺稿，定稿瞬间 `final_ms ≈ 0.1 ms` 零等待命中。
 - **语义标点双速断句**：完整陈述句 / 问句及闭合中文「……的。」句式在默认 `1.5s` 档下约 **`0.65s`** 即干脆定稿；遇到逗号、连接词或未闭合定语/思考停顿自动保持完整 `Sentence end wait`，防止抢话切句。
-- **原子 AX + 分块 CGEvent 文本注入**：在原生文本框优先走校验过的原子 Accessibility 区间替换（`< 1 ms` 零闪烁），Electron/WebView 自动无缝回退至 UTF-16 分块 `CGEvent` 注入。
+- **原子 AX + 分块 CGEvent 文本注入与句间空格**：在原生文本框优先走校验过的原子 Accessibility 区间替换（`< 1 ms` 零闪烁），Electron/WebView 自动回退至 UTF-16 分块 `CGEvent` + 大段退格节流防丢键；并在同一连续会话的英文/法文句子间自动补 1 个空格（中文句子与用户按键/点击中断后不误加）。
 
 ---
 

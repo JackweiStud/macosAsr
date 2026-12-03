@@ -12,6 +12,7 @@ Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md`
 
 - **Local-first inference**: Qwen3-ASR + MLX keep audio on your machine.
 - **Text lands at the cursor**: no copy/paste, no app switching, no transcript cleanup.
+- **Real-time on-device translation**: optionally speak in Chinese (or English) and stream natural English, French, or Chinese directly to the cursor (`→ EN / → FR / → ZH`) with zero cloud round-trip.
 - **Menu-bar workflow**: lightweight Swift shell + Python daemon, built for self-hosted use.
 
 > In the current build, start/stop dictation via **⌥Z** (Option+Z) from any app, or from the menu bar with **Start Live Dictation / Stop Live Dictation** (also shown as **⌥Z**).
@@ -152,7 +153,7 @@ Without this, the menu still works; **⌥Z** only works globally after authoriza
 3. Speak (Chinese or English — set language under **Settings…**)
 4. Press **⌥Z** again to stop (or **Stop Live Dictation**)
 
-While dictating, the menu bar shows **`🟢 Dictating…`** alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` status; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
+While dictating, the menu bar shows **`🟢 Dictating…`** (or **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`** when cross-language output translation is active) alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` / `Translating…` status; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
 
 After startup calibration, the microphone is closed while idle; the macOS recording indicator should only appear during calibration or active dictation. If you type or click while dictating, the app discards the current uncommitted ASR pending text and only appends afterward, so it does not backspace over what you just entered.
 
@@ -225,6 +226,10 @@ With the `macosAsr Local` cert, you usually **don’t** need to re-grant Accessi
 Open **🎤 ASR → Settings…** to configure and persist options in `~/Library/Application Support/macosAsr/config.json`:
 
 - **Recognition language**: Chinese / English
+- **Output language (real-time local translation, hot-switched without restart)**: `Chinese` / `English` / `French` — switchable anytime from **Settings…** or directly from the menu bar (**Output Language** submenu, including mid-dictation; env override `MACOSASR_OUTPUT_LANGUAGE` is also supported).
+  - When different from Recognition language (e.g. speak Chinese → output English or French), streams source-language partials at the cursor and swaps to idiomatic target-language text at sentence end while automatically inserting inter-sentence spaces between consecutive English/French sentences.
+  - Reuses the local `mlx-community/Qwen3-1.7B-4bit` model with per-language Prefix KV caches during the end-of-speech silence prefetch window (~`115–440 ms` compute completely hidden inside the pause → `~0.1 ms` perceived finalization tail latency), strictly preserving technical identifiers (`FastAPI`, `PostgreSQL`, `Qwen3-ASR`), proper brands (`Docker`, `Nginx`), acronyms, decimals, and multi-digit numbers while allowing natural small-number words and loanword inflections.
+  - Menu bar and HUD display clear **`→ EN` / `→ FR` / `→ ZH`** indicators so you always know when translation mode is active.
 - **ASR model**: defaults to `mlx-community/Qwen3-ASR-0.6B-8bit` (recommended for low-latency streaming); `Qwen3-ASR-1.7B-8bit` is also available (model switch requires restarting the app)
 - **Sentence end wait / Live text refresh**: hot-applied immediately without restarting (env overrides `MACOSASR_PARTIAL_INTERVAL` and `MACOSASR_VAD_END_SILENCE` are also supported)
 - **Custom hotwords / terms**: pre-populated with common developer terms, editable and hot-applied via **Save & Apply** to improve mixed-language technical terminology accuracy
@@ -238,7 +243,7 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 
 - **Native Qwen3-ASR 8s block-cached + 3-layer KV + speculative streaming**: caches completed 8s `AudioEncoder` blocks, freezes static prompt + completed 8s audio block KV in a single causal pass, gates the first partial on `≥ 0.45s` voiced speech (with prompt-echo early-abort) to avoid cold-start hallucinations, and speculatively prefetches final ASR + oral polish during the trailing silence window (`0.32s+`) for `~0.1 ms` finalization tail latency.
 - **Semantic dual-speed endpointing**: closes complete declarative/question sentences (including closed Mandarin `……的。` predicates) quickly (`0.65s` on the default `1.5s` end-wait) while holding the full configured `Sentence end wait` on mid-thought pauses, conjunctions, or unfinished modifiers.
-- **Atomic AX + chunked CGEvent injection**: uses verified atomic Accessibility range replacement (`< 1 ms`, zero flicker) on native text inputs and falls back seamlessly to chunked UTF-16 `CGEvent` injection elsewhere.
+- **Atomic AX + chunked CGEvent injection with inter-sentence spacing**: uses verified atomic Accessibility range replacement (`< 1 ms`, zero flicker) on native text inputs, falls back seamlessly to chunked UTF-16 `CGEvent` injection with paced bulk-backspace on Electron/WebView apps, and automatically inserts a single space between consecutive uninterrupted Latin-script sentences without affecting Chinese text or post-click/newline input.
 
 ---
 
