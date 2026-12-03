@@ -59,6 +59,89 @@ def normalize_output_language(value: str | None) -> str | None:
     return SUPPORTED_OUTPUT_LANGUAGES.get(value.strip().lower())
 
 
+_TECHNICAL_APP_KEYWORDS: tuple[str, ...] = (
+    "t3 code",
+    "cursor",
+    "visual studio code",
+    "vs code",
+    "xcode",
+    "terminal",
+    "iterm",
+    "warp",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "pycharm",
+    "intellij",
+    "webstorm",
+    "goland",
+    "clion",
+    "android studio",
+    "zed",
+    "sublime",
+    "github",
+    "gitlab",
+    "linear",
+    "claude",
+    "codex",
+    "obsidian",
+)
+
+
+def detect_translation_domain(session_context: str | None) -> str:
+    """Infer lightweight translation domain ('technical' vs 'general') from the active window title."""
+    if not session_context:
+        return "general"
+    window_segment = session_context
+    if "当前窗口：" in window_segment:
+        window_segment = window_segment.split("当前窗口：", 1)[1]
+    if "；" in window_segment:
+        window_segment = window_segment.split("；", 1)[0]
+    lowered = window_segment.strip().lower()
+    if not lowered:
+        return "general"
+    for kw in _TECHNICAL_APP_KEYWORDS:
+        if kw in lowered:
+            return "technical"
+    if lowered == "code" or lowered.startswith("code - ") or " - code" in lowered:
+        return "technical"
+    return "general"
+
+
+TRANSLATION_TECH_SYSTEM_PROMPTS: dict[str, str] = {
+    "English": (
+        "You are a faithful, real-time spoken dictation translator for software and technical work.\n"
+        "Translate the user's dictated text into natural, idiomatic, everyday spoken English using clear engineering terms.\n"
+        "Rules:\n"
+        "1. Be rigorous and faithful to the exact meaning, every clause, and tone. Never omit details; ALWAYS keep questions as questions.\n"
+        "2. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without changing meaning.\n"
+        "3. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
+        "4. Prefer natural technical wording in context (e.g., cost/trade-off, breaking/disruptive change, branch, roll back, latency).\n"
+        "5. Never answer questions, never add explanations or commentary. Output ONLY the translated English text."
+    ),
+    "French": (
+        "Tu es un traducteur fidèle de dictée vocale en temps réel pour le travail logiciel et technique.\n"
+        "Traduis le texte dicté par l'utilisateur en français parlé naturel, idiomatique et précis.\n"
+        "Règles :\n"
+        "1. Reste rigoureux et fidèle au sens exact et au ton. Garde TOUJOURS les questions sous forme de questions.\n"
+        "2. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans changer le sens.\n"
+        "3. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
+        "4. Privilégie un vocabulaire technique naturel (coût/compromis, changement majeur, branche, retour arrière, latence).\n"
+        "5. Ne réponds jamais aux questions et n'ajoute aucun commentaire. Produis UNIQUEMENT la traduction française."
+    ),
+    "Chinese": (
+        "你是面向软件与技术工作的忠实严谨实时语音听写翻译器。\n"
+        "请把用户口述的内容翻译成自然、地道、简洁的技术团队日常中文，用词准确清晰。\n"
+        "规则：\n"
+        "1. 严格忠实原意与语气，不增不删；疑问句必须保持疑问句。\n"
+        "2. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
+        "3. 技术语境词按研发习惯自然翻译（如 branch→分支、trade-off→权衡、latency→延迟、roll back→回退）。\n"
+        "4. 不要回答问题，不要加任何解释，只输出翻译后的中文文本。"
+    ),
+}
+
+
 TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
     "English": (
         (
@@ -553,20 +636,31 @@ class OralPolisher:
                 pass
             logger.info("oral_polisher unloaded")
 
-    def preload_if_cached(self, model_id: str, *, target_language: str | None = None) -> bool:
+    def preload_if_cached(
+        self,
+        model_id: str,
+        *,
+        target_language: str | None = None,
+        domain: str = "general",
+    ) -> bool:
         """Warm up local cached polisher/translator on the worker thread without triggering network downloads."""
         model_id = model_id.strip()
         if not model_id:
             return False
+        mode_key = (
+            self._translation_mode_key(target_language, domain)
+            if target_language
+            else None
+        )
         if self._model is not None and self._model_id == model_id:
-            if target_language and self._loader is None and self._generator is None:
-                self._ensure_mode_prefix_cache(f"translate:{target_language}", target_language=target_language)
+            if target_language and mode_key and self._loader is None and self._generator is None:
+                self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
             return True
         if self._loader is None and self._resolve_local_cache(model_id) is None:
             return False
         loaded = self._ensure_loaded(model_id)
-        if loaded and target_language and self._loader is None and self._generator is None:
-            self._ensure_mode_prefix_cache(f"translate:{target_language}", target_language=target_language)
+        if loaded and target_language and mode_key and self._loader is None and self._generator is None:
+            self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         return loaded
 
     def _ensure_loaded(self, model_id: str) -> bool:
@@ -641,11 +735,19 @@ class OralPolisher:
             self._prompt_suffix = None
             logger.debug("oral_polisher prefix cache setup skipped; using full prompt", exc_info=True)
 
+    @staticmethod
+    def _translation_mode_key(target_language: str, domain: str = "general") -> str:
+        norm_target = normalize_output_language(target_language) or target_language
+        if domain == "technical":
+            return f"translate:{norm_target}:technical"
+        return f"translate:{norm_target}"
+
     def _ensure_mode_prefix_cache(
         self,
         mode_key: str,
         *,
         target_language: str | None = None,
+        domain: str = "general",
     ) -> tuple[list[tuple[Any, Any]], str] | None:
         cached = self._mode_prefix_caches.get(mode_key)
         if cached is not None:
@@ -657,7 +759,7 @@ class OralPolisher:
             from mlx_lm.models.cache import make_prompt_cache
 
             template = (
-                self._build_translation_prompt(_PROMPT_SPLIT_SENTINEL, target_language)
+                self._build_translation_prompt(_PROMPT_SPLIT_SENTINEL, target_language, domain=domain)
                 if target_language is not None
                 else self._build_prompt(_PROMPT_SPLIT_SENTINEL)
             )
@@ -723,9 +825,11 @@ class OralPolisher:
     def _build_prompt(self, text: str) -> str:
         return self._build_chat_prompt(DEFAULT_POLISH_SYSTEM_PROMPT, DEFAULT_POLISH_FEW_SHOT, text)
 
-    def _build_translation_prompt(self, text: str, target_language: str) -> str:
+    def _build_translation_prompt(self, text: str, target_language: str, *, domain: str = "general") -> str:
         norm_target = normalize_output_language(target_language) or "English"
         sys_prompt, few_shot = TRANSLATION_PROMPTS.get(norm_target, TRANSLATION_PROMPTS["English"])
+        if domain == "technical" and norm_target in TRANSLATION_TECH_SYSTEM_PROMPTS:
+            sys_prompt = TRANSLATION_TECH_SYSTEM_PROMPTS[norm_target]
         return self._build_chat_prompt(sys_prompt, few_shot, text)
 
     def _eos_token_ids(self) -> set[int]:
@@ -900,16 +1004,23 @@ class OralPolisher:
             verbose=False,
         )
 
-    def _generate_translation(self, text: str, target_language: str, max_tokens: int) -> str:
+    def _generate_translation(
+        self,
+        text: str,
+        target_language: str,
+        max_tokens: int,
+        *,
+        domain: str = "general",
+    ) -> str:
         if self._generator is not None:
-            prompt = self._build_translation_prompt(text, target_language)
+            prompt = self._build_translation_prompt(text, target_language, domain=domain)
             return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
 
         from mlx_lm import generate as lm_generate
         from mlx_lm.sample_utils import make_sampler
 
-        mode_key = f"translate:{target_language}"
-        cached = self._ensure_mode_prefix_cache(mode_key, target_language=target_language)
+        mode_key = self._translation_mode_key(target_language, domain)
+        cached = self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         if cached is not None:
             prefix_states, prompt_suffix = cached
             try:
@@ -932,7 +1043,7 @@ class OralPolisher:
                 verbose=False,
             )
 
-        prompt = self._build_translation_prompt(text, target_language)
+        prompt = self._build_translation_prompt(text, target_language, domain=domain)
         return lm_generate(
             self._model,
             self._tokenizer,
@@ -942,12 +1053,22 @@ class OralPolisher:
             verbose=False,
         )
 
-    def translate(self, text: str, config: AsrConfig, *, target_language: str) -> PolishResult:
+    def translate(
+        self,
+        text: str,
+        config: AsrConfig,
+        *,
+        target_language: str,
+        domain: str | None = None,
+    ) -> PolishResult:
         """Translate finalized dictation text into ``target_language`` using the local LLM + hard guardrails."""
         norm_target = normalize_output_language(target_language)
         if norm_target is None or not text.strip():
             return PolishResult(text=text, mode="disabled", reason="invalid_target", elapsed_ms=0.0)
 
+        resolved_domain = domain if domain in ("general", "technical") else detect_translation_domain(
+            getattr(config, "session_context", "")
+        )
         start = time.perf_counter()
         rule_cleaned = clean_oral_rules(text)
         if not rule_cleaned:
@@ -971,7 +1092,12 @@ class OralPolisher:
             # English/French translations expand ~1.8-2.5x in tokens relative to Chinese characters.
             scale = 2.6 if norm_target in ("English", "French") else 1.5
             max_tokens = min(512, max(64, int(len(rule_cleaned) * scale) + 24))
-            raw_out = self._generate_translation(rule_cleaned, norm_target, max_tokens=max_tokens)
+            raw_out = self._generate_translation(
+                rule_cleaned,
+                norm_target,
+                max_tokens=max_tokens,
+                domain=resolved_domain,
+            )
         except Exception:
             logger.exception("oral_polisher translation failed target=%s; falling back to rules", norm_target)
             return PolishResult(
@@ -1014,7 +1140,8 @@ class OralPolisher:
                 elapsed_ms=elapsed_ms,
             )
 
-        return PolishResult(text=candidate, mode=f"translate_{norm_target}", reason="ok", elapsed_ms=elapsed_ms)
+        mode_label = f"translate_{norm_target}_tech" if resolved_domain == "technical" else f"translate_{norm_target}"
+        return PolishResult(text=candidate, mode=mode_label, reason="ok", elapsed_ms=elapsed_ms)
 
     def process_final(self, text: str, config: AsrConfig) -> PolishResult:
         """Dispatch end-of-utterance post-processing: cross-language translation OR same-language oral polish."""

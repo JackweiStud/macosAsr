@@ -28,7 +28,7 @@ from asr.asr_core import (
 )
 from asr.config import AsrConfig
 from asr.endpointing import EndpointDecision, compute_end_silence_threshold
-from asr.oral_polisher import OralPolisher, PolishResult
+from asr.oral_polisher import OralPolisher, PolishResult, detect_translation_domain
 from asr.streaming_decoder import Qwen3StreamingSession, supports_native_streaming
 from asr.transcript import RollingTranscript
 
@@ -60,6 +60,7 @@ class _SpeculativeFinal:
     asr_ms: float
     cached_blocks: int
     output_language: str = ""
+    translation_domain: str = ""
 
 
 @dataclasses.dataclass
@@ -86,6 +87,8 @@ class _UtteranceState:
     max_partial_ms: float = 0.0
     native_seal_count: int = 0
     speculative_final: _SpeculativeFinal | None = None
+    prompt_echo_count: int = 0
+    suppress_system_prompt: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -970,10 +973,40 @@ class PartialEngine:
                 utterance.last_partial_at = partial_call_at
                 utterance.max_partial_ms = max(utterance.max_partial_ms, step.elapsed_ms)
                 if is_prompt_echo_hallucination(step.text, effective_cfg.system_prompt, utterance_seconds):
-                    # Critical: clear committed/tail tokens so a dropped prompt-echo partial
-                    # can never stay locked as the forced prefix of real speech that follows.
-                    session.reset()
+                    utterance.prompt_echo_count += 1
+                    if utterance.prompt_echo_count >= 2:
+                        utterance.suppress_system_prompt = True
                     utterance.speculative_final = None
+                    rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
+                        session,
+                        utterance.blocks,
+                        effective_cfg,
+                        is_final=False,
+                    )
+                    if recovered_ran:
+                        utterance.max_partial_ms = max(utterance.max_partial_ms, step.elapsed_ms + rec_ms)
+                        if rec_text and not should_drop_final_text(rec_text, cfg):
+                            utterance.last_partial_voice_at = voice_snapshot
+                            partial_text = utterance.transcript.update(rec_text)
+                            self._publish_partial(utterance, partial_text, partial_call_at)
+                            logger.info(
+                                "recovered prompt_echo partial u=%s audio_s=%.2f ms=%.1f len=%s suppressed=%s",
+                                utterance.utterance_id,
+                                utterance_seconds,
+                                rec_ms,
+                                len(rec_text),
+                                utterance.suppress_system_prompt,
+                            )
+                        else:
+                            logger.info(
+                                "suppressed silent prompt_echo partial u=%s audio_s=%.2f ms=%.1f",
+                                utterance.utterance_id,
+                                utterance_seconds,
+                                rec_ms,
+                            )
+                        return
+                    # Legacy fallback when session does not expose clear_decode_state().
+                    session.reset()
                     logger.warning("dropped prompt_echo partial u=%s audio_s=%.2f", utterance.utterance_id, utterance_seconds)
                     return
                 utterance.last_partial_voice_at = voice_snapshot
@@ -1043,8 +1076,27 @@ class PartialEngine:
             step.cached_blocks,
         )
 
+    @staticmethod
+    def _recover_prompt_echo(
+        session: Qwen3StreamingSession,
+        blocks: list[AudioBlock],
+        effective_cfg: AsrConfig,
+        *,
+        is_final: bool,
+    ) -> tuple[str, float, bool]:
+        """Re-decode cached audio features without system_prompt after an echo hallucination."""
+        clear_fn = getattr(session, "clear_decode_state", None)
+        if not effective_cfg.system_prompt or not callable(clear_fn):
+            return "", 0.0, False
+        clear_fn()
+        zero_prompt_cfg = dataclasses.replace(effective_cfg, system_prompt="")
+        rec_step = session.decode(blocks, zero_prompt_cfg, is_final=is_final, mutate_session=False)
+        return rec_step.text, rec_step.elapsed_ms, True
+
     def _config_for_utterance(self, utterance: _UtteranceState) -> AsrConfig:
         cfg = self._config
+        if utterance.suppress_system_prompt:
+            return dataclasses.replace(cfg, system_prompt="") if cfg.system_prompt else cfg
         committed = utterance.transcript.committed
         if not cfg.previous_final_context_enabled or not committed:
             return cfg
@@ -1191,12 +1243,14 @@ class PartialEngine:
             return False
         effective_cfg = self._config_for_utterance(utterance)
         spec = utterance.speculative_final
+        current_domain = detect_translation_domain(cfg.session_context) if cfg.translation_active else ""
         if (
             spec is not None
             and spec.last_voice_at == utterance.last_voice_at
             and spec.system_prompt == effective_cfg.system_prompt
             and spec.oral_polish_enabled == cfg.oral_polish_enabled
             and (not spec.output_language or spec.output_language == cfg.effective_output_language())
+            and (not spec.translation_domain or spec.translation_domain == current_domain)
         ):
             return False
         return True
@@ -1221,7 +1275,24 @@ class PartialEngine:
             and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds)
         )
         if is_echo:
-            session.reset()
+            rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
+                session,
+                final_blocks,
+                effective_cfg,
+                is_final=True,
+            )
+            if recovered_ran and rec_text and not should_drop_final_text(rec_text, cfg):
+                hypothesis = rec_text
+                is_echo = False
+                logger.info(
+                    "recovered prompt_echo prefetch u=%s audio_s=%.2f ms=%.1f len=%s",
+                    utterance.utterance_id,
+                    final_audio_seconds,
+                    rec_ms,
+                    len(rec_text),
+                )
+            elif not recovered_ran:
+                session.reset()
 
         # Refresh live partial text with the clean trimmed hypothesis so semantic endpointing sees closing punctuation.
         if hypothesis and not is_echo:
@@ -1252,6 +1323,7 @@ class PartialEngine:
             asr_ms=step.elapsed_ms,
             cached_blocks=cached_blocks,
             output_language=cfg.effective_output_language(),
+            translation_domain=detect_translation_domain(cfg.session_context) if cfg.translation_active else "",
         )
         logger.debug(
             "speculative_prefetch u=%s asr_ms=%.1f polish_ms=%.1f",
@@ -1284,6 +1356,7 @@ class PartialEngine:
         native_streaming = self._use_native_streaming()
         cached_blocks = 0
 
+        current_domain = detect_translation_domain(cfg.session_context) if cfg.translation_active else ""
         spec = utterance.speculative_final
         speculative_hit = (
             spec is not None
@@ -1292,6 +1365,7 @@ class PartialEngine:
             and spec.system_prompt == effective_cfg.system_prompt
             and spec.oral_polish_enabled == cfg.oral_polish_enabled
             and (not spec.output_language or spec.output_language == cfg.effective_output_language())
+            and (not spec.translation_domain or spec.translation_domain == current_domain)
         )
         utterance.speculative_final = None
 
@@ -1330,13 +1404,33 @@ class PartialEngine:
             else:
                 hypothesis = ""
             if hypothesis and is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, final_audio_seconds):
-                logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
-                hypothesis = ""
-                if not utterance.transcript.committed:
-                    self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
-                    if utterance.streaming_session is not None:
-                        utterance.streaming_session.reset()
-                    return
+                recovered_final = False
+                if native_streaming:
+                    session = self._get_streaming_session(utterance)
+                    rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
+                        session,
+                        final_blocks,
+                        effective_cfg,
+                        is_final=True,
+                    )
+                    if recovered_ran and rec_text and not should_drop_final_text(rec_text, cfg):
+                        hypothesis = rec_text
+                        recovered_final = True
+                        logger.info(
+                            "recovered prompt_echo final u=%s audio_s=%.2f ms=%.1f len=%s",
+                            utterance.utterance_id,
+                            final_audio_seconds,
+                            rec_ms,
+                            len(rec_text),
+                        )
+                if not recovered_final:
+                    logger.warning("filtered prompt_echo final u=%s final_audio_seconds=%.2f", utterance.utterance_id, final_audio_seconds)
+                    hypothesis = ""
+                    if not utterance.transcript.committed:
+                        self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
+                        if utterance.streaming_session is not None:
+                            utterance.streaming_session.reset()
+                        return
             raw_final_text = utterance.transcript.finish(hypothesis)
             final_text = raw_final_text
             if final_text and not should_drop_final_text(final_text, cfg) and cfg.requires_post_processor_llm:

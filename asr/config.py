@@ -14,6 +14,7 @@ class AsrConfig:
     language: str = "Chinese"  # 识别语言（输入语种）
     output_language: str = ""  # 输出语言（Chinese / English / French；空字符串表示跟随识别语言不翻译）
     system_prompt: str = ""  # 场景提示；可再拼上一句 final 作为前文
+    session_context: str = ""  # 当前窗口/光标上下文（仅本机内存态，用于翻译域自适应，不落盘）
     previous_final_context_enabled: bool = True  # 是否把上一句 final 写入 system_prompt
     previous_final_context_chars: int = 120  # 前文截取字数
     final_audio_trim_enabled: bool = True  # final 推理前是否裁掉句尾静音

@@ -54,8 +54,10 @@ class _PromptKVEntry:
     prefix_kv_states: list[tuple[Any, Any]]
 
 
-# Module-level single-entry cache for the active model's static system-prompt KV states.
-_PROMPT_KV_CACHE: dict[int, _PromptKVEntry] = {}
+# Module-level small LRU cache per model so both the active system prompt and the
+# zero-prompt echo-recovery KV entry stay hot on GPU without evicting each other.
+_PROMPT_KV_CACHE: dict[int, dict[tuple[str | None, str], _PromptKVEntry]] = {}
+_PROMPT_KV_CACHE_MAX_PER_MODEL = 4
 
 
 def _unwrap_qwen3_model(model: Any) -> Any | None:
@@ -146,10 +148,15 @@ def _get_or_build_prompt_kv(
 
     model_key = id(inner)
     norm_sys = system_prompt or ""
+    sub_key = (language, norm_sys)
     entry_key = (model_key, language, norm_sys)
-    cached = _PROMPT_KV_CACHE.get(model_key)
-    if cached is not None and cached.key == entry_key:
-        return cached
+    model_cache = _PROMPT_KV_CACHE.get(model_key)
+    if isinstance(model_cache, dict):
+        cached = model_cache.get(sub_key)
+        if cached is not None and cached.key == entry_key:
+            return cached
+    elif isinstance(model_cache, _PromptKVEntry) and model_cache.key == entry_key:
+        return model_cache
 
     prefix_ids, suffix_ids = _build_prompt_parts(inner, language, system_prompt)
     if not prefix_ids or not suffix_ids:
@@ -172,7 +179,14 @@ def _get_or_build_prompt_kv(
         suffix_embeds=suffix_embeds,
         prefix_kv_states=prefix_states,
     )
-    _PROMPT_KV_CACHE[model_key] = entry
+    if not isinstance(model_cache, dict):
+        model_cache = {}
+        _PROMPT_KV_CACHE[model_key] = model_cache
+    if len(model_cache) >= _PROMPT_KV_CACHE_MAX_PER_MODEL and sub_key not in model_cache:
+        # Preserve the empty-prompt recovery entry when evicting older dynamic prompts.
+        evict_key = next((k for k in model_cache if k[1] != ""), next(iter(model_cache)))
+        model_cache.pop(evict_key, None)
+    model_cache[sub_key] = entry
     return entry
 
 
@@ -418,6 +432,15 @@ class Qwen3StreamingSession:
     def committed_token_count(self) -> int:
         return len(self._committed_token_ids)
 
+    def clear_decode_state(self) -> None:
+        """Clear token/KV decode prefix state while keeping encoded audio blocks & mel warm for instant retry."""
+        self._committed_token_ids.clear()
+        self._last_tail_tokens.clear()
+        self._frozen_prompt_key = None
+        self._frozen_audio_block_count = 0
+        self._frozen_kv_states = None
+        self._step_count = 0
+
     def reset(self) -> None:
         had_cache = bool(self._cached_blocks) or self._frozen_kv_states is not None
         self._cached_blocks.clear()
@@ -502,9 +525,9 @@ class Qwen3StreamingSession:
                     contiguous_frozen_blocks += 1
                 continue
 
-            # Reuse last partial's encoded active tail block on final when trimmed frames match exactly.
+            # Reuse last partial's encoded active tail block on final or read-only retry when frames match exactly.
             if (
-                is_final
+                (is_final or not mutate_session)
                 and block_idx == num_blocks - 1
                 and self._last_tail_audio is not None
                 and self._last_tail_audio[0] == block_idx
@@ -624,7 +647,7 @@ class Qwen3StreamingSession:
             # Decode only the remaining unverified tail tokens (often 0 steps on final!).
             check_echo_abort = (
                 not prefix_tokens
-                and audio_seconds <= 3.5
+                and audio_seconds <= 4.5
                 and bool(config.system_prompt)
             )
             while not hit_eos and len(generated) < max_new_tokens:

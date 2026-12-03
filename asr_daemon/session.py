@@ -293,6 +293,7 @@ class SessionController(EventCallback):
         logger.debug("previous final context chars=%s", len(self._previous_final_text))
 
     def _apply_dynamic_system_prompt(self) -> None:
+        self._config.session_context = self._session_context
         parts: list[str] = []
         if self._base_system_prompt:
             parts.append(self._base_system_prompt)
