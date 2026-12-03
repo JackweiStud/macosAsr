@@ -59,6 +59,7 @@ class _SpeculativeFinal:
     polish_result: PolishResult | None
     asr_ms: float
     cached_blocks: int
+    output_language: str = ""
 
 
 @dataclasses.dataclass
@@ -101,6 +102,7 @@ class _FlushUtterance:
 @dataclasses.dataclass(frozen=True)
 class _ConfigurePolisher:
     enabled: bool
+    target_language: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -263,7 +265,13 @@ class PartialEngine:
     def set_oral_polish_enabled(self, enabled: bool) -> None:
         """Queue polisher load/unload on the MLX worker thread."""
         self._config.oral_polish_enabled = bool(enabled)
-        self._control_queue.put(_ConfigurePolisher(enabled=bool(enabled)))
+        self.sync_post_processor()
+
+    def sync_post_processor(self) -> None:
+        """Queue polisher/translator load, prefix-KV warm, or unload on the MLX worker thread."""
+        cfg = self._config
+        target = cfg.effective_output_language() if cfg.translation_active else None
+        self._control_queue.put(_ConfigurePolisher(enabled=cfg.requires_post_processor_llm, target_language=target))
         self._wake_event.set()
 
     def request_recalibrate_noise(self) -> bool:
@@ -445,8 +453,12 @@ class PartialEngine:
                 except Exception:
                     self._warmed_up = False
                     logger.exception("ASR warmup failed; continuing without warmup")
-            if cfg.oral_polish_enabled:
-                self._polisher.preload_if_cached(cfg.oral_polish_model)
+            if cfg.requires_post_processor_llm:
+                target = cfg.effective_output_language() if cfg.translation_active else None
+                try:
+                    self._polisher.preload_if_cached(cfg.oral_polish_model, target_language=target)
+                except TypeError:
+                    self._polisher.preload_if_cached(cfg.oral_polish_model)
             self._model_loaded = True
             self._set_load_status("calibrating")
             self._calibrate_noise(cfg)
@@ -488,7 +500,13 @@ class PartialEngine:
                 continue
             if isinstance(cmd, _ConfigurePolisher):
                 if cmd.enabled:
-                    self._polisher.preload_if_cached(self._config.oral_polish_model)
+                    try:
+                        self._polisher.preload_if_cached(
+                            self._config.oral_polish_model,
+                            target_language=cmd.target_language,
+                        )
+                    except TypeError:
+                        self._polisher.preload_if_cached(self._config.oral_polish_model)
                 else:
                     self._polisher.unload()
                 continue
@@ -1178,6 +1196,7 @@ class PartialEngine:
             and spec.last_voice_at == utterance.last_voice_at
             and spec.system_prompt == effective_cfg.system_prompt
             and spec.oral_polish_enabled == cfg.oral_polish_enabled
+            and (not spec.output_language or spec.output_language == cfg.effective_output_language())
         ):
             return False
         return True
@@ -1212,10 +1231,15 @@ class PartialEngine:
             self._publish_partial(utterance, partial_text, called_at)
 
         polish_result: PolishResult | None = None
-        if not is_echo and cfg.oral_polish_enabled:
+        if not is_echo and cfg.requires_post_processor_llm:
             candidate_final = utterance.transcript.preview_finish(hypothesis)
             if candidate_final and not should_drop_final_text(candidate_final, cfg):
-                polish_result = self._polisher.polish(candidate_final, cfg)
+                process_fn = getattr(self._polisher, "process_final", None)
+                polish_result = (
+                    process_fn(candidate_final, cfg)
+                    if callable(process_fn)
+                    else self._polisher.polish(candidate_final, cfg)
+                )
 
         utterance.speculative_final = _SpeculativeFinal(
             last_voice_at=voice_snapshot,
@@ -1227,6 +1251,7 @@ class PartialEngine:
             polish_result=polish_result,
             asr_ms=step.elapsed_ms,
             cached_blocks=cached_blocks,
+            output_language=cfg.effective_output_language(),
         )
         logger.debug(
             "speculative_prefetch u=%s asr_ms=%.1f polish_ms=%.1f",
@@ -1266,10 +1291,12 @@ class PartialEngine:
             and spec.final_block_count == len(final_blocks)
             and spec.system_prompt == effective_cfg.system_prompt
             and spec.oral_polish_enabled == cfg.oral_polish_enabled
+            and (not spec.output_language or spec.output_language == cfg.effective_output_language())
         )
         utterance.speculative_final = None
 
         polish_suffix = ""
+        raw_final_text = ""
         if speculative_hit:
             assert spec is not None
             cached_blocks = spec.cached_blocks
@@ -1283,7 +1310,8 @@ class PartialEngine:
                 hypothesis = ""
             else:
                 hypothesis = spec.hypothesis
-            final_text = utterance.transcript.finish(hypothesis)
+            raw_final_text = utterance.transcript.finish(hypothesis)
+            final_text = raw_final_text
             if spec.polish_result is not None and final_text and not should_drop_final_text(final_text, cfg):
                 final_text = spec.polish_result.text
                 polish_suffix = (
@@ -1309,13 +1337,19 @@ class PartialEngine:
                     if utterance.streaming_session is not None:
                         utterance.streaming_session.reset()
                     return
-            final_text = utterance.transcript.finish(hypothesis)
-            if final_text and not should_drop_final_text(final_text, cfg) and cfg.oral_polish_enabled:
-                if len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
+            raw_final_text = utterance.transcript.finish(hypothesis)
+            final_text = raw_final_text
+            if final_text and not should_drop_final_text(final_text, cfg) and cfg.requires_post_processor_llm:
+                if cfg.translation_active or len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
                     on_polishing = getattr(self._callback, "on_polishing", None)
                     if callable(on_polishing):
                         on_polishing(utterance.utterance_id)
-                polish_res = self._polisher.polish(final_text, cfg)
+                process_fn = getattr(self._polisher, "process_final", None)
+                polish_res = (
+                    process_fn(final_text, cfg)
+                    if callable(process_fn)
+                    else self._polisher.polish(final_text, cfg)
+                )
                 final_text = polish_res.text
                 polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
         final_ms = (time.perf_counter() - final_start) * 1000.0
@@ -1357,6 +1391,10 @@ class PartialEngine:
             self._callback.on_filtered(uid, final_text, reason, utterance_started_at)
         elif final_text:
             logger.debug("final u=%s len=%s", uid, len(final_text))
+            if cfg.translation_active and raw_final_text:
+                on_source_final = getattr(self._callback, "on_source_final", None)
+                if callable(on_source_final):
+                    on_source_final(uid, raw_final_text)
             self._callback.on_final(uid, final_text, utterance_started_at)
         else:
             self._callback.on_filtered(uid, "", "empty", utterance_started_at)

@@ -5,6 +5,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     static let shared = SettingsWindowController()
 
     private let languagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let outputLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let asrModelPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let vadEndSilencePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let partialIntervalPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -24,7 +25,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 646),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 706),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -45,6 +46,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         reloadFromConfig()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func refreshIfVisible() {
+        guard window?.isVisible == true else { return }
+        reloadFromConfig()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -70,6 +76,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         }
         languagePopUp.target = self
         languagePopUp.action = #selector(languageChanged(_:))
+
+        let outputLangLabel = NSTextField(labelWithString: "Output language:")
+        outputLangLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        outputLanguagePopUp.translatesAutoresizingMaskIntoConstraints = false
+        for lang in OutputLanguage.allCases {
+            outputLanguagePopUp.addItem(withTitle: lang.displayName)
+            outputLanguagePopUp.lastItem?.representedObject = lang.rawValue
+        }
+        outputLanguagePopUp.target = self
+        outputLanguagePopUp.action = #selector(outputLanguageChanged(_:))
+
+        let outputLangHint = NSTextField(
+            wrappingLabelWithString: "Applies immediately. When set differently from Recognition language (e.g. Chinese → English / French), translates locally via Qwen3 1.7B while keeping English technical terms verbatim."
+        )
+        outputLangHint.font = NSFont.systemFont(ofSize: 11)
+        outputLangHint.textColor = .secondaryLabelColor
+        outputLangHint.translatesAutoresizingMaskIntoConstraints = false
 
         let advancedTitle = NSTextField(labelWithString: "Advanced dictation settings")
         advancedTitle.font = NSFont.boldSystemFont(ofSize: 13)
@@ -192,7 +216,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         hudHint.translatesAutoresizingMaskIntoConstraints = false
 
         for view in [
-            label, languagePopUp, advancedTitle, modelLabel, asrModelPopUp,
+            label, languagePopUp, outputLangLabel, outputLanguagePopUp, outputLangHint,
+            advancedTitle, modelLabel, asrModelPopUp,
             vadLabel, vadEndSilencePopUp, partialLabel, partialIntervalPopUp, hint,
             contextTitle, hotwordsLabel, scrollView, applyHotwordsButton,
             resetHotwordsButton, hotwordsStatusLabel, oralPolishLabel, oralPolishPopUp,
@@ -210,7 +235,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             languagePopUp.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 16),
             languagePopUp.widthAnchor.constraint(equalToConstant: 200),
 
-            advancedTitle.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 22),
+            outputLangLabel.topAnchor.constraint(equalTo: label.bottomAnchor, constant: 14),
+            outputLangLabel.leadingAnchor.constraint(equalTo: label.leadingAnchor),
+            outputLangLabel.widthAnchor.constraint(equalTo: label.widthAnchor),
+
+            outputLanguagePopUp.centerYAnchor.constraint(equalTo: outputLangLabel.centerYAnchor),
+            outputLanguagePopUp.leadingAnchor.constraint(equalTo: languagePopUp.leadingAnchor),
+            outputLanguagePopUp.widthAnchor.constraint(equalTo: languagePopUp.widthAnchor),
+
+            outputLangHint.topAnchor.constraint(equalTo: outputLangLabel.bottomAnchor, constant: 6),
+            outputLangHint.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            outputLangHint.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+
+            advancedTitle.topAnchor.constraint(equalTo: outputLangHint.bottomAnchor, constant: 18),
             advancedTitle.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
 
             modelLabel.topAnchor.constraint(equalTo: advancedTitle.bottomAnchor, constant: 14),
@@ -305,6 +342,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             languagePopUp.selectItem(at: 0)
         }
 
+        selectPopup(outputLanguagePopUp, value: ConfigManager.shared.outputLanguage)
         selectPopup(asrModelPopUp, value: ConfigManager.shared.asrModel)
         selectPopup(vadEndSilencePopUp, value: ConfigManager.shared.vadEndSilenceSeconds)
         selectPopup(partialIntervalPopUp, value: ConfigManager.shared.partialIntervalSeconds)
@@ -322,6 +360,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         guard let language = sender.selectedItem?.representedObject as? String else { return }
         do {
             try ConfigManager.shared.saveLanguage(language)
+            DaemonManager.shared.pushRuntimeDictationSettings()
+        } catch {
+            AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
+            reloadFromConfig()
+        }
+    }
+
+    @objc private func outputLanguageChanged(_ sender: NSPopUpButton) {
+        guard let outputLanguage = sender.selectedItem?.representedObject as? String else { return }
+        do {
+            try ConfigManager.shared.saveOutputLanguage(outputLanguage)
+            DaemonManager.shared.pushRuntimeDictationSettings()
         } catch {
             AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
             reloadFromConfig()

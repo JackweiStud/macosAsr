@@ -3,6 +3,7 @@ import Foundation
 /// 用户可配置项（持久化至 Application Support）。
 struct AppConfig: Codable, Equatable {
     var language: String
+    var outputLanguage: String
     var asrModel: String
     var partialIntervalSeconds: Double
     var vadEndSilenceSeconds: Double
@@ -12,6 +13,7 @@ struct AppConfig: Codable, Equatable {
     var hudEnabled: Bool
 
     static let defaultLanguage = "Chinese"
+    static let defaultOutputLanguage = "Chinese"
     static let defaultAsrModel = AsrModelPreset.qwen06B.rawValue
     static let defaultPartialIntervalSeconds = 0.5
     static let defaultVadEndSilenceSeconds = 1.5
@@ -23,6 +25,7 @@ struct AppConfig: Codable, Equatable {
     static var defaults: AppConfig {
         AppConfig(
             language: defaultLanguage,
+            outputLanguage: defaultOutputLanguage,
             asrModel: defaultAsrModel,
             partialIntervalSeconds: defaultPartialIntervalSeconds,
             vadEndSilenceSeconds: defaultVadEndSilenceSeconds,
@@ -35,6 +38,7 @@ struct AppConfig: Codable, Equatable {
 
     init(
         language: String,
+        outputLanguage: String? = nil,
         asrModel: String = defaultAsrModel,
         partialIntervalSeconds: Double = defaultPartialIntervalSeconds,
         vadEndSilenceSeconds: Double = defaultVadEndSilenceSeconds,
@@ -44,6 +48,7 @@ struct AppConfig: Codable, Equatable {
         hudEnabled: Bool = defaultHudEnabled
     ) {
         self.language = language
+        self.outputLanguage = outputLanguage ?? language
         self.asrModel = asrModel
         self.partialIntervalSeconds = partialIntervalSeconds
         self.vadEndSilenceSeconds = vadEndSilenceSeconds
@@ -55,6 +60,7 @@ struct AppConfig: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case language
+        case outputLanguage
         case asrModel
         case partialIntervalSeconds
         case vadEndSilenceSeconds
@@ -66,7 +72,14 @@ struct AppConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        language = try container.decodeIfPresent(String.self, forKey: .language) ?? Self.defaultLanguage
+        let decodedLanguage = try container.decodeIfPresent(String.self, forKey: .language) ?? Self.defaultLanguage
+        language = decodedLanguage
+        let decodedOutput = try container.decodeIfPresent(String.self, forKey: .outputLanguage)
+        if let decodedOutput, OutputLanguage(asrValue: decodedOutput) != nil {
+            outputLanguage = decodedOutput
+        } else {
+            outputLanguage = decodedLanguage
+        }
         asrModel = try container.decodeIfPresent(String.self, forKey: .asrModel) ?? Self.defaultAsrModel
         partialIntervalSeconds = try container.decodeIfPresent(Double.self, forKey: .partialIntervalSeconds)
             ?? Self.defaultPartialIntervalSeconds
@@ -133,6 +146,32 @@ enum RecognitionLanguage: String, CaseIterable {
         switch self {
         case .chinese: return "Chinese"
         case .english: return "English"
+        }
+    }
+
+    init?(asrValue: String) {
+        self.init(rawValue: asrValue)
+    }
+}
+
+enum OutputLanguage: String, CaseIterable {
+    case chinese = "Chinese"
+    case english = "English"
+    case french = "French"
+
+    var displayName: String {
+        switch self {
+        case .chinese: return "Chinese (中文)"
+        case .english: return "English (英语)"
+        case .french: return "French (法语)"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .chinese: return "ZH"
+        case .english: return "EN"
+        case .french: return "FR"
         }
     }
 

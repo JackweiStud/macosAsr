@@ -16,7 +16,17 @@ final class ConfigManager {
         config = Self.load(from: configURL) ?? AppConfig.defaults
     }
 
+    var onLanguageConfigChanged: (() -> Void)?
+
     var language: String { config.language }
+    var outputLanguage: String { config.outputLanguage }
+    var isCrossLanguageOutput: Bool {
+        config.outputLanguage.caseInsensitiveCompare(config.language) != .orderedSame
+    }
+    var outputLanguageBadge: String? {
+        guard isCrossLanguageOutput else { return nil }
+        return OutputLanguage(asrValue: config.outputLanguage)?.badge
+    }
     var asrModel: String { config.asrModel }
     var partialIntervalSeconds: Double { config.partialIntervalSeconds }
     var vadEndSilenceSeconds: Double { config.vadEndSilenceSeconds }
@@ -32,6 +42,17 @@ final class ConfigManager {
         config.language = language
         try save()
         AppLogger.log("config_saved language=\(language) path=\(configURL.path)")
+        onLanguageConfigChanged?()
+    }
+
+    func saveOutputLanguage(_ outputLanguage: String) throws {
+        guard OutputLanguage(asrValue: outputLanguage) != nil else {
+            throw ConfigError.invalidOutputLanguage
+        }
+        config.outputLanguage = outputLanguage
+        try save()
+        AppLogger.log("config_saved output_language=\(outputLanguage) path=\(configURL.path)")
+        onLanguageConfigChanged?()
     }
 
     func saveAdvancedDictationSettings(
@@ -86,6 +107,7 @@ final class ConfigManager {
 
     private enum ConfigError: LocalizedError {
         case invalidLanguage
+        case invalidOutputLanguage
         case invalidAsrModel
         case invalidPartialInterval
         case invalidVadEndSilence
@@ -93,6 +115,7 @@ final class ConfigManager {
         var errorDescription: String? {
             switch self {
             case .invalidLanguage: return "不支持的识别语言"
+            case .invalidOutputLanguage: return "不支持的输出语言"
             case .invalidAsrModel: return "不支持的 ASR 模型"
             case .invalidPartialInterval: return "不支持的实时文字刷新速度"
             case .invalidVadEndSilence: return "不支持的断句等待时间"

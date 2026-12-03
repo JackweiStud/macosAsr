@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var startStopMenuItem: NSMenuItem?
     private var recalibrateMenuItem: NSMenuItem?
     private var statusMenuItem: NSMenuItem?
+    private var outputLanguageMenuItems: [NSMenuItem] = []
     private var preDictationApp: NSRunningApplication?
     private let hotkeyMonitor = GlobalHotkeyMonitor()
     private var didWarnInputMonitoring = false
@@ -51,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DaemonManager.shared.onNoiseCalibrationEvent = { [weak self] event in
             self?.handleNoiseCalibrationEvent(event)
+        }
+        ConfigManager.shared.onLanguageConfigChanged = { [weak self] in
+            self?.refreshOutputLanguageIndicators()
         }
 
         // 启动后立即 warm daemon（不再等用户点 Start）
@@ -138,6 +142,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(recalibrate)
         recalibrateMenuItem = recalibrate
 
+        let outputMenuRoot = NSMenuItem(title: "Output Language", action: nil, keyEquivalent: "")
+        let outputSubmenu = NSMenu()
+        outputLanguageMenuItems.removeAll()
+        for lang in OutputLanguage.allCases {
+            let item = NSMenuItem(
+                title: lang.displayName,
+                action: #selector(selectOutputLanguageFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = lang.rawValue
+            item.target = self
+            outputSubmenu.addItem(item)
+            outputLanguageMenuItems.append(item)
+        }
+        outputMenuRoot.submenu = outputSubmenu
+        menu.addItem(outputMenuRoot)
+        syncOutputLanguageMenuCheckmarks()
+
         menu.addItem(NSMenuItem.separator())
         menu.addItem(
             NSMenuItem(
@@ -204,8 +226,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 startStopMenuItem?.isEnabled = false
                 recalibrateMenuItem?.isEnabled = false
             } else {
-                button.title = "🎤 ASR"
-                statusMenuItem?.title = lastThresholdSummary.map { "Status: Ready (\($0))" } ?? "Status: Ready"
+                if let badge = ConfigManager.shared.outputLanguageBadge {
+                    button.title = "🎤 ASR → \(badge)"
+                } else {
+                    button.title = "🎤 ASR"
+                }
+                let outSuffix = ConfigManager.shared.outputLanguageBadge.map { " · Output \($0)" } ?? ""
+                statusMenuItem?.title = lastThresholdSummary.map { "Status: Ready (\($0)\(outSuffix))" }
+                    ?? "Status: Ready\(outSuffix)"
                 startStopMenuItem?.title = "Start Live Dictation"
                 startStopMenuItem?.isEnabled = true
                 recalibrateMenuItem?.isEnabled = true
@@ -229,8 +257,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if updateHUD { FloatingHUDController.shared.update(.finishing) }
         case .listening:
             // 绿点用 emoji；文字交给系统着色（深色菜单栏自动变白）
-            button.title = "🟢 Dictating…"
-            statusMenuItem?.title = "Status: Dictating…"
+            if let badge = ConfigManager.shared.outputLanguageBadge {
+                button.title = "🟢 → \(badge)"
+                statusMenuItem?.title = "Status: Dictating → \(ConfigManager.shared.outputLanguage)…"
+            } else {
+                button.title = "🟢 Dictating…"
+                statusMenuItem?.title = "Status: Dictating…"
+            }
             startStopMenuItem?.title = "Stop Live Dictation"
             startStopMenuItem?.isEnabled = true
             recalibrateMenuItem?.isEnabled = false
@@ -292,6 +325,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func recalibrateNoise() {
         DaemonManager.shared.recalibrateNoise()
+    }
+
+    @objc private func selectOutputLanguageFromMenu(_ sender: NSMenuItem) {
+        guard let outputLanguage = sender.representedObject as? String else { return }
+        do {
+            try ConfigManager.shared.saveOutputLanguage(outputLanguage)
+            DaemonManager.shared.pushRuntimeDictationSettings()
+        } catch {
+            AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
+        }
+    }
+
+    private func syncOutputLanguageMenuCheckmarks() {
+        let current = ConfigManager.shared.outputLanguage
+        for item in outputLanguageMenuItems {
+            let value = item.representedObject as? String
+            item.state = (value == current) ? .on : .off
+        }
+    }
+
+    private func refreshOutputLanguageIndicators() {
+        syncOutputLanguageMenuCheckmarks()
+        applyDaemonState(DaemonManager.shared.state, updateHUD: false)
+        FloatingHUDController.shared.refreshForLanguageChange()
+        SettingsWindowController.shared.refreshIfVisible()
     }
 
     // MARK: - 菜单动作

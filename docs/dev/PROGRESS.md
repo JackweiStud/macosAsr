@@ -19,10 +19,15 @@
    - `asr/endpointing.py`：闭合句末 `0.65s` 快通道甜点 + 闭合中文「……的。」结构断句（保留悬空定语/从句 `1.5s` 保护）
    - `MacApp/macosAsrApp/TextInjector.swift` & `scripts/build_macapp.sh`：Release `-O -whole-module-optimization` 编译 + 原子 AX 区间替换与 UTF-16 分块 `CGEvent` 注入（实测 `final → 落盘` 中位 `4 ms`）
 
+8. **实时跨语种听写翻译（`Output Language`：中文 / 英语 / 法语）**：Settings 与菜单栏支持即时热切换输出语言（`Chinese` / `English` / `French`）；当输出语言与识别语言不同时，复用常驻 `Qwen3-1.7B-4bit`（按目标语种独立 Prefix KV 缓存，0 额外模型内存）在静音窗内预跑地道口语翻译，原样保留英文技术术语与数字，配跨语种硬不变量守卫与源语言前文隔离；光标处先实时流式出源语言、停嘴瞬间替换成目标语言（原生控件 `<1ms` 原子 AX、Electron/网页大段退格防丢键），菜单栏与 HUD 自动显示 `→ EN / → FR / → ZH` 与 `Translating…` 防误开提示
+
 ## Next actions（后续候选）
 
-1. 固定音频样本自动化评测脚本（`docs/fix/p2-1-asr-evaluation-loop.md`）
-2. 本地个人听写历史 / 剪贴板快速回看（可选）
+1. **【先遗留】固定音频样本最小评测基线**（详见 [p2-1-asr-evaluation-loop.md](../fix/p2-1-asr-evaluation-loop.md)）：
+   - **采样方式**：不做会失真出假高分的纯 TTS 合成音，改用 **3 分钟交互式录音脚本** 采集用户本机真实麦克风 **15–20 条真声 WAV**（存本地 `eval/` 不进 git 保护隐私），覆盖长口述、中英混说代码术语、闭合「的。」断句、思考停顿、口语改口及中译英/中译法样例。
+   - **评测脚本**：离线按 20ms 块回放进真实 `PartialEngine`，一键输出 `CER + 术语命中率 + 断句健康度 + P50/P90 延迟 + 顺稿/翻译守卫通过率` 基线表，用于后续换模型或调 Prompt 的 A/B 回归裁判。
+2. 本地个人听写历史 / 剪贴板快速回看（可选，需先确认本地落盘隐私边界）
+3. 会议室 / 外放场景需求（如未来有明确刚需，先区分「外放消回声单人打字」与「会议全员录文纪要」再决定是否单立轻量工具）
 
 ---
 
@@ -50,6 +55,7 @@
 | Top 1：两档本地口语顺稿器 | ✅ | `asr/oral_polisher.py` + Settings 两档热切换（`Off` / `Local LLM`）；`Qwen3-1.7B-4bit` Prefix KV Cache 复用（196–406ms）、按需加载/卸载与强守卫 |
 | Top 2：悬浮 HUD / 下载进度 / 噪音重校准 | ✅ | `FloatingHUDController.swift` 黑曜石非抢焦可拖动胶囊（7 柱声波 + LED 呼吸灯 + 记忆位置/双击复位）；`model_download.py` 字节级进度 `⏳ XX%`；`Recalibrate Noise…` |
 | Tier 1 + Tier 2 全链路提速 | ✅ | Copy-Speculative 顺稿 + 三层 ASR KV（单次前向 8s 冻结）+ 静音期推测预跑（`final_ms ≈ 0.1ms`）+ 并行校准/单次预热（冷启 `~3.6s`）+ `0.65s` 甜点与闭合「的。」断句 + `0.45s` 有效人声首帧防回声 + 原子 AX / 分块 CGEvent 注入 |
+| 实时跨语种听写翻译（中/英/法输出） | ✅ | Settings 与菜单栏热切 `Output Language`（`Chinese` / `English` / `French`）；复用 `Qwen3-1.7B-4bit` 分语种 Prefix KV + 静音期预跑 + 术语守卫 + 源语言前文隔离 + 菜单栏/HUD 语种角标 + 大段退格防丢键 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
 
@@ -78,7 +84,8 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 本地口语顺稿 (`oral_polish`) | — | 默认 **Off**（0 MB 额外内存）；Settings 两档热切 `Local LLM`（规则 + `Qwen3-1.7B-4bit` + Prefix KV + Copy-Speculative 推测解码 + 强守卫，静音期预跑隐藏，关即卸载） |
 | 悬浮状态 HUD (`hud_enabled`) | — | 默认 **ON**；黑曜石毛玻璃非抢焦胶囊，每次启动自动弹在当前鼠标正上方（主副多屏跟随 + 贴顶翻转），支持跨屏自由拖动、双击归位到鼠标上方，Settings 即时开关 |
 | 噪音重校准 | — | 菜单栏空闲可点 **Recalibrate Noise…**，原地 3s 60 分位重测底噪与 VAD 阈值并热更新 |
-| 识别语言 | Chinese | Settings…；持久化 Application Support |
+| 识别语言 | Chinese | Settings…；持久化 Application Support（`Chinese` / `English`） |
+| 输出语言 (`output_language`) | — | Settings… 与菜单栏快捷切换，支持 `Chinese` / `English` / `French`（默认跟随识别语言）；跨语种时复用 `Qwen3-1.7B-4bit` 静音期预跑地道口语翻译，保留英文技术术语，菜单栏/HUD 显示 `→ EN / FR / ZH` 角标 |
 | ASR 模型 | Qwen3-ASR-0.6B | Settings…；默认 `mlx-community/Qwen3-ASR-0.6B-8bit`，可选 `mlx-community/Qwen3-ASR-1.7B-8bit` |
 | 触发方式 | Fn+V PTT（P1） | **⌥Z Toggle**（全局 + 菜单）；菜单 Start/Stop 仍可用 |
 | 文本注入 | 主线程同步注入 | 后台串行队列注入，保持顺序并降低菜单/UI 卡顿 |

@@ -325,6 +325,12 @@ final class FloatingHUDController {
         }
     }
 
+    func refreshForLanguageChange() {
+        precondition(Thread.isMainThread)
+        guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
+        render(presentation)
+    }
+
     func update(_ next: Presentation, autoHideAfter delay: TimeInterval? = nil) {
         precondition(Thread.isMainThread)
         autoHideWorkItem?.cancel()
@@ -397,24 +403,35 @@ final class FloatingHUDController {
             accentColor = speaking
                 ? NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.46, alpha: 1.0)
                 : NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.44, alpha: 0.92)
-            text = speaking ? "Speaking" : "Listening"
+            let baseText = speaking ? "Speaking" : "Listening"
+            if let badge = ConfigManager.shared.outputLanguageBadge {
+                text = "\(baseText) → \(badge)"
+                steadyTextWidth = 92
+            } else {
+                text = baseText
+                steadyTextWidth = 55
+            }
             meterView.setPalette(
                 activeColor: NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.52, alpha: 1.0),
                 idleColor: NSColor.white.withAlphaComponent(0.42),
                 active: speaking
             )
-            steadyTextWidth = 55
         case .polishing:
             showMeter = true
             showProgress = false
             accentColor = NSColor(calibratedRed: 0.73, green: 0.48, blue: 1.0, alpha: 1.0)
-            text = "Polishing…"
+            if ConfigManager.shared.isCrossLanguageOutput {
+                text = "Translating…"
+                steadyTextWidth = 92
+            } else {
+                text = "Polishing…"
+                steadyTextWidth = 55
+            }
             meterView.setPalette(
                 activeColor: NSColor(calibratedRed: 0.76, green: 0.54, blue: 1.0, alpha: 1.0),
                 idleColor: NSColor(calibratedRed: 0.66, green: 0.46, blue: 0.96, alpha: 0.6),
                 active: true
             )
-            steadyTextWidth = 55
         case .finishing:
             showMeter = false
             showProgress = false

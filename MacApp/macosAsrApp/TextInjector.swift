@@ -25,6 +25,8 @@ enum InjectionEventMarker {
 final class TextInjector: TextInjecting {
     private let backspaceKeyCode: CGKeyCode = 0x33 // kVK_Delete
     private let backspaceDelayMicros: useconds_t = 200
+    private let bulkBackspaceDelayMicros: useconds_t = 600
+    private let bulkBackspaceThreshold = 6
     private let chunkDelayMicros: useconds_t = 250
     static let maxUnicodeChunkCodeUnits = 16
 
@@ -92,6 +94,9 @@ final class TextInjector: TextInjecting {
     func backspace(count: Int, shouldContinue: () -> Bool) -> Bool {
         guard count > 0 else { return shouldContinue() }
         let source = CGEventSource(stateID: .hidSystemState)
+        // Gently pace whole-sentence replacements (e.g. live Chinese -> translated English)
+        // so Electron/Chromium input queues never drop trailing delete events.
+        let delayMicros = count > bulkBackspaceThreshold ? bulkBackspaceDelayMicros : backspaceDelayMicros
         for idx in 0 ..< count {
             guard shouldContinue() else { return false }
             let down = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: true)
@@ -102,7 +107,7 @@ final class TextInjector: TextInjecting {
             down?.post(tap: .cghidEventTap)
             up?.post(tap: .cghidEventTap)
             if idx + 1 < count {
-                usleep(backspaceDelayMicros)
+                usleep(delayMicros)
             }
         }
         return shouldContinue()

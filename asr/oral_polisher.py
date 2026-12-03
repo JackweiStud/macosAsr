@@ -46,15 +46,167 @@ DEFAULT_POLISH_FEW_SHOT: tuple[dict[str, str], ...] = (
 
 _PROMPT_SPLIT_SENTINEL = "__MACOSASR_POLISH_INPUT__"
 
+SUPPORTED_OUTPUT_LANGUAGES: dict[str, str] = {
+    "chinese": "Chinese",
+    "english": "English",
+    "french": "French",
+}
+
+
+def normalize_output_language(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return SUPPORTED_OUTPUT_LANGUAGES.get(value.strip().lower())
+
+
+TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
+    "English": (
+        (
+            "You are a faithful, real-time spoken dictation translator.\n"
+            "Translate the user's dictated text into natural, idiomatic, everyday spoken English using simple, common words.\n"
+            "Rules:\n"
+            "1. Be rigorous and faithful to the exact meaning, every clause, and tone. Never omit details; keep questions as questions.\n"
+            "2. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without changing meaning.\n"
+            "3. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
+            "4. Never answer questions, never add explanations or commentary. Output ONLY the translated English text."
+        ),
+        (
+            {
+                "role": "user",
+                "content": "嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。",
+            },
+            {
+                "role": "assistant",
+                "content": "Let's double-check the Docker and Nginx configs today and make sure port 8080 doesn't conflict.",
+            },
+            {
+                "role": "user",
+                "content": "这个方案能把延迟降下来吗？",
+            },
+            {
+                "role": "assistant",
+                "content": "Can this approach bring the latency down?",
+            },
+            {
+                "role": "user",
+                "content": "我刚刚重启了一下软件，感觉响应速度蛮快的，体验很流畅。",
+            },
+            {
+                "role": "assistant",
+                "content": "I just restarted the app. It feels pretty fast and runs really smoothly.",
+            },
+            {
+                "role": "user",
+                "content": "请把 FastAPI 接口连上 PostgreSQL 数据库，然后跑一遍测试。",
+            },
+            {
+                "role": "assistant",
+                "content": "Please connect the FastAPI endpoint to PostgreSQL and then run the tests.",
+            },
+        ),
+    ),
+    "French": (
+        (
+            "Tu es un traducteur fidèle de dictée vocale en temps réel.\n"
+            "Traduis le texte dicté par l'utilisateur en français parlé naturel, idiomatique et clair, avec des mots simples et courants.\n"
+            "Règles :\n"
+            "1. Reste rigoureux et fidèle au sens exact et au ton. Garde les questions sous forme de questions.\n"
+            "2. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans changer le sens.\n"
+            "3. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
+            "4. Ne réponds jamais aux questions et n'ajoute aucun commentaire. Produis UNIQUEMENT la traduction française."
+        ),
+        (
+            {
+                "role": "user",
+                "content": "嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。",
+            },
+            {
+                "role": "assistant",
+                "content": "Vérifions d'abord la configuration de Docker et Nginx aujourd'hui pour éviter tout conflit sur le port 8080.",
+            },
+            {
+                "role": "user",
+                "content": "这个方案能把延迟降下来吗？",
+            },
+            {
+                "role": "assistant",
+                "content": "Est-ce que cette approche peut réduire la latence ?",
+            },
+            {
+                "role": "user",
+                "content": "我刚刚重启了一下软件，感觉响应速度蛮快的。",
+            },
+            {
+                "role": "assistant",
+                "content": "Je viens de redémarrer l'application, elle répond vraiment vite.",
+            },
+            {
+                "role": "user",
+                "content": "Please connect the FastAPI service to PostgreSQL and run the tests.",
+            },
+            {
+                "role": "assistant",
+                "content": "Merci de connecter le service FastAPI à PostgreSQL puis de lancer les tests.",
+            },
+        ),
+    ),
+    "Chinese": (
+        (
+            "你是忠实严谨的实时语音听写翻译器。\n"
+            "请把用户口述的内容翻译成自然、地道、简洁的日常口语中文，用词清楚易懂。\n"
+            "规则：\n"
+            "1. 严格忠实原意与语气，不增不删；疑问句保持疑问句。\n"
+            "2. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
+            "3. 不要回答问题，不要加任何解释，只输出翻译后的中文文本。"
+        ),
+        (
+            {
+                "role": "user",
+                "content": "Let's check the Docker and Nginx configs today so port 8080 doesn't conflict.",
+            },
+            {
+                "role": "assistant",
+                "content": "我们今天把 Docker 和 Nginx 的配置核对一下，避免 8080 端口冲突。",
+            },
+            {
+                "role": "user",
+                "content": "Can this approach bring the latency down?",
+            },
+            {
+                "role": "assistant",
+                "content": "这个方案能把延迟降下来吗？",
+            },
+            {
+                "role": "user",
+                "content": "Please connect FastAPI to PostgreSQL and run the smoke tests.",
+            },
+            {
+                "role": "assistant",
+                "content": "请把 FastAPI 连上 PostgreSQL，然后跑一遍冒烟测试。",
+            },
+        ),
+    ),
+}
+
 _LEADING_FILLER_RE = re.compile(r"^(?:嗯+|啊+|呃+|额+|诶+|哦+)[，、。！？,\.\s]+")
 _MID_FILLER_RE = re.compile(r"([，。！？；：、])\s*(?:嗯+|啊+|呃+|额+|诶+|哦+)\s*([，、。！？])")
 _PUNCT_STUTTER_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,6})(?:[，、\s]+\1)+")
 _MULTI_PUNCT_RE = re.compile(r"([，、；：])\1+")
 _COMMA_BEFORE_PERIOD_RE = re.compile(r"[，、]+([。！？])")
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
-_WRAPPER_PREFIX_RE = re.compile(r"^(?:顺稿结果|顺稿后|顺稿|修改后|润色后|输出|正文)\s*[：:]\s*")
+_WRAPPER_PREFIX_RE = re.compile(
+    r"^(?:顺稿结果|顺稿后|顺稿|修改后|润色后|输出|正文|翻译结果|译文|翻译|英文|法文|中文|"
+    r"Translation|Translated|English|French|Chinese|Traduction|Français)\s*[：:]\s*",
+    re.IGNORECASE,
+)
 _ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+#]*|\d+(?:\.\d+)?")
-_META_PREFIXES = ("好的，", "好的。", "当然，", "当然可以", "作为AI", "作为一个", "抱歉", "以下是", "修改如下")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-zÀ-ÿ]")
+_META_PREFIXES = (
+    "好的，", "好的。", "当然，", "当然可以", "作为AI", "作为一个", "抱歉", "以下是", "修改如下",
+    "sure,", "here is", "here's the translation", "as an ai", "of course,", "i'm sorry",
+    "bien sûr,", "voici la traduction", "en tant qu'ia", "désolé,",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -167,8 +319,10 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
     if cand_len > int(orig_len * 1.12) + 4:
         return False, "expanded"
 
+    cand_lower = candidate.lower()
+    orig_lower = original.lower()
     for meta in _META_PREFIXES:
-        if candidate.startswith(meta) and not original.startswith(meta):
+        if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
             return False, "meta_prefix"
 
     cand_lower = candidate.lower()
@@ -183,6 +337,89 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
     shared = sum(min(count, orig_counts[ch]) for ch, count in cand_counts.items())
     if shared / float(cand_len) < 0.65:
         return False, "low_overlap"
+
+    return True, "ok"
+
+
+def _extract_translation_protected_tokens(text: str, source_language: str) -> set[str]:
+    """Preserve technical terms/numbers during translation without requiring ordinary English prose to stay untranslated."""
+    if source_language.strip().lower() != "english":
+        return _extract_protected_tokens(text)
+    tokens: set[str] = set()
+    for raw_match in _ASCII_TOKEN_RE.findall(text):
+        # Strip trailing sentence punctuation (e.g. "fast.", "ready.") so normal words aren't misread as paths.
+        match = raw_match.rstrip(".-")
+        if not match:
+            continue
+        # Preserve numbers, compound identifiers/paths (FastAPI, Qwen3-ASR, api_v2, C++), or ALL-CAPS acronyms (API, SQL, CPU).
+        has_digit = any(ch.isdigit() for ch in match)
+        has_symbol = any(ch in "_.-+#/" for ch in match)
+        is_camel_or_acronym = (
+            (len(match) >= 2 and match.isupper())
+            or (any(ch.isupper() for ch in match[1:]) and any(ch.islower() for ch in match))
+        )
+        if has_digit or has_symbol or is_camel_or_acronym:
+            tokens.add(match.lower())
+    return tokens
+
+
+def validate_translated_output(
+    original: str,
+    candidate: str,
+    target_language: str,
+    *,
+    source_language: str = "Chinese",
+) -> tuple[bool, str]:
+    """Hard invariant check for cross-language translation (anti-truncation, anti-hallucination, term preservation)."""
+    orig_compact = compact_text(original)
+    cand_compact = compact_text(candidate)
+    if not cand_compact:
+        return False, "empty"
+
+    cand_lower = candidate.lower()
+    orig_lower = original.lower()
+    for meta in _META_PREFIXES:
+        if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
+            return False, "meta_prefix"
+
+    cand_compact_lower = cand_compact.lower()
+    for token in _extract_translation_protected_tokens(original, source_language):
+        token_compact = compact_text(token).lower()
+        if token not in cand_lower and (not token_compact or token_compact not in cand_compact_lower):
+            return False, "lost_protected_token"
+
+    orig_len = len(orig_compact)
+    cand_len = len(cand_compact)
+    orig_cjk = len(_CJK_CHAR_RE.findall(orig_compact))
+    cand_cjk = len(_CJK_CHAR_RE.findall(cand_compact))
+    cand_latin = len(_LATIN_CHAR_RE.findall(cand_compact))
+    target_norm = normalize_output_language(target_language) or target_language
+
+    if target_norm in ("English", "French"):
+        if orig_cjk > 0 or len(_LATIN_CHAR_RE.findall(orig_compact)) > 0:
+            if cand_latin == 0:
+                return False, "wrong_script"
+            if cand_cjk / float(cand_len) >= 0.25:
+                return False, "untranslated_cjk"
+        if orig_cjk >= max(1, orig_len // 2):
+            # Chinese -> English/French character expansion ratio.
+            if cand_len < max(2, int(orig_len * 0.55)):
+                return False, "truncated"
+            if cand_len > max(48, int(orig_len * 7.5) + 28):
+                return False, "expanded"
+        else:
+            # English -> French or mixed-Latin expansion ratio.
+            if cand_len < max(2, int(orig_len * 0.45)):
+                return False, "truncated"
+            if cand_len > max(48, int(orig_len * 2.4) + 28):
+                return False, "expanded"
+    elif target_norm == "Chinese":
+        if len(_LATIN_CHAR_RE.findall(orig_compact)) > 0 and cand_cjk == 0:
+            return False, "wrong_script"
+        if cand_len < max(1, int(orig_len * 0.12)):
+            return False, "truncated"
+        if cand_len > max(24, int(orig_len * 1.4) + 16):
+            return False, "expanded"
 
     return True, "ok"
 
@@ -204,6 +441,7 @@ class OralPolisher:
         self._load_failed_for: str | None = None
         self._prefix_cache_states: list[tuple[Any, Any]] | None = None
         self._prompt_suffix: str | None = None
+        self._mode_prefix_caches: dict[str, tuple[list[tuple[Any, Any]], str]] = {}
 
     @property
     def is_loaded(self) -> bool:
@@ -217,6 +455,7 @@ class OralPolisher:
         self._load_failed_for = None
         self._prefix_cache_states = None
         self._prompt_suffix = None
+        self._mode_prefix_caches.clear()
         if had_model:
             try:
                 import mlx.core as mx
@@ -225,16 +464,21 @@ class OralPolisher:
                 pass
             logger.info("oral_polisher unloaded")
 
-    def preload_if_cached(self, model_id: str) -> bool:
-        """Warm up local cached polisher on the worker thread without triggering network downloads."""
+    def preload_if_cached(self, model_id: str, *, target_language: str | None = None) -> bool:
+        """Warm up local cached polisher/translator on the worker thread without triggering network downloads."""
         model_id = model_id.strip()
         if not model_id:
             return False
         if self._model is not None and self._model_id == model_id:
+            if target_language and self._loader is None and self._generator is None:
+                self._ensure_mode_prefix_cache(f"translate:{target_language}", target_language=target_language)
             return True
         if self._loader is None and self._resolve_local_cache(model_id) is None:
             return False
-        return self._ensure_loaded(model_id)
+        loaded = self._ensure_loaded(model_id)
+        if loaded and target_language and self._loader is None and self._generator is None:
+            self._ensure_mode_prefix_cache(f"translate:{target_language}", target_language=target_language)
+        return loaded
 
     def _ensure_loaded(self, model_id: str) -> bool:
         if self._model is not None and self._model_id == model_id:
@@ -263,6 +507,7 @@ class OralPolisher:
         self._load_failed_for = None
         self._prefix_cache_states = None
         self._prompt_suffix = None
+        self._mode_prefix_caches.clear()
         if self._loader is None and self._generator is None:
             self._prepare_prefix_cache_and_warmup()
         logger.info(
@@ -298,6 +543,7 @@ class OralPolisher:
             mx.eval([arr for pair in frozen_states for arr in pair])
             self._prefix_cache_states = frozen_states
             self._prompt_suffix = suffix_part
+            self._mode_prefix_caches["polish"] = (frozen_states, suffix_part)
 
             # Warm up the 1-pass copy-speculative path so Metal shaders are compiled before utterance #1.
             self._generate_copy_speculative("测试预热句子。", max_tokens=16)
@@ -306,13 +552,54 @@ class OralPolisher:
             self._prompt_suffix = None
             logger.debug("oral_polisher prefix cache setup skipped; using full prompt", exc_info=True)
 
-    def _clone_prefix_cache(self) -> Any:
-        assert self._prefix_cache_states is not None
+    def _ensure_mode_prefix_cache(
+        self,
+        mode_key: str,
+        *,
+        target_language: str | None = None,
+    ) -> tuple[list[tuple[Any, Any]], str] | None:
+        cached = self._mode_prefix_caches.get(mode_key)
+        if cached is not None:
+            return cached
+        if self._model is None or self._tokenizer is None:
+            return None
+        try:
+            import mlx.core as mx
+            from mlx_lm.models.cache import make_prompt_cache
+
+            template = (
+                self._build_translation_prompt(_PROMPT_SPLIT_SENTINEL, target_language)
+                if target_language is not None
+                else self._build_prompt(_PROMPT_SPLIT_SENTINEL)
+            )
+            if _PROMPT_SPLIT_SENTINEL not in template:
+                return None
+            prefix_part, suffix_part = template.split(_PROMPT_SPLIT_SENTINEL, 1)
+            prefix_tokens = self._tokenizer.encode(prefix_part)
+            if not prefix_tokens:
+                return None
+            base_cache = make_prompt_cache(self._model)
+            self._model(mx.array([prefix_tokens]), cache=base_cache)
+            frozen_states = [
+                (mx.array(k), mx.array(v))
+                for k, v in (layer_cache.state for layer_cache in base_cache)
+            ]
+            mx.eval([arr for pair in frozen_states for arr in pair])
+            entry = (frozen_states, suffix_part)
+            self._mode_prefix_caches[mode_key] = entry
+            return entry
+        except Exception:
+            logger.debug("oral_polisher prefix cache build failed mode=%s", mode_key, exc_info=True)
+            return None
+
+    def _clone_prefix_cache(self, states: list[tuple[Any, Any]] | None = None) -> Any:
+        src_states = states if states is not None else self._prefix_cache_states
+        assert src_states is not None
         import mlx.core as mx
         from mlx_lm.models.cache import make_prompt_cache
 
         cloned = make_prompt_cache(self._model)
-        for dst, (k, v) in zip(cloned, self._prefix_cache_states):
+        for dst, (k, v) in zip(cloned, src_states):
             dst.state = (mx.array(k), mx.array(v))
         return cloned
 
@@ -324,10 +611,10 @@ class OralPolisher:
         except Exception:
             return None
 
-    def _build_prompt(self, text: str) -> str:
+    def _build_chat_prompt(self, system_prompt: str, few_shot: tuple[dict[str, str], ...], text: str) -> str:
         messages = [
-            {"role": "system", "content": DEFAULT_POLISH_SYSTEM_PROMPT},
-            *DEFAULT_POLISH_FEW_SHOT,
+            {"role": "system", "content": system_prompt},
+            *few_shot,
             {"role": "user", "content": text},
         ]
         try:
@@ -343,6 +630,59 @@ class OralPolisher:
                 tokenize=False,
                 add_generation_prompt=True,
             )
+
+    def _build_prompt(self, text: str) -> str:
+        return self._build_chat_prompt(DEFAULT_POLISH_SYSTEM_PROMPT, DEFAULT_POLISH_FEW_SHOT, text)
+
+    def _build_translation_prompt(self, text: str, target_language: str) -> str:
+        norm_target = normalize_output_language(target_language) or "English"
+        sys_prompt, few_shot = TRANSLATION_PROMPTS.get(norm_target, TRANSLATION_PROMPTS["English"])
+        return self._build_chat_prompt(sys_prompt, few_shot, text)
+
+    def _eos_token_ids(self) -> set[int]:
+        tok = self._tokenizer
+        raw_eos = getattr(tok, "eos_token_ids", None)
+        if raw_eos:
+            return {int(t) for t in raw_eos}
+        eos_tok = getattr(tok, "eos_token_id", None)
+        return {int(eos_tok)} if eos_tok is not None else set()
+
+    def _generate_greedy_cached(
+        self,
+        text: str,
+        max_tokens: int,
+        prefix_states: list[tuple[Any, Any]],
+        prompt_suffix: str,
+    ) -> str:
+        """Fast greedy generation directly on a cached system+few-shot KV prefix."""
+        import mlx.core as mx
+
+        tok = self._tokenizer
+        model = self._model
+        inner_backbone = getattr(model, "model", None)
+        if inner_backbone is None:
+            raise AttributeError("model does not expose .model backbone for cached tail projection")
+
+        user_tokens = [int(t) for t in tok.encode(text + prompt_suffix, add_special_tokens=False)]
+        if not user_tokens or max_tokens <= 0:
+            return ""
+
+        eos_ids = self._eos_token_ids()
+        cache = self._clone_prefix_cache(prefix_states)
+
+        hidden = inner_backbone(mx.array([user_tokens]), cache=cache)
+        logits = _project_tail_logits(model, hidden[:, -1:, :])
+        next_tok = int(mx.argmax(logits[0, -1, :]).item())
+        generated: list[int] = []
+        while next_tok not in eos_ids and len(generated) < max_tokens:
+            generated.append(next_tok)
+            if len(generated) >= max_tokens:
+                break
+            step_hidden = inner_backbone(mx.array([[next_tok]]), cache=cache)
+            step_logits = _project_tail_logits(model, step_hidden)
+            next_tok = int(mx.argmax(step_logits[0, -1, :]).item())
+
+        return tok.decode(generated, skip_special_tokens=True)
 
     def _generate_copy_speculative(self, text: str, max_tokens: int, *, draft_k: int = 48) -> str:
         """Bit-exact greedy Prompt-Lookup Copy-Speculative Decoding on the cached prefix.
@@ -470,6 +810,117 @@ class OralPolisher:
             sampler=make_sampler(temp=0.0),
             verbose=False,
         )
+
+    def _generate_translation(self, text: str, target_language: str, max_tokens: int) -> str:
+        if self._generator is not None:
+            prompt = self._build_translation_prompt(text, target_language)
+            return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
+
+        from mlx_lm import generate as lm_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        mode_key = f"translate:{target_language}"
+        cached = self._ensure_mode_prefix_cache(mode_key, target_language=target_language)
+        if cached is not None:
+            prefix_states, prompt_suffix = cached
+            try:
+                return self._generate_greedy_cached(
+                    text,
+                    max_tokens=max_tokens,
+                    prefix_states=prefix_states,
+                    prompt_suffix=prompt_suffix,
+                )
+            except Exception:
+                logger.debug("cached greedy translation fell back to lm_generate", exc_info=True)
+            user_tokens = self._tokenizer.encode(text + prompt_suffix, add_special_tokens=False)
+            return lm_generate(
+                self._model,
+                self._tokenizer,
+                prompt=user_tokens,
+                max_tokens=max_tokens,
+                sampler=make_sampler(temp=0.0),
+                prompt_cache=self._clone_prefix_cache(prefix_states),
+                verbose=False,
+            )
+
+        prompt = self._build_translation_prompt(text, target_language)
+        return lm_generate(
+            self._model,
+            self._tokenizer,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            sampler=make_sampler(temp=0.0),
+            verbose=False,
+        )
+
+    def translate(self, text: str, config: AsrConfig, *, target_language: str) -> PolishResult:
+        """Translate finalized dictation text into ``target_language`` using the local LLM + hard guardrails."""
+        norm_target = normalize_output_language(target_language)
+        if norm_target is None or not text.strip():
+            return PolishResult(text=text, mode="disabled", reason="invalid_target", elapsed_ms=0.0)
+
+        start = time.perf_counter()
+        rule_cleaned = clean_oral_rules(text)
+        if not rule_cleaned:
+            return PolishResult(
+                text=text,
+                mode="fallback_rules",
+                reason="empty_after_rules",
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        model_id = config.oral_polish_model.strip()
+        if not model_id or not self._ensure_loaded(model_id):
+            return PolishResult(
+                text=rule_cleaned,
+                mode="fallback_rules",
+                reason="model_unavailable",
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        try:
+            # English/French translations expand ~1.8-2.5x in tokens relative to Chinese characters.
+            scale = 2.6 if norm_target in ("English", "French") else 1.5
+            max_tokens = min(512, max(64, int(len(rule_cleaned) * scale) + 24))
+            raw_out = self._generate_translation(rule_cleaned, norm_target, max_tokens=max_tokens)
+        except Exception:
+            logger.exception("oral_polisher translation failed target=%s; falling back to rules", norm_target)
+            return PolishResult(
+                text=rule_cleaned,
+                mode="fallback_rules",
+                reason="translate_error",
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
+        candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
+        ok, reason = validate_translated_output(
+            rule_cleaned,
+            candidate,
+            norm_target,
+            source_language=config.language,
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        if not ok:
+            logger.warning(
+                "oral_polisher translation rejected target=%s reason=%s elapsed_ms=%.1f",
+                norm_target,
+                reason,
+                elapsed_ms,
+            )
+            return PolishResult(
+                text=rule_cleaned,
+                mode="fallback_rules",
+                reason=f"translate_rejected:{reason}",
+                elapsed_ms=elapsed_ms,
+            )
+
+        return PolishResult(text=candidate, mode=f"translate_{norm_target}", reason="ok", elapsed_ms=elapsed_ms)
+
+    def process_final(self, text: str, config: AsrConfig) -> PolishResult:
+        """Dispatch end-of-utterance post-processing: cross-language translation OR same-language oral polish."""
+        if config.translation_active:
+            return self.translate(text, config, target_language=config.effective_output_language())
+        return self.polish(text, config)
 
     def polish(self, text: str, config: AsrConfig) -> PolishResult:
         if not config.oral_polish_enabled or not text.strip():

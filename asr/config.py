@@ -11,7 +11,8 @@ class AsrConfig:
 
     # --- 模型与上下文 ---
     model: str = "mlx-community/Qwen3-ASR-0.6B-8bit"  # MLX / HuggingFace 模型 ID
-    language: str = "Chinese"  # 识别语言
+    language: str = "Chinese"  # 识别语言（输入语种）
+    output_language: str = ""  # 输出语言（Chinese / English / French；空字符串表示跟随识别语言不翻译）
     system_prompt: str = ""  # 场景提示；可再拼上一句 final 作为前文
     previous_final_context_enabled: bool = True  # 是否把上一句 final 写入 system_prompt
     previous_final_context_chars: int = 120  # 前文截取字数
@@ -80,10 +81,26 @@ class AsrConfig:
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
 
+    def effective_output_language(self) -> str:
+        out = self.output_language.strip()
+        return out if out else self.language
+
+    @property
+    def translation_active(self) -> bool:
+        out = self.output_language.strip()
+        if not out:
+            return False
+        return out.lower() != self.language.strip().lower()
+
+    @property
+    def requires_post_processor_llm(self) -> bool:
+        return self.oral_polish_enabled or self.translation_active
+
     def log_summary(self) -> str:
         return (
             f"model={self.model} "
             f"language={self.language} "
+            f"output_language={self.effective_output_language()} "
             f"context_chars={len(self.system_prompt)} "
             f"previous_final_context={self.previous_final_context_enabled} "
             f"previous_final_context_chars={self.previous_final_context_chars} "

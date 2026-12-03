@@ -9,6 +9,7 @@ enum AppLogger {
 final class ConfigManager {
     static let shared = ConfigManager()
     let language = "Chinese"
+    let outputLanguage = "Chinese"
     let asrModel = "selftest-no-model"
     let partialIntervalSeconds = 0.8
     let vadEndSilenceSeconds = 1.5

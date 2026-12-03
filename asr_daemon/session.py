@@ -8,6 +8,7 @@ import uuid
 from typing import Callable
 
 from asr.config import AsrConfig
+from asr.oral_polisher import normalize_output_language
 from asr.partial_engine import EventCallback, PartialEngine
 
 EventEmitter = Callable[[dict], None]
@@ -29,6 +30,7 @@ class SessionController(EventCallback):
         self._base_system_prompt = config.system_prompt
         self._session_context = ""
         self._previous_final_text = ""
+        self._pending_source_final: tuple[int, str] | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -43,6 +45,7 @@ class SessionController(EventCallback):
         self,
         language: str | None = None,
         session_context: str | None = None,
+        output_language: str | None = None,
     ) -> str:
         if self._session_id is not None:
             logger.warning("session already active: %s", self._session_id)
@@ -56,10 +59,23 @@ class SessionController(EventCallback):
             })
             return self._session_id
 
+        post_processor_changed = False
         if language:
-            self._config.language = language
+            if self._config.language != language:
+                self._config.language = language
+                post_processor_changed = True
+        if output_language is not None:
+            normalized_out = normalize_output_language(output_language)
+            if normalized_out is not None and self._config.output_language != normalized_out:
+                self._config.output_language = normalized_out
+                post_processor_changed = True
+        if post_processor_changed:
+            sync_fn = getattr(self._engine, "sync_post_processor", None)
+            if callable(sync_fn):
+                sync_fn()
 
         self._previous_final_text = ""
+        self._pending_source_final = None
         self._session_context = self._normalize_session_context(session_context)
         self._apply_dynamic_system_prompt()
         try:
@@ -78,9 +94,10 @@ class SessionController(EventCallback):
         )
         self._engine.set_listening(True)
         logger.info(
-            "session_started id=%s lang=%s base_ctx_chars=%s session_ctx_chars=%s",
+            "session_started id=%s lang=%s out_lang=%s base_ctx_chars=%s session_ctx_chars=%s",
             self._session_id,
             self._config.language,
+            self._config.effective_output_language(),
             len(self._base_system_prompt),
             len(self._session_context),
         )
@@ -127,6 +144,9 @@ class SessionController(EventCallback):
             }
         )
 
+    def on_source_final(self, utterance_id: int, text: str) -> None:
+        self._pending_source_final = (utterance_id, text)
+
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
         if self._session_id is None:
             return
@@ -141,7 +161,11 @@ class SessionController(EventCallback):
                 "ts": time.time(),
             }
         )
-        self._update_previous_final_context(text)
+        context_text = text
+        if self._pending_source_final is not None and self._pending_source_final[0] == utterance_id:
+            context_text = self._pending_source_final[1]
+        self._pending_source_final = None
+        self._update_previous_final_context(context_text)
 
     def on_filtered(self, utterance_id: int, text: str, reason: str, utterance_started_at: float) -> None:
         if self._session_id is None:
@@ -242,6 +266,7 @@ class SessionController(EventCallback):
             "warmed_up": self._engine.warmed_up,
             "recording_active": self._engine.recording_active,
             "language": self._config.language,
+            "output_language": self._config.effective_output_language(),
             "noise_floor": round(float(getattr(self._engine, "noise_floor", 0.0)), 5),
             "vad_threshold": round(float(getattr(self._engine, "active_threshold", 0.0)), 5),
         }

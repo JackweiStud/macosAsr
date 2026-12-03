@@ -13,6 +13,7 @@ from typing import Callable
 
 from asr.asr_core import format_hotwords_prompt, require_runtime_dependencies
 from asr.config import AsrConfig
+from asr.oral_polisher import normalize_output_language
 from asr.partial_engine import EventCallback, PartialEngine
 from asr_daemon.session import SessionController
 
@@ -38,6 +39,12 @@ class _CallbackBridge(EventCallback):
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
         if self._target:
             self._target.on_final(utterance_id, text, utterance_started_at)
+
+    def on_source_final(self, utterance_id: int, text: str) -> None:
+        if self._target:
+            fn = getattr(self._target, "on_source_final", None)
+            if callable(fn):
+                fn(utterance_id, text)
 
     def on_filtered(self, utterance_id: int, text: str, reason: str, utterance_started_at: float) -> None:
         if self._target:
@@ -232,7 +239,8 @@ class DaemonServer:
             logger.warning("send failed: %s", exc)
 
     def _apply_config_update(self, msg: dict) -> None:
-        """热更新断句等待、live 刷新与自定义热词；立即写回内存中的 AsrConfig。"""
+        """热更新断句等待、live 刷新、自定义热词、顺稿开关与输出语言；立即写回内存中的 AsrConfig。"""
+        post_processor_changed = False
         if "partial_interval_seconds" in msg:
             try:
                 self._config.partial_interval_seconds = max(0.05, float(msg["partial_interval_seconds"]))
@@ -243,6 +251,21 @@ class DaemonServer:
                 self._config.vad_end_silence_seconds = max(0.05, float(msg["vad_end_silence_seconds"]))
             except (TypeError, ValueError):
                 logger.warning("config_update ignored invalid vad_end_silence_seconds=%r", msg.get("vad_end_silence_seconds"))
+        if "language" in msg:
+            raw_lang = msg.get("language")
+            if isinstance(raw_lang, str) and raw_lang.strip() in {"Chinese", "English"}:
+                self._config.language = raw_lang.strip()
+                post_processor_changed = True
+            else:
+                logger.warning("config_update ignored invalid language=%r", raw_lang)
+        if "output_language" in msg:
+            raw_out = msg.get("output_language")
+            normalized_out = normalize_output_language(raw_out)
+            if normalized_out is not None:
+                self._config.output_language = normalized_out
+                post_processor_changed = True
+            else:
+                logger.warning("config_update ignored invalid output_language=%r", raw_out)
         if "custom_hotwords" in msg:
             raw_hotwords = msg.get("custom_hotwords")
             if isinstance(raw_hotwords, str):
@@ -257,16 +280,22 @@ class DaemonServer:
             raw_polish = msg.get("oral_polish_enabled")
             if isinstance(raw_polish, bool):
                 self._config.oral_polish_enabled = raw_polish
-                if self._engine is not None:
-                    self._engine.set_oral_polish_enabled(raw_polish)
+                post_processor_changed = True
             else:
                 logger.warning("config_update ignored non-bool oral_polish_enabled=%r", raw_polish)
+        if post_processor_changed and self._engine is not None:
+            sync_fn = getattr(self._engine, "sync_post_processor", None)
+            if callable(sync_fn):
+                sync_fn()
+            else:
+                self._engine.set_oral_polish_enabled(self._config.oral_polish_enabled)
         logger.info(
-            "config_updated partial_interval=%.2fs vad_end_silence=%.2fs context_chars=%s oral_polish=%s",
+            "config_updated partial_interval=%.2fs vad_end_silence=%.2fs context_chars=%s oral_polish=%s output_language=%s",
             self._config.partial_interval_seconds,
             self._config.vad_end_silence_seconds,
             len(self._config.system_prompt),
             self._config.oral_polish_enabled,
+            self._config.effective_output_language(),
         )
 
     def _dispatch(self, msg: dict) -> list[dict]:
@@ -317,6 +346,7 @@ class DaemonServer:
                     "vad_end_silence_seconds": self._config.vad_end_silence_seconds,
                     "context_chars": len(self._config.system_prompt),
                     "oral_polish_enabled": self._config.oral_polish_enabled,
+                    "output_language": self._config.effective_output_language(),
                 }
             ]
 
@@ -326,13 +356,16 @@ class DaemonServer:
         if cmd == "session_start":
             try:
                 session_context = msg.get("session_context")
+                start_kwargs: dict[str, object] = {"language": msg.get("language")}
                 if isinstance(session_context, str) and session_context.strip():
-                    self._session.start_session(
-                        language=msg.get("language"),
-                        session_context=session_context,
-                    )
-                else:
-                    self._session.start_session(language=msg.get("language"))
+                    start_kwargs["session_context"] = session_context
+                if "output_language" in msg and msg.get("output_language") is not None:
+                    start_kwargs["output_language"] = msg.get("output_language")
+                try:
+                    self._session.start_session(**start_kwargs)  # type: ignore[arg-type]
+                except TypeError:
+                    start_kwargs.pop("output_language", None)
+                    self._session.start_session(**start_kwargs)  # type: ignore[arg-type]
             except Exception as exc:
                 logger.exception("session_start failed")
                 return [

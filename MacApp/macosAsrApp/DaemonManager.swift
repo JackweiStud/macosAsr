@@ -67,6 +67,7 @@ final class DaemonManager {
                 var extra: [String: Any] = [:]
                 if command == .start {
                     extra["language"] = ConfigManager.shared.language
+                    extra["output_language"] = ConfigManager.shared.outputLanguage
                     if let ctx = self.pendingSessionContext, !ctx.isEmpty {
                         extra["session_context"] = ctx
                     }
@@ -189,14 +190,18 @@ final class DaemonManager {
         AppLogger.log("recalibrate_noise requested")
     }
 
-    /// 把设置页的断句等待 / live 刷新 / 自定义热词 / 口语顺稿开关推到已运行的 daemon（不重启、不换模型）。
+    /// 把设置页的识别/输出语言、断句等待 / live 刷新 / 自定义热词 / 口语顺稿开关推到已运行的 daemon（不重启、不换模型）。
     func pushRuntimeDictationSettings() {
         guard clientConnected else { return }
         let hotwords = ConfigManager.shared.customHotwords
         let oralPolish = ConfigManager.shared.oralPolishEnabled
+        let language = ConfigManager.shared.language
+        let outputLanguage = ConfigManager.shared.outputLanguage
         client.send(
             cmd: "config_update",
             extra: [
+                "language": language,
+                "output_language": outputLanguage,
                 "partial_interval_seconds": ConfigManager.shared.partialIntervalSeconds,
                 "vad_end_silence_seconds": ConfigManager.shared.vadEndSilenceSeconds,
                 "custom_hotwords": hotwords,
@@ -204,7 +209,7 @@ final class DaemonManager {
             ]
         )
         AppLogger.log(
-            "config_update pushed partial=\(ConfigManager.shared.partialIntervalSeconds) vad_end=\(ConfigManager.shared.vadEndSilenceSeconds) hotwords_chars=\(hotwords.count) oral_polish=\(oralPolish)"
+            "config_update pushed lang=\(language) out_lang=\(outputLanguage) partial=\(ConfigManager.shared.partialIntervalSeconds) vad_end=\(ConfigManager.shared.vadEndSilenceSeconds) hotwords_chars=\(hotwords.count) oral_polish=\(oralPolish)"
         )
     }
 
@@ -422,6 +427,9 @@ final class DaemonManager {
         }
         if env["MACOSASR_ORAL_POLISH"] == nil {
             env["MACOSASR_ORAL_POLISH"] = ConfigManager.shared.oralPolishEnabled ? "1" : "0"
+        }
+        if env["MACOSASR_OUTPUT_LANGUAGE"] == nil {
+            env["MACOSASR_OUTPUT_LANGUAGE"] = ConfigManager.shared.outputLanguage
         }
         task.environment = env
         task.standardOutput = FileHandle.nullDevice
