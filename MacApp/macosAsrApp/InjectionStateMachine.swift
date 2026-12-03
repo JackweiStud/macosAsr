@@ -19,9 +19,11 @@ final class InjectionStateMachine {
     private var discardedThroughID = 0
     private var lastUserInputAt: TimeInterval = 0
 
-    // Only injectionQueue accesses pending text. Cancellation never waits for that queue.
+    // Only injectionQueue accesses pending text and committed boundary state. Cancellation never waits for that queue.
     private var pendingText = ""
     private var pendingUtterance: DictationUtterance?
+    private var lastCommittedChar: Character?
+    private var lastCommittedToken: UInt64?
 
     var pendingLen: Int {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
@@ -51,6 +53,7 @@ final class InjectionStateMachine {
             self.stateLock.unlock()
             guard current else { return }
             self.clearPending()
+            self.clearLastCommitted()
         }
     }
 
@@ -64,7 +67,11 @@ final class InjectionStateMachine {
     func onFinal(_ text: String, utterance: DictationUtterance) {
         guard let token = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
-            guard self.applyText(text, utterance: utterance, token: token) else { return }
+            guard let committed = self.applyText(text, utterance: utterance, token: token) else { return }
+            if let last = committed.last {
+                self.lastCommittedChar = last
+                self.lastCommittedToken = token
+            }
             self.clearPending()
             AppLogger.log("final u=\(utterance.utteranceID) len=\(text.count)")
         }
@@ -103,6 +110,7 @@ final class InjectionStateMachine {
             self.sessionID = nil
             self.stateLock.unlock()
             self.clearPending()
+            self.clearLastCommitted()
         }
     }
 
@@ -114,13 +122,19 @@ final class InjectionStateMachine {
             return nil
         }
         generation &+= 1
+        let epoch = generation
         discardedThroughID = max(discardedThroughID, latestUtteranceID)
         lastUserInputAt = max(lastUserInputAt, timestamp)
         let discardedID = discardedThroughID
         let cutoff = lastUserInputAt
         stateLock.unlock()
         runOnInjectionQueue {
-            self.applyUserInputInterrupted(sessionID: interruptedSessionID, through: discardedID, before: cutoff)
+            self.applyUserInputInterrupted(
+                sessionID: interruptedSessionID,
+                through: discardedID,
+                before: cutoff,
+                epoch: epoch
+            )
         }
         return interruptedSessionID
     }
@@ -153,10 +167,12 @@ final class InjectionStateMachine {
     }
 
     @discardableResult
-    private func applyText(_ text: String, utterance: DictationUtterance, token: UInt64) -> Bool {
-        guard isCurrent(utterance, token: token) else { return false }
+    private func applyText(_ text: String, utterance: DictationUtterance, token: UInt64) -> String? {
+        guard isCurrent(utterance, token: token) else { return nil }
         if pendingUtterance != utterance { clearPending() }
-        let (removedSuffix, suffix) = diff(old: pendingText, new: text)
+        let prevChar = (lastCommittedToken == token) ? lastCommittedChar : nil
+        let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
+        let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
         let shouldContinue = { self.isCurrent(utterance, token: token) }
         guard injector.replaceSuffix(
             removedSuffix: removedSuffix,
@@ -164,14 +180,19 @@ final class InjectionStateMachine {
             shouldContinue: shouldContinue
         ) else {
             clearPending()
-            return false
+            return nil
         }
-        pendingText = text
+        pendingText = decorated
         pendingUtterance = utterance
-        return true
+        return decorated
     }
 
-    private func applyUserInputInterrupted(sessionID: String, through utteranceID: Int, before cutoff: TimeInterval) {
+    private func applyUserInputInterrupted(
+        sessionID: String,
+        through utteranceID: Int,
+        before cutoff: TimeInterval,
+        epoch: UInt64
+    ) {
         // A new sentence can enqueue between cancellation and this cleanup task.
         // Never clear that sentence's diff baseline or its final would repeat it.
         if let pendingUtterance, pendingUtterance.sessionID == sessionID,
@@ -179,12 +200,60 @@ final class InjectionStateMachine {
         {
             clearPending()
         }
+        if let committedToken = lastCommittedToken, committedToken < epoch {
+            clearLastCommitted()
+        }
         AppLogger.log("injection_pending_discarded_by_user_input")
     }
 
     private func clearPending() {
         pendingText = ""
         pendingUtterance = nil
+    }
+
+    private func clearLastCommitted() {
+        lastCommittedChar = nil
+        lastCommittedToken = nil
+    }
+
+    /// 连续拉丁语系句子（英文/法文）之间自动补 1 个半角空格；
+    /// 中文全角句末/中文起句、用户中断/新会话、已有空白或闭合标点起头不补空格。
+    static func decorateForInterSentenceSpacing(_ text: String, after previousChar: Character?) -> String {
+        guard let prev = previousChar, let first = text.first else { return text }
+        guard isLatinBoundaryPrevious(prev), isLatinBoundaryNext(first) else { return text }
+        return " " + text
+    }
+
+    private static func isLatinOrDigit(_ ch: Character) -> Bool {
+        guard let scalar = ch.unicodeScalars.first else { return false }
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39)       // 0-9
+            || (v >= 0x41 && v <= 0x5A)       // A-Z
+            || (v >= 0x61 && v <= 0x7A)       // a-z
+            || (v >= 0xC0 && v <= 0xD6)       // À-Ö
+            || (v >= 0xD8 && v <= 0xF6)       // Ø-ö
+            || (v >= 0xF8 && v <= 0xFF)       // ø-ÿ
+            || (v >= 0x0100 && v <= 0x017F)   // Latin Extended-A (Œ, œ, Ÿ, ...)
+    }
+
+    private static func isLatinBoundaryPrevious(_ ch: Character) -> Bool {
+        if isLatinOrDigit(ch) { return true }
+        switch ch {
+        case ".", "?", "!", ",", ";", ":", ")", "]", "}", "\"", "'", "»":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isLatinBoundaryNext(_ ch: Character) -> Bool {
+        if isLatinOrDigit(ch) { return true }
+        switch ch {
+        case "\"", "'", "(", "[", "«", "“":
+            return true
+        default:
+            return false
+        }
     }
 
     private func diff(old: String, new: String) -> (String, String) {

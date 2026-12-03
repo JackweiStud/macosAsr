@@ -29,7 +29,12 @@ struct InjectionQueueSelfTest {
         testClickCancelsInFlightCharactersAndQueuedWork()
         testMismatchedStopAlwaysCompletesBarrier()
         testTextInjectorUTF16Chunking()
-        print("PASS: injection queue ordering, UTF-16 chunking, and send-residual regression self-test (10 cases)")
+        testConsecutiveEnglishAndFrenchSentencesAddInterSentenceSpace()
+        testChinesePartialToEnglishFinalSwapsWithLeadingSpace()
+        testNativeEnglishStreamingAndFilteredUtterancePreserveSpacing()
+        testChineseSentencesDoNotAddInterSentenceSpace()
+        testUserInterruptAndSessionRestartResetInterSentenceSpace()
+        print("PASS: injection queue ordering, inter-sentence spacing, UTF-16 chunking, and send-residual regression self-test (15 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -221,5 +226,111 @@ struct InjectionQueueSelfTest {
         // Newline must remain isolated in its own chunk so editors handle line breaks reliably.
         let newlineChunks = chunks.filter { $0 == Array("\n".utf16) }
         check(newlineChunks.count == 1, "expected isolated newline chunk, got \(newlineChunks.count)")
+    }
+
+    private static func testConsecutiveEnglishAndFrenchSentencesAddInterSentenceSpace() {
+        let (injector, state) = fixture()
+        state.onFinal("Which bugs are still pending?", utterance: utterance(1, at: 10))
+        state.onFinal("List out the remaining ones.", utterance: utterance(2, at: 15))
+        state.onFinal("Then provide a plan.", utterance: utterance(3, at: 20))
+        _ = state.pendingLen
+        check(
+            injector.text == "Which bugs are still pending? List out the remaining ones. Then provide a plan.",
+            "consecutive English finals missing inter-sentence spaces: \(injector.text)"
+        )
+
+        let (frInjector, frState) = fixture("session-fr")
+        frState.onFinal("Est-ce que ça marche ?", utterance: utterance(1, at: 10, session: "session-fr"))
+        frState.onFinal("Oui, très bien !", utterance: utterance(2, at: 15, session: "session-fr"))
+        frState.onFinal("Également avec des accents.", utterance: utterance(3, at: 20, session: "session-fr"))
+        _ = frState.pendingLen
+        check(
+            frInjector.text == "Est-ce que ça marche ? Oui, très bien ! Également avec des accents.",
+            "consecutive French finals missing inter-sentence spaces: \(frInjector.text)"
+        )
+    }
+
+    private static func testChinesePartialToEnglishFinalSwapsWithLeadingSpace() {
+        let (injector, state) = fixture()
+        let u1 = utterance(1, at: 10)
+        state.onPartial("还有哪些未修", utterance: u1)
+        state.onFinal("Which bugs are pending?", utterance: u1)
+
+        let u2 = utterance(2, at: 15)
+        state.onPartial("列出未修项", utterance: u2)
+        // Chinese partial right after English final must not add a stray space before CJK characters.
+        check(state.pendingLen == 5, "unexpected pendingLen for CJK partial: \(state.pendingLen)")
+        check(injector.text == "Which bugs are pending?列出未修项", "unexpected partial text: \(injector.text)")
+
+        // Final English swap replaces the Chinese partial cleanly with a single leading space.
+        state.onFinal("List the remaining items.", utterance: u2)
+        check(state.pendingLen == 0, "pending text not cleared after cross-language final")
+        check(
+            injector.text == "Which bugs are pending? List the remaining items.",
+            "cross-language swap failed to insert inter-sentence space: \(injector.text)"
+        )
+    }
+
+    private static func testNativeEnglishStreamingAndFilteredUtterancePreserveSpacing() {
+        let (injector, state) = fixture()
+        state.onFinal("First sentence.", utterance: utterance(1, at: 10))
+
+        // Filtered utterance whose partial included the leading space must clean up completely
+        // while keeping the previous committed boundary intact for the next real utterance.
+        let u2 = utterance(2, at: 15)
+        state.onPartial("Noise", utterance: u2)
+        check(state.pendingLen == 6, "expected leading space in English partial pendingLen")
+        check(injector.text == "First sentence. Noise", "missing leading space on English partial: \(injector.text)")
+        state.onFiltered(utterance: u2)
+        check(state.pendingLen == 0 && injector.text == "First sentence.",
+              "filtered English partial left residual space: \(injector.text)")
+
+        let u3 = utterance(3, at: 20)
+        state.onPartial("Second", utterance: u3)
+        check(state.pendingLen == 7, "expected leading space in u3 partial pendingLen")
+        let opsBeforeFinal = injector.operations.count
+        state.onFinal("Second sentence.", utterance: u3)
+        check(state.pendingLen == 0, "pending not cleared after u3 final")
+        check(injector.text == "First sentence. Second sentence.",
+              "subsequent utterance after filtered lost spacing: \(injector.text)")
+        // Prefix-diff should only type the delta " sentence." with zero backspaces.
+        let tailOps = Array(injector.operations.dropFirst(opsBeforeFinal))
+        check(tailOps == ["type: sentence."], "expected zero-backspace delta append, got \(tailOps)")
+    }
+
+    private static func testChineseSentencesDoNotAddInterSentenceSpace() {
+        let (injector, state) = fixture()
+        state.onFinal("第一句测试完成。", utterance: utterance(1, at: 10))
+        state.onFinal("第二句紧接着输出。", utterance: utterance(2, at: 15))
+        state.onFinal("第三句带 FastAPI 测试。", utterance: utterance(3, at: 20))
+        _ = state.pendingLen
+        check(
+            injector.text == "第一句测试完成。第二句紧接着输出。第三句带 FastAPI 测试。",
+            "Chinese sentences must not insert extra spaces: \(injector.text)"
+        )
+    }
+
+    private static func testUserInterruptAndSessionRestartResetInterSentenceSpace() {
+        let (injector, state) = fixture()
+        state.onFinal("First line.", utterance: utterance(1, at: 10))
+        _ = state.pendingLen
+        // Simulate user pressing Enter / clicking elsewhere between sentences.
+        _ = state.onUserInputInterrupted(at: 20)
+        state.onFinal("Second line.", utterance: utterance(2, at: 21))
+        _ = state.pendingLen
+        check(
+            injector.text == "First line.Second line.",
+            "user interrupt should suppress leading space on next utterance: \(injector.text)"
+        )
+
+        // New session also resets committed boundary.
+        state.onSessionStopped("session-a")
+        state.onSessionStarted("session-b")
+        state.onFinal("Fresh session.", utterance: utterance(1, at: 30, session: "session-b"))
+        _ = state.pendingLen
+        check(
+            injector.text == "First line.Second line.Fresh session.",
+            "new session should suppress leading space: \(injector.text)"
+        )
     }
 }
