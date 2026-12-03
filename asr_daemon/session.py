@@ -29,6 +29,7 @@ class SessionController(EventCallback):
         self._session_id: str | None = None
         self._base_system_prompt = config.system_prompt
         self._session_context = ""
+        self._session_window_context = ""
         self._previous_final_text = ""
         self._pending_source_final: tuple[int, str] | None = None
 
@@ -77,10 +78,12 @@ class SessionController(EventCallback):
         self._previous_final_text = ""
         self._pending_source_final = None
         self._session_context = self._normalize_session_context(session_context)
+        self._session_window_context = self._extract_window_context(self._session_context)
         self._apply_dynamic_system_prompt()
         try:
             self._engine.start_recording()
         except Exception:
+            self._session_window_context = ""
             self._reset_previous_final_context()
             logger.exception("start_recording failed")
             raise
@@ -111,6 +114,7 @@ class SessionController(EventCallback):
         self._engine.set_listening(False)
         self._engine.flush_on_stop()
         self._engine.stop_recording()
+        self._session_window_context = ""
         self._reset_previous_final_context()
         self._session_id = None
         self._emit(
@@ -277,6 +281,14 @@ class SessionController(EventCallback):
         normalized = " ".join(session_context.strip().split())
         return normalized[:240]
 
+    @staticmethod
+    def _extract_window_context(session_context: str) -> str:
+        if not session_context:
+            return ""
+        if "当前窗口：" in session_context:
+            return session_context.split("；", 1)[0].strip()
+        return ""
+
     def _reset_previous_final_context(self) -> None:
         self._previous_final_text = ""
         self._session_context = ""
@@ -293,7 +305,7 @@ class SessionController(EventCallback):
         logger.debug("previous final context chars=%s", len(self._previous_final_text))
 
     def _apply_dynamic_system_prompt(self) -> None:
-        self._config.session_context = self._session_context
+        self._config.session_context = self._session_context or self._session_window_context
         parts: list[str] = []
         if self._base_system_prompt:
             parts.append(self._base_system_prompt)

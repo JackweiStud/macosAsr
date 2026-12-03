@@ -295,8 +295,14 @@ class TranslationDomainContextTests(unittest.TestCase):
 
         cfg = AsrConfig(language="Chinese", output_language="English")
         ctrl = SessionController(_FakeEngine(), cfg, lambda _e: None)  # type: ignore[arg-type]
-        ctrl.start_session(session_context="当前窗口：T3 Code - macosAsr")
+        ctrl.start_session(session_context="当前窗口：T3 Code - macosAsr；光标前文：old text")
+        self.assertEqual(cfg.session_context, "当前窗口：T3 Code - macosAsr；光标前文：old text")
+        # Clicking mid-session clears stale cursor text from ASR prompt but preserves window domain for translation.
+        assert ctrl.session_id is not None
+        ctrl.discard_utterance(ctrl.session_id, 1000.0)
         self.assertEqual(cfg.session_context, "当前窗口：T3 Code - macosAsr")
+        self.assertEqual(detect_translation_domain(cfg.session_context), "technical")
+        self.assertNotIn("光标前文", cfg.system_prompt)
         ctrl.stop_session()
         self.assertEqual(cfg.session_context, "")
 
