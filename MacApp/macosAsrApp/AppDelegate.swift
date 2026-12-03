@@ -349,7 +349,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncOutputLanguageMenuCheckmarks()
         applyDaemonState(DaemonManager.shared.state, updateHUD: false)
         FloatingHUDController.shared.refreshForLanguageChange()
-        SettingsWindowController.shared.refreshIfVisible()
+        SettingsWindowController.refreshIfLoaded()
     }
 
     // MARK: - 菜单动作

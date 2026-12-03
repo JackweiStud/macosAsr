@@ -99,11 +99,57 @@ class TranslationGuardrailTests(unittest.TestCase):
         ok_short, r_short = validate_translated_output("谢谢。", "Thanks.", "English")
         self.assertTrue(ok_short, r_short)
 
+        # Small numbers rendered as English/French words/ordinals/multipliers must pass.
+        for src, cand, target in [
+            ("我试了2次，感觉还可以。", "I tried it twice and it seems okay.", "English"),
+            ("等5分钟再试一下。", "Wait five minutes and try again.", "English"),
+            ("有3个问题需要确认。", "There are three things that need to be confirmed.", "English"),
+            ("有3个问题需要确认。", "Il y a trois questions à vérifier.", "French"),
+            ("等1分钟再试。", "Wait a minute and try again.", "English"),
+            ("第1步先看日志。", "First, check the logs.", "English"),
+            # Embedded lowercase / generic English loanwords may inflect or translate naturally.
+            ("刚才 merge 到 main 分支的时候有冲突吗？", "Was there a conflict when merging into the main branch?", "English"),
+            ("请帮我 check 一下这个 bug。", "Veuillez vérifier ce bug.", "French"),
+            ("你可以把这段代码 copy 过去再 save 一下。", "Tu peux copier ce code ici et le sauvegarder.", "French"),
+            ("OK，没问题。", "Alright, no problem.", "English"),
+            ("这个 App 响应挺快的。", "This software responds really fast.", "English"),
+            ("测试一下 English 模式。", "Testons le mode anglais.", "French"),
+        ]:
+            ok_case, r_case = validate_translated_output(src, cand, target)
+            self.assertTrue(ok_case, f"{src!r} -> {cand!r} ({target}) failed: {r_case}")
+
     def test_invalid_translations_are_rejected(self) -> None:
         # Lost protected technical term.
         ok, reason = validate_translated_output(
             "把 FastAPI 连上 PostgreSQL 端口 8080。",
             "Connect the backend to the database on port 8080.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "lost_protected_token")
+
+        # Lost proper technical brand (Docker / Nginx) or multi-digit port must still reject.
+        ok, reason = validate_translated_output(
+            "用 Docker 配好 Nginx 端口 8080。",
+            "Set up the container and reverse proxy on port 8080.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "lost_protected_token")
+
+        # Dropped small number (neither digit nor number word) must still reject,
+        # and word-boundary matching must not falsely match "ten" inside "listen".
+        ok, reason = validate_translated_output(
+            "有3个问题需要确认。",
+            "There is a problem to confirm.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "lost_protected_token")
+
+        ok, reason = validate_translated_output(
+            "等10分钟再听一下。",
+            "Wait and listen again.",
             "English",
         )
         self.assertFalse(ok)
@@ -345,10 +391,16 @@ class SwiftOutputLanguageGuardrails(unittest.TestCase):
         settings = (root / "MacApp/macosAsrApp/SettingsWindowController.swift").read_text()
         self.assertIn("Output language:", settings)
         self.assertIn("outputLanguageChanged", settings)
+        # Regression guard: menu-bar language switches must not lazily instantiate SettingsWindowController
+        # with empty hotwords and overwrite customHotwords on Quit.
+        self.assertIn("static func refreshIfLoaded()", settings)
+        self.assertIn("hasPresentedWindow && isHotwordsDirty", settings)
 
         delegate = (root / "MacApp/macosAsrApp/AppDelegate.swift").read_text()
         self.assertIn("Output Language", delegate)
         self.assertIn("outputLanguageBadge", delegate)
+        self.assertIn("SettingsWindowController.refreshIfLoaded()", delegate)
+        self.assertNotIn("SettingsWindowController.shared.refreshIfVisible()", delegate)
 
         hud = (root / "MacApp/macosAsrApp/FloatingHUDController.swift").read_text()
         self.assertIn("Translating…", hud)

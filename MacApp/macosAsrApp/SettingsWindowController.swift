@@ -2,7 +2,23 @@ import Cocoa
 
 /// 设置窗口：识别语言、高级听写参数、自定义热词词典与可选屏幕上下文。
 final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextViewDelegate {
-    static let shared = SettingsWindowController()
+    private static var _shared: SettingsWindowController?
+    static var shared: SettingsWindowController {
+        if let existing = _shared {
+            return existing
+        }
+        let controller = SettingsWindowController()
+        _shared = controller
+        return controller
+    }
+
+    /// 仅在设置窗口已创建且可见时刷新，避免从菜单栏切换语言时懒加载隐藏窗口。
+    static func refreshIfLoaded() {
+        _shared?.refreshIfVisible()
+    }
+
+    private var hasPresentedWindow = false
+    private var isHotwordsDirty = false
 
     private let languagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let outputLanguagePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -35,6 +51,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         super.init(window: window)
         window.delegate = self
         setupContent()
+        reloadFromConfig()
     }
 
     @available(*, unavailable)
@@ -43,6 +60,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     func showWindow() {
+        hasPresentedWindow = true
         reloadFromConfig()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -55,6 +73,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     func windowWillClose(_ notification: Notification) {
         saveHotwordsIfChanged(showStatus: false)
+    }
+
+    func textDidChange(_ notification: Notification) {
+        isHotwordsDirty = true
     }
 
     func textDidEndEditing(_ notification: Notification) {
@@ -347,6 +369,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         selectPopup(vadEndSilencePopUp, value: ConfigManager.shared.vadEndSilenceSeconds)
         selectPopup(partialIntervalPopUp, value: ConfigManager.shared.partialIntervalSeconds)
         hotwordsTextView.string = ConfigManager.shared.customHotwords
+        isHotwordsDirty = false
         hotwordsStatusLabel.stringValue = "Applies immediately without restart"
         selectPopup(
             oralPolishPopUp,
@@ -441,14 +464,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     private func saveHotwordsIfChanged(showStatus: Bool) {
+        guard hasPresentedWindow && isHotwordsDirty else { return }
         let trimmed = hotwordsTextView.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != ConfigManager.shared.customHotwords else { return }
+        guard trimmed != ConfigManager.shared.customHotwords else {
+            isHotwordsDirty = false
+            return
+        }
         saveHotwords(trimmed, showStatus: showStatus)
     }
 
     private func saveHotwords(_ raw: String, showStatus: Bool) {
         do {
             try ConfigManager.shared.saveCustomHotwords(raw)
+            isHotwordsDirty = false
             DaemonManager.shared.pushRuntimeDictationSettings()
             if showStatus {
                 hotwordsStatusLabel.stringValue = "Saved & applied immediately"

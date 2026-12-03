@@ -207,6 +207,71 @@ _META_PREFIXES = (
     "sure,", "here is", "here's the translation", "as an ai", "of course,", "i'm sorry",
     "bien sûr,", "voici la traduction", "en tant qu'ia", "désolé,",
 )
+_GENERIC_TRANSLATABLE_WORDS: frozenset[str] = frozenset({
+    "ok", "okay", "pc", "tv",
+    "hello", "hi", "hey", "bye", "yes", "no", "sorry", "thanks", "thank", "please", "welcome", "sure",
+    "english", "french", "chinese", "japanese", "korean", "german", "spanish",
+    "app", "apps", "bug", "bugs", "log", "logs", "test", "tests", "demo", "file", "files", "code",
+    "main", "check", "copy", "save", "merge", "push", "pull", "commit", "branch", "cache",
+    "use", "run", "build", "fix", "sync", "reset", "clean", "start", "stop", "open", "close",
+    "edit", "delete", "update", "create", "send", "read", "write", "load", "search", "query",
+    "config", "setting", "settings", "system", "server", "client", "model", "prompt", "token",
+    "voice", "audio", "input", "output", "text", "data", "info", "debug", "error", "warning",
+    "status", "mode", "menu", "window", "screen", "button", "link", "tab", "page", "note", "notes",
+    "task", "plan", "chat", "mail", "email", "step", "item", "case", "issue", "help", "wait",
+    "done", "ready", "fast", "good", "nice", "great", "cool", "fine", "new", "old", "all", "auto",
+    "local", "cloud",
+})
+_SMALL_NUMBER_WORDS: dict[str, tuple[str, ...]] = {
+    "0": ("zero", "zéro", "零", "〇"),
+    "1": (
+        "one", "first", "once", "single", "a", "an",
+        "un", "une", "premier", "première", "premiere",
+        "一", "第一", "一次",
+    ),
+    "2": (
+        "two", "second", "twice", "double", "couple", "both",
+        "deux", "deuxième", "deuxieme", "seconde",
+        "二", "两", "第二", "两次",
+    ),
+    "3": ("three", "third", "thrice", "triple", "trois", "troisième", "troisieme", "三", "第三"),
+    "4": ("four", "fourth", "quatre", "quatrième", "quatrieme", "四", "第四"),
+    "5": ("five", "fifth", "cinq", "cinquième", "cinquieme", "五", "第五"),
+    "6": ("six", "sixth", "sixième", "sixieme", "六", "第六"),
+    "7": ("seven", "seventh", "sept", "septième", "septieme", "七", "第七"),
+    "8": ("eight", "eighth", "huit", "huitième", "huitieme", "八", "第八"),
+    "9": ("nine", "ninth", "neuf", "neuvième", "neuvieme", "九", "第九"),
+    "10": ("ten", "tenth", "dix", "dixième", "dixieme", "十", "第十"),
+    "11": ("eleven", "eleventh", "onze", "onzième", "onzieme", "十一"),
+    "12": ("twelve", "twelfth", "dozen", "douze", "douzième", "douzieme", "十二"),
+    "13": ("thirteen", "thirteenth", "treize", "十三"),
+    "14": ("fourteen", "fourteenth", "quatorze", "十四"),
+    "15": ("fifteen", "fifteenth", "quinze", "十五"),
+    "16": ("sixteen", "sixteenth", "seize", "十六"),
+    "17": ("seventeen", "seventeenth", "dix-sept", "十七"),
+    "18": ("eighteen", "eighteenth", "dix-huit", "十八"),
+    "19": ("nineteen", "nineteenth", "dix-neuf", "十九"),
+    "20": ("twenty", "twentieth", "vingt", "vingtième", "vingtieme", "二十"),
+    "30": ("thirty", "thirtieth", "trente", "三十"),
+    "40": ("forty", "fortieth", "quarante", "四十"),
+    "50": ("fifty", "fiftieth", "cinquante", "五十"),
+    "60": ("sixty", "sixtieth", "soixante", "六十"),
+    "70": ("seventy", "seventieth", "soixante-dix", "septante", "七十"),
+    "80": ("eighty", "eightieth", "quatre-vingts", "quatre-vingt", "huitante", "八十"),
+    "90": ("ninety", "ninetieth", "quatre-vingt-dix", "nonante", "九十"),
+    "100": ("hundred", "cent", "百"),
+}
+_SMALL_NUMBER_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], ...], tuple[str, ...]]] = {
+    digit: (
+        tuple(
+            re.compile(rf"(?<![A-Za-zÀ-ÿ]){re.escape(w)}(?![A-Za-zÀ-ÿ])")
+            for w in words
+            if _LATIN_CHAR_RE.search(w)
+        ),
+        tuple(w for w in words if not _LATIN_CHAR_RE.search(w)),
+    )
+    for digit, words in _SMALL_NUMBER_WORDS.items()
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -342,25 +407,50 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
 
 
 def _extract_translation_protected_tokens(text: str, source_language: str) -> set[str]:
-    """Preserve technical terms/numbers during translation without requiring ordinary English prose to stay untranslated."""
-    if source_language.strip().lower() != "english":
-        return _extract_protected_tokens(text)
+    """Preserve technical identifiers, brands, and exact numbers without rejecting natural translations or inflections."""
+    is_english_source = source_language.strip().lower() == "english"
     tokens: set[str] = set()
     for raw_match in _ASCII_TOKEN_RE.findall(text):
         # Strip trailing sentence punctuation (e.g. "fast.", "ready.") so normal words aren't misread as paths.
         match = raw_match.rstrip(".-")
         if not match:
             continue
-        # Preserve numbers, compound identifiers/paths (FastAPI, Qwen3-ASR, api_v2, C++), or ALL-CAPS acronyms (API, SQL, CPU).
+        lower = match.lower()
         has_digit = any(ch.isdigit() for ch in match)
         has_symbol = any(ch in "_.-+#/" for ch in match)
-        is_camel_or_acronym = (
-            (len(match) >= 2 and match.isupper())
-            or (any(ch.isupper() for ch in match[1:]) and any(ch.islower() for ch in match))
+        is_acronym = len(match) >= 2 and match.isupper() and lower not in _GENERIC_TRANSLATABLE_WORDS
+        is_camel = any(ch.isupper() for ch in match[1:]) and any(ch.islower() for ch in match)
+        is_non_en_proper_term = (
+            not is_english_source
+            and len(match) >= 3
+            and match[0].isupper()
+            and lower not in _GENERIC_TRANSLATABLE_WORDS
         )
-        if has_digit or has_symbol or is_camel_or_acronym:
-            tokens.add(match.lower())
+        if has_digit or has_symbol or is_acronym or is_camel or is_non_en_proper_term:
+            tokens.add(lower)
     return tokens
+
+
+def _token_present_in_translation(token: str, cand_lower: str, cand_compact_lower: str) -> bool:
+    token_compact = compact_text(token).lower()
+    if token in cand_lower or (token_compact and token_compact in cand_compact_lower):
+        return True
+    small_num = _SMALL_NUMBER_PATTERNS.get(token)
+    if small_num is not None:
+        latin_patterns, cjk_words = small_num
+        if any(pat.search(cand_lower) for pat in latin_patterns):
+            return True
+        if any(word in cand_lower for word in cjk_words):
+            return True
+    return False
+
+
+def _classify_protected_token_kind(token: str) -> str:
+    if token.replace(".", "", 1).isdigit():
+        return "number"
+    if any(ch in "_.-+#/" for ch in token) or any(ch.isdigit() for ch in token):
+        return "identifier"
+    return "term"
 
 
 def validate_translated_output(
@@ -384,8 +474,7 @@ def validate_translated_output(
 
     cand_compact_lower = cand_compact.lower()
     for token in _extract_translation_protected_tokens(original, source_language):
-        token_compact = compact_text(token).lower()
-        if token not in cand_lower and (not token_compact or token_compact not in cand_compact_lower):
+        if not _token_present_in_translation(token, cand_lower, cand_compact_lower):
             return False, "lost_protected_token"
 
     orig_len = len(orig_compact)
@@ -901,10 +990,21 @@ class OralPolisher:
         )
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         if not ok:
+            detail = reason
+            if reason == "lost_protected_token":
+                cand_lower = candidate.lower()
+                cand_compact_lower = compact_text(candidate).lower()
+                missing_kinds = sorted({
+                    _classify_protected_token_kind(tok)
+                    for tok in _extract_translation_protected_tokens(rule_cleaned, config.language)
+                    if not _token_present_in_translation(tok, cand_lower, cand_compact_lower)
+                })
+                if missing_kinds:
+                    detail = f"{reason}({','.join(missing_kinds)})"
             logger.warning(
                 "oral_polisher translation rejected target=%s reason=%s elapsed_ms=%.1f",
                 norm_target,
-                reason,
+                detail,
                 elapsed_ms,
             )
             return PolishResult(
