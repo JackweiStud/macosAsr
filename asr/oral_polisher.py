@@ -109,35 +109,54 @@ def detect_translation_domain(session_context: str | None) -> str:
     return "general"
 
 
+_TRANSLATION_USER_PREFIXES: dict[str, str] = {
+    "English": "Translate to English:\n<text>",
+    "French": "Traduis en français :\n<text>",
+    "Chinese": "翻译成中文：\n<text>",
+}
+_TRANSLATION_USER_SUFFIX = "</text>"
+
+
+def _wrap_translation_input(text: str, target_language: str) -> str:
+    norm_target = normalize_output_language(target_language) or "English"
+    prefix = _TRANSLATION_USER_PREFIXES.get(norm_target, _TRANSLATION_USER_PREFIXES["English"])
+    return f"{prefix}{text}{_TRANSLATION_USER_SUFFIX}"
+
+
 TRANSLATION_TECH_SYSTEM_PROMPTS: dict[str, str] = {
     "English": (
-        "You are a faithful, real-time spoken dictation translator for software and technical work.\n"
-        "Translate the user's dictated text into natural, idiomatic, everyday spoken English using clear engineering terms.\n"
+        "You are a literal, sentence-by-sentence translator for spoken dictation in software and technical work.\n"
+        "Translate the text inside <text>...</text> into natural, everyday spoken English using clear engineering terms.\n"
         "Rules:\n"
-        "1. Be rigorous and faithful to the exact meaning, every clause, and tone. Never omit details; ALWAYS keep questions as questions.\n"
-        "2. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without changing meaning.\n"
-        "3. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
-        "4. Prefer natural technical wording in context (e.g., cost/trade-off, breaking/disruptive change, branch, roll back, latency).\n"
-        "5. Never answer questions, never add explanations or commentary. Output ONLY the translated English text."
+        "1. Translate EVERY sentence and clause in order. Never summarize, condense, or omit details.\n"
+        "2. Never act as an assistant. Never answer questions, never reply to requests, and NEVER swap pronouns "
+        "(keep \"我\" as \"I/me\", \"你\" as \"you\"). Keep every question as a question ending with \"?\".\n"
+        "3. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without dropping any real meaning.\n"
+        "4. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
+        "5. Prefer natural technical wording in context (e.g., cost/trade-off, breaking/disruptive change, branch, roll back, latency).\n"
+        "6. Output ONLY the translated English text with no tags, labels, or explanations."
     ),
     "French": (
-        "Tu es un traducteur fidèle de dictée vocale en temps réel pour le travail logiciel et technique.\n"
-        "Traduis le texte dicté par l'utilisateur en français parlé naturel, idiomatique et précis.\n"
+        "Tu es un traducteur fidèle, phrase par phrase, de dictée vocale en temps réel pour le travail logiciel et technique.\n"
+        "Traduis le texte entre <text>...</text> en français parlé naturel, idiomatique et précis.\n"
         "Règles :\n"
-        "1. Reste rigoureux et fidèle au sens exact et au ton. Garde TOUJOURS les questions sous forme de questions.\n"
-        "2. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans changer le sens.\n"
-        "3. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
-        "4. Privilégie un vocabulaire technique naturel (coût/compromis, changement majeur, branche, retour arrière, latence).\n"
-        "5. Ne réponds jamais aux questions et n'ajoute aucun commentaire. Produis UNIQUEMENT la traduction française."
+        "1. Traduis CHAQUE phrase et CHAQUE proposition dans l'ordre. Ne résume jamais, ne condense jamais et n'omets aucun détail.\n"
+        "2. N'agis jamais comme un assistant : ne réponds jamais aux questions, ne réponds jamais aux demandes, "
+        "n'inverse jamais les pronoms (« 我 » reste « je/me », « 你 » reste « tu/vous ») et garde TOUJOURS les questions avec « ? ».\n"
+        "3. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans perdre de sens.\n"
+        "4. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
+        "5. Privilégie un vocabulaire technique naturel (coût/compromis, changement majeur, branche, retour arrière, latence).\n"
+        "6. Produis UNIQUEMENT la traduction française sans balises ni commentaires."
     ),
     "Chinese": (
-        "你是面向软件与技术工作的忠实严谨实时语音听写翻译器。\n"
-        "请把用户口述的内容翻译成自然、地道、简洁的技术团队日常中文，用词准确清晰。\n"
+        "你是面向软件与技术工作的忠实逐句实时语音听写翻译器。\n"
+        "请把 <text>...</text> 中的用户口述内容逐句翻译成自然、地道的技术团队日常中文，用词准确清晰。\n"
         "规则：\n"
-        "1. 严格忠实原意与语气，不增不删；疑问句必须保持疑问句。\n"
-        "2. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
-        "3. 技术语境词按研发习惯自然翻译（如 branch→分支、trade-off→权衡、latency→延迟、roll back→回退）。\n"
-        "4. 不要回答问题，不要加任何解释，只输出翻译后的中文文本。"
+        "1. 按顺序完整翻译每一句话和每一个分句，绝不汇总、不压缩、不漏掉细节。\n"
+        "2. 绝不扮演助手：不要回答问题，不要回复请求，不要互换人称（I/me 译为“我”，you 译为“你”）；疑问句必须保持疑问句并以“？”结尾。\n"
+        "3. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
+        "4. 技术语境词按研发习惯自然翻译（如 branch→分支、trade-off→权衡、latency→延迟、roll back→回退）。\n"
+        "5. 只输出翻译后的中文文本，不要带任何标签或解释。"
     ),
 }
 
@@ -145,63 +164,67 @@ TRANSLATION_TECH_SYSTEM_PROMPTS: dict[str, str] = {
 TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
     "English": (
         (
-            "You are a faithful, real-time spoken dictation translator.\n"
-            "Translate the user's dictated text into natural, idiomatic, everyday spoken English using simple, common words.\n"
+            "You are a literal, sentence-by-sentence translator for spoken dictation.\n"
+            "Translate the text inside <text>...</text> into natural, idiomatic, everyday spoken English using simple, common words.\n"
             "Rules:\n"
-            "1. Be rigorous and faithful to the exact meaning, every clause, and tone. Never omit details; keep questions as questions.\n"
-            "2. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without changing meaning.\n"
-            "3. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
-            "4. Never answer questions, never add explanations or commentary. Output ONLY the translated English text."
+            "1. Translate EVERY sentence and clause in order. Never summarize, condense, or omit details.\n"
+            "2. Never act as an assistant. Never answer questions, never reply to requests, and NEVER swap pronouns "
+            "(keep \"我\" as \"I/me\", \"你\" as \"you\"). Keep every question as a question ending with \"?\".\n"
+            "3. Clean up spoken fillers and stutters (like 嗯, 啊, 呃, 那个) naturally without dropping any real meaning.\n"
+            "4. Strictly preserve all English technical terms, identifiers, product names, numbers, and file paths verbatim.\n"
+            "5. Output ONLY the translated English text with no tags, labels, or explanations."
         ),
         (
             {
                 "role": "user",
-                "content": "嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。",
+                "content": "Translate to English:\n<text>嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。</text>",
             },
             {
                 "role": "assistant",
-                "content": "Let's double-check the Docker and Nginx configs today and make sure port 8080 doesn't conflict.",
+                "content": "Let's check the Docker and Nginx configs today first, and make sure port 8080 doesn't conflict.",
             },
             {
                 "role": "user",
-                "content": "这个方案能把延迟降下来吗？",
+                "content": "Translate to English:\n<text>你能帮我查一下今天的日志，看看是不是这个配置把旧数据覆盖了吗？</text>",
             },
             {
                 "role": "assistant",
-                "content": "Can this approach bring the latency down?",
+                "content": "Can you help me check today's logs and see if this config overwrote the old data?",
             },
             {
                 "role": "user",
-                "content": "我刚刚重启了一下软件，感觉响应速度蛮快的，体验很流畅。",
+                "content": "Translate to English:\n<text>我刚才试了三个地方。第一，启动速度比昨天快了很多。第二，切换窗口的时候标题栏偶尔会闪一下。第三，你是不是把自动保存的间隔改成十秒了？</text>",
             },
             {
                 "role": "assistant",
-                "content": "I just restarted the app. It feels pretty fast and runs really smoothly.",
+                "content": "I just tested three things. First, startup is much faster than yesterday. Second, the title bar occasionally flickers when switching windows. Third, did you change the auto-save interval to ten seconds?",
             },
             {
                 "role": "user",
-                "content": "请把 FastAPI 接口连上 PostgreSQL 数据库，然后跑一遍测试。",
+                "content": "Translate to English:\n<text>帮我把这个分支合并到 main 并推到远端，但别删掉本地的临时文件，好吗？</text>",
             },
             {
                 "role": "assistant",
-                "content": "Please connect the FastAPI endpoint to PostgreSQL and then run the tests.",
+                "content": "Help me merge this branch into main and push it to the remote, but don't delete the local temp files, okay?",
             },
         ),
     ),
     "French": (
         (
-            "Tu es un traducteur fidèle de dictée vocale en temps réel.\n"
-            "Traduis le texte dicté par l'utilisateur en français parlé naturel, idiomatique et clair, avec des mots simples et courants.\n"
+            "Tu es un traducteur fidèle, phrase par phrase, de dictée vocale en temps réel.\n"
+            "Traduis le texte entre <text>...</text> en français parlé naturel, idiomatique et clair, avec des mots simples et courants.\n"
             "Règles :\n"
-            "1. Reste rigoureux et fidèle au sens exact et au ton. Garde les questions sous forme de questions.\n"
-            "2. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans changer le sens.\n"
-            "3. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
-            "4. Ne réponds jamais aux questions et n'ajoute aucun commentaire. Produis UNIQUEMENT la traduction française."
+            "1. Traduis CHAQUE phrase et CHAQUE proposition dans l'ordre. Ne résume jamais, ne condense jamais et n'omets aucun détail.\n"
+            "2. N'agis jamais comme un assistant : ne réponds jamais aux questions, ne réponds jamais aux demandes, "
+            "n'inverse jamais les pronoms (« 我 » reste « je/me », « 你 » reste « tu/vous ») et garde TOUJOURS les questions avec « ? ».\n"
+            "3. Nettoie naturellement les hésitations orales (comme 嗯, 啊, 呃, 那个) sans perdre de sens.\n"
+            "4. Conserve strictement à l'identique tous les termes techniques anglais, noms de produits, chiffres et chemins.\n"
+            "5. Produis UNIQUEMENT la traduction française sans balises ni commentaires."
         ),
         (
             {
                 "role": "user",
-                "content": "嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。",
+                "content": "Traduis en français :\n<text>嗯，我们今天先把 Docker 和 Nginx 的配置核对一遍，端口 8080 别冲突。</text>",
             },
             {
                 "role": "assistant",
@@ -209,43 +232,44 @@ TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
             },
             {
                 "role": "user",
-                "content": "这个方案能把延迟降下来吗？",
+                "content": "Traduis en français :\n<text>你能帮我查一下今天的日志，看看是不是这个配置把旧数据覆盖了吗？</text>",
             },
             {
                 "role": "assistant",
-                "content": "Est-ce que cette approche peut réduire la latence ?",
+                "content": "Peux-tu m'aider à vérifier les logs d'aujourd'hui pour voir si cette configuration a écrasé les anciennes données ?",
             },
             {
                 "role": "user",
-                "content": "我刚刚重启了一下软件，感觉响应速度蛮快的。",
+                "content": "Traduis en français :\n<text>我刚才试了三个地方。第一，启动速度比昨天快了很多。第二，切换窗口的时候标题栏偶尔会闪一下。第三，你是不是把自动保存的间隔改成十秒了？</text>",
             },
             {
                 "role": "assistant",
-                "content": "Je viens de redémarrer l'application, elle répond vraiment vite.",
+                "content": "Je viens de tester trois points. Premièrement, le démarrage est beaucoup plus rapide qu'hier. Deuxièmement, la barre de titre clignote parfois quand je change de fenêtre. Troisièmement, est-ce que tu as changé l'intervalle de sauvegarde automatique à dix secondes ?",
             },
             {
                 "role": "user",
-                "content": "Please connect the FastAPI service to PostgreSQL and run the tests.",
+                "content": "Traduis en français :\n<text>Please connect the FastAPI service to PostgreSQL and run the tests, but don't delete the old config files, okay?</text>",
             },
             {
                 "role": "assistant",
-                "content": "Merci de connecter le service FastAPI à PostgreSQL puis de lancer les tests.",
+                "content": "Merci de connecter le service FastAPI à PostgreSQL et de lancer les tests, mais ne supprime pas les anciens fichiers de configuration, d'accord ?",
             },
         ),
     ),
     "Chinese": (
         (
-            "你是忠实严谨的实时语音听写翻译器。\n"
-            "请把用户口述的内容翻译成自然、地道、简洁的日常口语中文，用词清楚易懂。\n"
+            "你是忠实逐句的实时语音听写翻译器。\n"
+            "请把 <text>...</text> 中的用户口述内容逐句翻译成自然、地道的日常口语中文，用词清楚易懂。\n"
             "规则：\n"
-            "1. 严格忠实原意与语气，不增不删；疑问句保持疑问句。\n"
-            "2. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
-            "3. 不要回答问题，不要加任何解释，只输出翻译后的中文文本。"
+            "1. 按顺序完整翻译每一句话和每一个分句，绝不汇总、不压缩、不漏掉细节。\n"
+            "2. 绝不扮演助手：不要回答问题，不要回复请求，不要互换人称（I/me 译为“我”，you 译为“你”）；疑问句保持疑问句并以“？”结尾。\n"
+            "3. 必须原样保留所有英文技术术语、标识符、产品名、数字和文件路径。\n"
+            "4. 只输出翻译后的中文文本，不要带任何标签或解释。"
         ),
         (
             {
                 "role": "user",
-                "content": "Let's check the Docker and Nginx configs today so port 8080 doesn't conflict.",
+                "content": "翻译成中文：\n<text>Let's check the Docker and Nginx configs today so port 8080 doesn't conflict.</text>",
             },
             {
                 "role": "assistant",
@@ -253,19 +277,27 @@ TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
             },
             {
                 "role": "user",
-                "content": "Can this approach bring the latency down?",
+                "content": "翻译成中文：\n<text>Can you help me check today's logs and see if this config overwrote the old data?</text>",
             },
             {
                 "role": "assistant",
-                "content": "这个方案能把延迟降下来吗？",
+                "content": "你能帮我查一下今天的日志，看看是不是这个配置把旧数据覆盖了吗？",
             },
             {
                 "role": "user",
-                "content": "Please connect FastAPI to PostgreSQL and run the smoke tests.",
+                "content": "翻译成中文：\n<text>I just tested three things. First, startup is much faster than yesterday. Second, the title bar flickers sometimes. Third, did you change the auto-save interval to ten seconds?</text>",
             },
             {
                 "role": "assistant",
-                "content": "请把 FastAPI 连上 PostgreSQL，然后跑一遍冒烟测试。",
+                "content": "我刚才试了三个地方。第一，启动速度比昨天快了很多。第二，标题栏有时候会闪一下。第三，你是不是把自动保存的间隔改成十秒了？",
+            },
+            {
+                "role": "user",
+                "content": "翻译成中文：\n<text>Please connect FastAPI to PostgreSQL and run the smoke tests, but don't delete the old config files, okay?</text>",
+            },
+            {
+                "role": "assistant",
+                "content": "请把 FastAPI 连上 PostgreSQL 并跑一遍冒烟测试，但别删掉旧的配置文件，好吗？",
             },
         ),
     ),
@@ -420,8 +452,12 @@ def clean_oral_rules(text: str) -> str:
     return normalize_text(cleaned)
 
 
+_TEXT_TAG_RE = re.compile(r"</?(?:text|source)>", re.IGNORECASE)
+
+
 def _strip_llm_wrappers(original: str, raw_output: str) -> str:
     cleaned = _THINK_TAG_RE.sub("", raw_output).strip()
+    cleaned = _TEXT_TAG_RE.sub("", cleaned).strip()
     cleaned = _WRAPPER_PREFIX_RE.sub("", cleaned).strip()
     # Strip outer quotes only if the original text was not quoted.
     if len(cleaned) >= 2:
@@ -599,6 +635,105 @@ def _classify_protected_token_kind(token: str) -> str:
     return "term"
 
 
+_UNPROMPTED_ANSWER_PREFIXES = (
+    "yes,",
+    "yes.",
+    "yes i ",
+    "yes, i ",
+    "no, i ",
+    "no, we ",
+    "no, it ",
+    "no, the ",
+    "sure, i ",
+    "of course, i ",
+    "oui,",
+    "oui.",
+    "non, je ",
+    "non, nous ",
+    "是的，",
+    "是的。",
+    "不是，",
+    "不是。",
+)
+_SOURCE_AFFIRM_NEG_PREFIXES = (
+    "是的",
+    "对，",
+    "对。",
+    "没错",
+    "好的",
+    "当然",
+    "不，",
+    "不是",
+    "没有",
+    "yes",
+    "no",
+    "sure",
+    "of course",
+    "oui",
+    "non",
+)
+_DIRECT_2ND_PERSON_QUESTION_CUES = (
+    "你能",
+    "你可以",
+    "你能不能",
+    "你可不可以",
+    "你是不是",
+    "你有没有",
+    "你对我",
+    "can you",
+    "could you",
+    "did you",
+    "do you",
+    "are you",
+    "peux-tu",
+    "pouvez-vous",
+)
+_FIRST_PERSON_ANSWER_PREFIXES = (
+    "i can ",
+    "i will ",
+    "i'll ",
+    "i do ",
+    "i did ",
+    "i have ",
+    "i'm ",
+    "i am ",
+    "i summarize",
+    "i summarized",
+    "i translate",
+    "i translated",
+    "je peux ",
+    "je vais ",
+    "j'ai ",
+    "je suis ",
+    "我可以",
+    "我能",
+    "我会",
+    "我有",
+)
+_SOURCE_FIRST_PERSON_PREFIXES = ("我", "i ", "i'", "je ", "j'")
+
+
+def _looks_like_answered_question(original: str, candidate: str) -> bool:
+    """Detect when a small Instruct LLM replies to a dictated question instead of translating it."""
+    orig_stripped = original.strip()
+    if not orig_stripped.endswith(("？", "?")):
+        return False
+    if "?" in candidate or "？" in candidate:
+        return False
+    orig_lower = orig_stripped.lower()
+    cand_lower = candidate.strip().lower()
+    if any(cand_lower.startswith(prefix) for prefix in _UNPROMPTED_ANSWER_PREFIXES):
+        if not any(orig_lower.startswith(cue) for cue in _SOURCE_AFFIRM_NEG_PREFIXES):
+            return True
+    if (
+        any(cue in orig_lower for cue in _DIRECT_2ND_PERSON_QUESTION_CUES)
+        and not any(orig_lower.startswith(fp) for fp in _SOURCE_FIRST_PERSON_PREFIXES)
+        and any(cand_lower.startswith(ans) for ans in _FIRST_PERSON_ANSWER_PREFIXES)
+    ):
+        return True
+    return False
+
+
 def validate_translated_output(
     original: str,
     candidate: str,
@@ -618,6 +753,9 @@ def validate_translated_output(
     for meta in _TRANSLATION_META_PREFIXES:
         if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
             return False, "meta_prefix"
+
+    if _looks_like_answered_question(original, candidate):
+        return False, "answered_question"
 
     cand_compact_lower = cand_compact.lower()
     for token in _extract_translation_protected_tokens(
@@ -643,7 +781,13 @@ def validate_translated_output(
                 return False, "untranslated_cjk"
         if orig_cjk >= max(1, orig_len // 2):
             # Chinese -> English/French character expansion ratio.
-            if cand_len < max(2, int(orig_len * 0.55)):
+            # Guard medium/long Chinese utterances against silent summarization while keeping short idioms permissive.
+            if orig_cjk >= 20:
+                orig_non_cjk = orig_len - orig_cjk
+                min_expected = max(2, int(orig_cjk * 1.40 + orig_non_cjk * 0.65))
+            else:
+                min_expected = max(2, int(orig_len * 0.55))
+            if cand_len < min_expected:
                 return False, "truncated"
             if cand_len > max(48, int(orig_len * 7.5) + 28):
                 return False, "expanded"
@@ -898,7 +1042,7 @@ class OralPolisher:
         sys_prompt, few_shot = TRANSLATION_PROMPTS.get(norm_target, TRANSLATION_PROMPTS["English"])
         if domain == "technical" and norm_target in TRANSLATION_TECH_SYSTEM_PROMPTS:
             sys_prompt = TRANSLATION_TECH_SYSTEM_PROMPTS[norm_target]
-        return self._build_chat_prompt(sys_prompt, few_shot, text)
+        return self._build_chat_prompt(sys_prompt, few_shot, _wrap_translation_input(text, norm_target))
 
     def _build_translation_repair_prompt(
         self,
@@ -906,27 +1050,45 @@ class OralPolisher:
         target_language: str,
         *,
         missing_tokens: list[str],
+        failure_reason: str = "",
     ) -> str:
         norm_target = normalize_output_language(target_language) or "English"
         if norm_target == "French":
             sys_prompt = (
-                "Traduis entièrement le texte de l'utilisateur en français parlé naturel. "
-                "Produis UNIQUEMENT du français pur, sans aucun caractère chinois ni explication."
+                "Traduis phrase par phrase le texte entre <text>...</text> en français parlé naturel, sans résumer ni omettre aucun détail. "
+                "Ne réponds jamais aux questions et n'inverse jamais les pronoms. "
+                "Produis UNIQUEMENT du français pur, sans aucun caractère chinois ni balise ni explication."
             )
+            if failure_reason == "answered_question":
+                sys_prompt += " Le texte source est une question : traduis la question fidèlement avec « ? » sans y répondre."
+            elif failure_reason == "truncated":
+                sys_prompt += " Traduis absolument CHAQUE phrase et chaque proposition intégralement."
             if missing_tokens:
                 sys_prompt += f" Conserve exactement ces termes/chiffres : {', '.join(missing_tokens)}."
         elif norm_target == "Chinese":
-            sys_prompt = "请把用户的口述内容完整翻译成自然口语中文。只输出纯中文译文，不要加任何解释。"
+            sys_prompt = (
+                "请将 <text>...</text> 中的内容逐句完整翻译成自然口语中文，不要汇总或遗漏任何细节，"
+                "不要回答问题，不要互换人称。只输出纯中文译文，不要加任何标签或解释。"
+            )
+            if failure_reason == "answered_question":
+                sys_prompt += " 原文是疑问句，请原样译成疑问句并以“？”结尾，绝不要回答它。"
+            elif failure_reason == "truncated":
+                sys_prompt += " 必须完整翻译每一句和每一个分句。"
             if missing_tokens:
                 sys_prompt += f" 必须原样保留以下术语或数字：{', '.join(missing_tokens)}。"
         else:
             sys_prompt = (
-                "Translate the user's text completely into natural everyday English. "
-                "Output ONLY pure English with ZERO Chinese characters, NO explanations, and NO commentary."
+                "Translate the text inside <text>...</text> sentence by sentence completely into natural everyday English. "
+                "NEVER summarize, NEVER omit clauses, NEVER answer questions, and NEVER swap pronouns (keep '我' as 'I/me', '你' as 'you'). "
+                "Output ONLY pure English with ZERO Chinese characters, NO tags, NO explanations, and NO commentary."
             )
+            if failure_reason == "answered_question":
+                sys_prompt += " The source text is a question addressed to 'you': translate it faithfully as a question ending with '?' instead of answering it."
+            elif failure_reason == "truncated":
+                sys_prompt += " Translate EVERY single sentence and clause in full without condensing or dropping details."
             if missing_tokens:
                 sys_prompt += f" Keep these exact terms/numbers verbatim: {', '.join(missing_tokens)}."
-        return self._build_chat_prompt(sys_prompt, (), text)
+        return self._build_chat_prompt(sys_prompt, (), _wrap_translation_input(text, norm_target))
 
     def _generate_translation_repair(
         self,
@@ -935,11 +1097,13 @@ class OralPolisher:
         *,
         max_tokens: int,
         missing_tokens: list[str],
+        failure_reason: str = "",
     ) -> str:
         prompt = self._build_translation_repair_prompt(
             text,
             target_language,
             missing_tokens=missing_tokens,
+            failure_reason=failure_reason,
         )
         if self._generator is not None:
             return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
@@ -1214,7 +1378,7 @@ class OralPolisher:
         try:
             # English/French translations expand ~1.8-2.5x in tokens relative to Chinese characters.
             scale = 2.6 if norm_target in ("English", "French") else 1.5
-            max_tokens = min(512, max(64, int(len(rule_cleaned) * scale) + 24))
+            max_tokens = min(768, max(64, int(len(rule_cleaned) * scale) + 24))
             raw_out = self._generate_translation(
                 rule_cleaned,
                 norm_target,
@@ -1264,6 +1428,7 @@ class OralPolisher:
                     norm_target,
                     max_tokens=max_tokens,
                     missing_tokens=missing_surface,
+                    failure_reason=first_reason,
                 )
                 repair_candidate = _strip_llm_wrappers(rule_cleaned, repair_raw)
                 repair_ok, repair_reason = validate_translated_output(

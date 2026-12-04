@@ -1455,9 +1455,10 @@ class PartialEngine:
             else ""
         )
         spec_suffix = " speculative_hit=True" if speculative_hit else ""
+        raw_len_suffix = f" raw_len={len(raw_final_text)}" if polish_suffix else ""
         logger.info(
             "final_metrics u=%s reason=%s utterance_seconds=%.2f final_audio_seconds=%.2f "
-            "trimmed_seconds=%.2f final_ms=%.1f partial_count=%s final_len=%s silence_seconds=%.2f"
+            "trimmed_seconds=%.2f final_ms=%.1f partial_count=%s final_len=%s%s silence_seconds=%.2f"
             "%s%s%s%s",
             uid,
             reason,
@@ -1467,6 +1468,7 @@ class PartialEngine:
             final_ms,
             utterance.partial_count,
             len(final_text),
+            raw_len_suffix,
             utterance.silence_run_seconds,
             endpoint_suffix,
             polish_suffix,

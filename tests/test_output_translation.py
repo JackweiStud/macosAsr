@@ -120,6 +120,10 @@ class TranslationGuardrailTests(unittest.TestCase):
             ("抱歉，我刚才忘说了。", "I'm sorry, I forgot to mention that earlier.", "English"),
             # Random ASR-capitalized ordinary words must not false-reject whole translations.
             ("这个 Feature 的 Review 已经过了一遍。", "This new capability has already been reviewed once.", "English"),
+            # Short idiomatic replies remain permissive while faithful questions keep '?'.
+            ("好的，没问题。", "Sure, OK.", "English"),
+            ("是的，你是不是把我的内容做了一个汇总总结，而不是按照我说的每一句中文直接翻译成英文的？", "Yes, did you summarize my content instead of translating each Chinese sentence directly into English?", "English"),
+            ("我想确认一下，刚才那个分支是不是已经合并到 main 了？", "I want to confirm whether that branch has already been merged into main.", "English"),
         ]:
             ok_case, r_case = validate_translated_output(src, cand, target)
             self.assertTrue(ok_case, f"{src!r} -> {cand!r} ({target}) failed: {r_case}")
@@ -224,7 +228,43 @@ class TranslationGuardrailTests(unittest.TestCase):
             "English",
         )
         self.assertFalse(ok)
+        self.assertEqual(reason, "answered_question")
+
+        # Runaway expansion on a non-question utterance must still reject as expanded.
+        ok, reason = validate_translated_output(
+            "好用。",
+            "It works really well and here are ten detailed reasons why local dictation on Apple Silicon is awesome and fast for daily workflows.",
+            "English",
+        )
+        self.assertFalse(ok)
         self.assertEqual(reason, "expanded")
+
+        # Assistant-hijack answering a 2nd-person dictated question instead of translating it.
+        ok, reason = validate_translated_output(
+            "你的意思是，我说了很长一段的中文，但是你的英文翻译似乎是很短的。我想问的是，你对我说出的中文是不是做了汇总，而不是按照我的内容一句话一句话的做了中文转英文的翻译？",
+            "Yes, I summarize your input into a concise English translation. I do not translate each sentence individually.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "answered_question")
+
+        # 2nd-person request question flipped to 1st-person assistant reply ("你能帮我...吗？" -> "I can help you...").
+        ok, reason = validate_translated_output(
+            "你能帮我把这个 PR 的 review 意见都看一遍，然后把需要改的地方列出来吗？",
+            "I can help you go through all the review comments for this PR and list the required changes.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "answered_question")
+
+        # Silent over-summarization of a long Chinese paragraph must be caught as truncated.
+        ok, reason = validate_translated_output(
+            "我刚才详细测了一遍整个语音听写和实时翻译的流程，发现了一个挺明显的问题。当我连续说上四五句话大概二十秒不停顿的时候，最后输出到输入框里的英文就会变得很短，甚至漏掉了中间好几个关键细节。",
+            "I tested the workflow and found that long speech becomes short English.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "truncated")
 
 
 class OralPolisherTranslationDispatchTests(unittest.TestCase):
@@ -258,6 +298,30 @@ class OralPolisherTranslationDispatchTests(unittest.TestCase):
         self.assertEqual(res.text, "Thanks a lot.")
         self.assertEqual(len(prompts), 1)
         self.assertIn("everyday spoken English", prompts[0])
+        self.assertIn("<text>谢谢。</text>", prompts[0])
+
+    def test_process_final_strips_echoed_text_tags_and_repairs_answered_question(self) -> None:
+        outputs = iter([
+            "I can help you review the PR comments.",  # Pass 1 hijacked as assistant -> answered_question
+            "<text>Can you help me review the PR comments?</text>",  # Pass 2 faithful + echoed tags
+        ])
+        prompts: list[str] = []
+
+        class _FakeTok:
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **_kw):
+                return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+        polisher = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTok()),
+            generator=lambda _m, _t, *, prompt, max_tokens: prompts.append(prompt) or next(outputs),
+        )
+        cfg = AsrConfig(language="Chinese", output_language="English", oral_polish_enabled=False)
+        res = polisher.process_final("你能帮我看一下 PR 评论吗？", cfg)
+        self.assertEqual(res.mode, "translate_English")
+        self.assertEqual(res.reason, "ok_retry")
+        self.assertEqual(res.text, "Can you help me review the PR comments?")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("question ending with '?'", prompts[1])
 
     def test_process_final_falls_back_to_rule_cleaned_source_on_guardrail_reject(self) -> None:
         polisher, prompts = self._make_polisher("Connect the API server.")  # Drops PostgreSQL & 8080
