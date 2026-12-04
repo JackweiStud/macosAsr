@@ -276,7 +276,7 @@ final class FloatingHUDController {
     private var quartzHitRect: CGRect?
 
     private let compactPillHeight: CGFloat = 32
-    private let expandedPillHeight: CGFloat = 78
+    private let expandedPillHeight: CGFloat = 82
     private let expandedPillWidth: CGFloat = 396
     private let shadowInsetX: CGFloat = 18
     private let shadowInsetTop: CGFloat = 12
@@ -377,13 +377,17 @@ final class FloatingHUDController {
         routeBadgeLabel.lineBreakMode = .byClipping
         routeBadgeView.addSubview(routeBadgeLabel)
 
-        dividerLayer.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        dividerLayer.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
         dividerLayer.isHidden = true
+        effectView.layer?.addSublayer(dividerLayer)
 
         draftPreviewLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         draftPreviewLabel.textColor = NSColor.white.withAlphaComponent(0.95)
         draftPreviewLabel.maximumNumberOfLines = 2
-        draftPreviewLabel.lineBreakMode = .byClipping
+        draftPreviewLabel.lineBreakMode = .byWordWrapping
+        draftPreviewLabel.usesSingleLineMode = false
+        draftPreviewLabel.cell?.wraps = true
+        draftPreviewLabel.cell?.isScrollable = false
         draftPreviewLabel.isEditable = false
         draftPreviewLabel.isSelectable = false
         draftPreviewLabel.drawsBackground = false
@@ -391,7 +395,6 @@ final class FloatingHUDController {
         draftPreviewLabel.isHidden = true
 
         pillContainer.addSubview(effectView)
-        pillContainer.layer?.addSublayer(dividerLayer)
         pillContainer.addSubview(gripView)
         pillContainer.addSubview(beaconView)
         pillContainer.addSubview(meterView)
@@ -652,8 +655,8 @@ final class FloatingHUDController {
 
     private func buildPreviewAttributedString(_ formatted: HUDDraftPreviewFormatted) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 2.0
-        paragraph.lineBreakMode = .byClipping
+        paragraph.lineSpacing = 2.5
+        paragraph.lineBreakMode = .byWordWrapping
         let attr = NSMutableAttributedString(
             string: formatted.text,
             attributes: [
@@ -742,7 +745,7 @@ final class FloatingHUDController {
         borderLayer.cornerRadius = cornerRadius
         if expanded {
             dividerLayer.isHidden = false
-            dividerLayer.frame = CGRect(x: paddingLeft, y: 47.0, width: pillWidth - paddingLeft - paddingRight, height: 0.75)
+            dividerLayer.frame = CGRect(x: paddingLeft, y: 51.0, width: pillWidth - paddingLeft - paddingRight, height: 0.75)
         } else {
             dividerLayer.isHidden = true
         }
@@ -796,12 +799,14 @@ final class FloatingHUDController {
                 height: labelHeight
             )
 
+            let previewWidth = pillWidth - paddingLeft - paddingRight - 2
             draftPreviewLabel.isHidden = false
+            draftPreviewLabel.preferredMaxLayoutWidth = previewWidth
             draftPreviewLabel.frame = NSRect(
                 x: paddingLeft + 1,
-                y: 7,
-                width: pillWidth - paddingLeft - paddingRight - 2,
-                height: 36
+                y: 8,
+                width: previewWidth,
+                height: 38
             )
         } else {
             routeBadgeView.isHidden = true

@@ -463,6 +463,8 @@ class SwiftOutputLanguageGuardrails(unittest.TestCase):
         self.assertIn("HUDDraftPreviewFormatter", hud)
         self.assertIn("anchoredResizedPillOrigin", hud)
         self.assertIn("func updateDraftPreview(", hud)
+        self.assertIn("draftPreviewLabel.lineBreakMode = .byWordWrapping", hud)
+        self.assertIn("draftPreviewLabel.usesSingleLineMode = false", hud)
 
         live_ctrl = (root / "MacApp/macosAsrApp/LiveDictationController.swift").read_text()
         self.assertIn("onDraftPreviewChanged", live_ctrl)
