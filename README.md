@@ -15,6 +15,8 @@ Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md`
 - **Real-time on-device translation**: optionally speak in Chinese (or English) and stream natural English, French, or Chinese directly to the cursor (`→ EN / → FR / → ZH`) with zero cloud round-trip.
 - **Menu-bar workflow**: lightweight Swift shell + Python daemon, built for self-hosted use.
 
+> **Local performance (Apple Silicon M4)**: On-device streaming ASR (`Qwen3-ASR-0.6B/1.7B-8bit`) warms up in **~3.6–4.2 s**, refreshes live partials in **~300–450 ms** even across 25–30 s continuous speech, and finishes with **~0.1 ms** perceived finalization latency (`~4 ms` cursor injection) via silence-window speculative prefetch. Real-time local oral polishing and Chinese/English/French translation (`Qwen3-1.7B-4bit` with Prefix KV cache) run in **~85–440 ms** on typical utterances (~`0.9–1.6 s` on 100+ char multi-sentence passages), streaming drafts inside the Dynamic Island HUD and landing faithful, sentence-by-sentence translations at the cursor with zero backspaces and zero cloud calls.
+
 > In the current build, start/stop dictation via **⌥Z** (Option+Z) from any app, or from the menu bar with **Start Live Dictation / Stop Live Dictation** (also shown as **⌥Z**).
 
 ---
