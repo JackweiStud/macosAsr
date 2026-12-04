@@ -144,6 +144,7 @@ class SessionController(EventCallback):
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
                 "text": text,
+                "translation_active": self._config.translation_active,
                 "ts": time.time(),
             }
         )

@@ -27,6 +27,12 @@ final class ConfigManager {
         guard isCrossLanguageOutput else { return nil }
         return OutputLanguage(asrValue: config.outputLanguage)?.badge
     }
+    var languageRouteBadge: String? {
+        guard isCrossLanguageOutput else { return nil }
+        let src = RecognitionLanguage(asrValue: config.language)?.badge ?? String(config.language.prefix(2)).uppercased()
+        let dst = OutputLanguage(asrValue: config.outputLanguage)?.badge ?? String(config.outputLanguage.prefix(2)).uppercased()
+        return "\(src) → \(dst)"
+    }
     var asrModel: String { config.asrModel }
     var partialIntervalSeconds: Double { config.partialIntervalSeconds }
     var vadEndSilenceSeconds: Double { config.vadEndSilenceSeconds }

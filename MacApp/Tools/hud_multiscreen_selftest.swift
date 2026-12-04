@@ -156,6 +156,70 @@ enum HUDMultiScreenSelfTest {
             check(qTop.origin.x == 396 && qTop.origin.y == -254, "top quartz hit rect mismatch: \(qTop)")
         }
 
-        print("PASS: multi-display HUD mouse-anchor & cross-display drag self-test (7 cases)")
+        // 8. Dynamic Island upward expansion preserves bottom edge (never covers input box below) and collapses cleanly.
+        do {
+            let compactSize = CGSize(width: 188, height: 32)
+            let expandedSize = CGSize(width: 396, height: 78)
+            let anchorX: CGFloat = 700
+            let bottomY: CGFloat = 526
+
+            let expandedOrigin = HUDMultiScreenLayout.anchoredResizedPillOrigin(
+                anchorCenterX: anchorX,
+                anchorEdgeY: bottomY,
+                growthDirection: .upward,
+                pillSize: expandedSize,
+                screens: [primary, rightSecondary]
+            )
+            check(expandedOrigin.y == bottomY, "upward expansion must preserve bottom edge \(bottomY), got \(expandedOrigin.y)")
+            check(expandedOrigin.x == 502, "upward expansion should center at x=502, got \(expandedOrigin.x)")
+
+            // Near right edge: expanded card clamps inside screen, then collapsing returns to exact original anchorX.
+            let edgeAnchorX: CGFloat = 1400
+            let clampedExpanded = HUDMultiScreenLayout.anchoredResizedPillOrigin(
+                anchorCenterX: edgeAnchorX,
+                anchorEdgeY: bottomY,
+                growthDirection: .upward,
+                pillSize: expandedSize,
+                screens: [primary, rightSecondary]
+            )
+            check(clampedExpanded.x + expandedSize.width <= primary.visibleFrame.maxX - 12, "expanded card must clamp inside right edge")
+            let collapsedBack = HUDMultiScreenLayout.anchoredResizedPillOrigin(
+                anchorCenterX: edgeAnchorX,
+                anchorEdgeY: bottomY,
+                growthDirection: .upward,
+                pillSize: compactSize,
+                screens: [primary, rightSecondary]
+            )
+            check(collapsedBack.x == 1306 && collapsedBack.y == bottomY, "collapsed pill drifted from anchor: \(collapsedBack)")
+        }
+
+        // 9. Downward expansion (when pill flipped below cursor near top edge) preserves top edge.
+        do {
+            let expandedSize = CGSize(width: 396, height: 78)
+            let topEdgeY: CGFloat = 1384
+            let expandedOrigin = HUDMultiScreenLayout.anchoredResizedPillOrigin(
+                anchorCenterX: 2600,
+                anchorEdgeY: topEdgeY,
+                growthDirection: .downward,
+                pillSize: expandedSize,
+                screens: [primary, rightSecondary]
+            )
+            check(expandedOrigin.y + expandedSize.height == topEdgeY, "downward expansion must preserve top edge \(topEdgeY), got \(expandedOrigin.y + expandedSize.height)")
+        }
+
+        // 10. Draft preview formatter normalizes whitespace and head-truncates long text to keep latest words visible.
+        do {
+            let short = HUDDraftPreviewFormatter.format("  正在测试  实时翻译\n效果 ")
+            check(short.text == "正在测试 实时翻译 效果" && !short.truncatedHead, "short draft unexpected: \(short)")
+
+            let longZh = "昨天开启中文翻译成英文以后，偶尔会出现输入框里面一部分是中文一部分是英文的现象，现在我们把它放进悬浮灵动岛预览彻底根治这个问题。"
+            let formatted = HUDDraftPreviewFormatter.format(longZh, maxVisualUnits: 46.0)
+            check(formatted.truncatedHead, "long CJK draft should head-truncate")
+            check(formatted.text.hasPrefix("…"), "head-truncated draft must start with ellipsis: \(formatted.text)")
+            check(formatted.text.hasSuffix("彻底根治这个问题。"), "head-truncated draft must preserve latest spoken tail: \(formatted.text)")
+            check(formatted.fadedPrefixCount > 0, "head-truncated draft should fade leading prefix")
+        }
+
+        print("PASS: multi-display HUD mouse-anchor, Dynamic Island expansion, and cross-display drag self-test (10 cases)")
     }
 }

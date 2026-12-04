@@ -114,6 +114,12 @@ class TranslationGuardrailTests(unittest.TestCase):
             ("OK，没问题。", "Alright, no problem.", "English"),
             ("这个 App 响应挺快的。", "This software responds really fast.", "English"),
             ("测试一下 English 模式。", "Testons le mode anglais.", "French"),
+            # Natural spoken openings translated from Chinese must not trigger meta_prefix false rejects.
+            ("当然，我觉得这个方案不错。", "Of course, I think this approach works well.", "English"),
+            ("好的，我马上看一下日志。", "Sure, I'll check the logs right away.", "English"),
+            ("抱歉，我刚才忘说了。", "I'm sorry, I forgot to mention that earlier.", "English"),
+            # Random ASR-capitalized ordinary words must not false-reject whole translations.
+            ("这个 Feature 的 Review 已经过了一遍。", "This new capability has already been reviewed once.", "English"),
         ]:
             ok_case, r_case = validate_translated_output(src, cand, target)
             self.assertTrue(ok_case, f"{src!r} -> {cand!r} ({target}) failed: {r_case}")
@@ -172,6 +178,25 @@ class TranslationGuardrailTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "untranslated_cjk")
+
+        # Even a tiny leak of 2 Chinese chars inside a long English sentence (< 25%) must now be rejected.
+        ok, reason = validate_translated_output(
+            "请检查一下设置窗口里面的热词配置是否正确。",
+            "Please check whether the 设置 window hotword configuration is correct right now.",
+            "English",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "untranslated_cjk")
+
+        # User-declared hotword terms passed via extra_protected_terms must stay protected.
+        ok, reason = validate_translated_output(
+            "把 AcmeCorp 的配置同步一下。",
+            "Sync the company configuration now.",
+            "English",
+            extra_protected_terms=frozenset({"acmecorp"}),
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "lost_protected_token")
 
         # Meta chatter prefix.
         ok, reason = validate_translated_output(
@@ -235,12 +260,39 @@ class OralPolisherTranslationDispatchTests(unittest.TestCase):
         self.assertIn("everyday spoken English", prompts[0])
 
     def test_process_final_falls_back_to_rule_cleaned_source_on_guardrail_reject(self) -> None:
-        polisher, _ = self._make_polisher("Connect the API server.")  # Drops PostgreSQL & 8080
+        polisher, prompts = self._make_polisher("Connect the API server.")  # Drops PostgreSQL & 8080
         cfg = AsrConfig(language="Chinese", output_language="English", oral_polish_enabled=False)
         res = polisher.process_final("嗯，连上 PostgreSQL 端口 8080。", cfg)
         self.assertEqual(res.mode, "fallback_rules")
         self.assertEqual(res.reason, "translate_rejected:lost_protected_token")
         self.assertEqual(res.text, "连上 PostgreSQL 端口 8080。")
+        # Verify 1-shot self-healing repair pass ran with explicit missing terms before giving up.
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("PostgreSQL", prompts[1])
+        self.assertIn("8080", prompts[1])
+
+    def test_process_final_recovers_on_one_shot_repair_retry(self) -> None:
+        outputs = iter([
+            "Please check the 设置 configuration.",  # Pass 1 leaks CJK -> rejected (untranslated_cjk)
+            "Please check the settings configuration.",  # Pass 2 repair -> clean English!
+        ])
+        prompts: list[str] = []
+
+        class _FakeTok:
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **_kw):
+                return "\n".join(f"{m['role']}: {m['content']}" for m in messages)
+
+        polisher = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTok()),
+            generator=lambda _m, _t, *, prompt, max_tokens: prompts.append(prompt) or next(outputs),
+        )
+        cfg = AsrConfig(language="Chinese", output_language="English", oral_polish_enabled=False)
+        res = polisher.process_final("请检查一下设置配置。", cfg)
+        self.assertEqual(res.mode, "translate_English")
+        self.assertEqual(res.reason, "ok_retry")
+        self.assertEqual(res.text, "Please check the settings configuration.")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("ZERO Chinese characters", prompts[1])
 
 
 class PartialEngineAndSessionTranslationTests(unittest.TestCase):
@@ -341,6 +393,10 @@ class PartialEngineAndSessionTranslationTests(unittest.TestCase):
         finals = [e for e in emitted if e["type"] == "final"]
         self.assertEqual(len(finals), 1)
         self.assertEqual(finals[0]["text"], "Let's run the FastAPI tests now.")
+        # Partials emitted while translation_active=True must carry translation_active=True for HUD staging.
+        session.on_partial(2, "测试预览", 2.0)
+        partials = [e for e in emitted if e["type"] == "partial"]
+        self.assertTrue(any(p.get("translation_active") is True for p in partials))
         # Critical: previous_final_context for the next Chinese utterance MUST stay Chinese!
         self.assertIn("前文：我们现在跑一下 FastAPI 测试。", cfg.system_prompt)
         self.assertNotIn("Let's run", cfg.system_prompt)
@@ -404,6 +460,13 @@ class SwiftOutputLanguageGuardrails(unittest.TestCase):
 
         hud = (root / "MacApp/macosAsrApp/FloatingHUDController.swift").read_text()
         self.assertIn("Translating…", hud)
+        self.assertIn("HUDDraftPreviewFormatter", hud)
+        self.assertIn("anchoredResizedPillOrigin", hud)
+        self.assertIn("func updateDraftPreview(", hud)
+
+        live_ctrl = (root / "MacApp/macosAsrApp/LiveDictationController.swift").read_text()
+        self.assertIn("onDraftPreviewChanged", live_ctrl)
+        self.assertIn("noteObservedUtterance", live_ctrl)
 
         injector = (root / "MacApp/macosAsrApp/TextInjector.swift").read_text()
         self.assertIn("bulkBackspaceDelayMicros", injector)

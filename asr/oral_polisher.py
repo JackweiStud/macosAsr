@@ -290,6 +290,34 @@ _META_PREFIXES = (
     "sure,", "here is", "here's the translation", "as an ai", "of course,", "i'm sorry",
     "bien sûr,", "voici la traduction", "en tant qu'ia", "désolé,",
 )
+# Cross-language translation must ONLY block unambiguous LLM meta-commentary, NOT natural spoken
+# translations of Chinese openings like "当然，" ("Of course,"), "好的，" ("Sure,"), or "抱歉，" ("I'm sorry,").
+_TRANSLATION_META_PREFIXES = (
+    "here is the translation",
+    "here's the translation",
+    "here is your translation",
+    "here's your translation",
+    "sure, here is",
+    "sure, here's",
+    "of course, here is",
+    "of course, here's",
+    "as an ai",
+    "i'm sorry, i cannot",
+    "i cannot translate",
+    "voici la traduction",
+    "bien sûr, voici",
+    "en tant qu'ia",
+    "作为ai",
+    "以下是翻译",
+    "翻译如下",
+)
+_CORE_PROTECTED_BRANDS: frozenset[str] = frozenset({
+    "docker", "nginx", "redis", "python", "swift", "rust", "golang", "kotlin",
+    "linux", "ubuntu", "debian", "windows", "macos", "xcode", "chrome", "safari",
+    "firefox", "electron", "kubernetes", "postgres", "mysql", "sqlite", "mongodb",
+    "kafka", "cursor", "codex", "claude", "gemini", "github", "gitlab", "linear",
+    "obsidian", "notion", "slack", "vercel", "cloudflare", "stripe", "figma", "git",
+})
 _GENERIC_TRANSLATABLE_WORDS: frozenset[str] = frozenset({
     "ok", "okay", "pc", "tv",
     "hello", "hi", "hey", "bye", "yes", "no", "sorry", "thanks", "thank", "please", "welcome", "sure",
@@ -489,8 +517,29 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _extract_translation_protected_tokens(text: str, source_language: str) -> set[str]:
-    """Preserve technical identifiers, brands, and exact numbers without rejecting natural translations or inflections."""
+def _extract_hotword_terms(system_prompt: str | None) -> frozenset[str]:
+    """Extract lowercased ASCII terms declared in the user's custom hotwords prompt line."""
+    if not system_prompt:
+        return frozenset()
+    for line in system_prompt.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("常用术语："):
+            payload = stripped[len("常用术语："):]
+            return frozenset(
+                match.rstrip(".-").lower()
+                for match in _ASCII_TOKEN_RE.findall(payload)
+                if len(match.rstrip(".-")) >= 2
+            )
+    return frozenset()
+
+
+def _extract_translation_protected_tokens(
+    text: str,
+    source_language: str,
+    *,
+    extra_protected_terms: frozenset[str] | None = None,
+) -> set[str]:
+    """Preserve structural technical identifiers, numbers, and declared hotword/brand terms during translation."""
     is_english_source = source_language.strip().lower() == "english"
     tokens: set[str] = set()
     for raw_match in _ASCII_TOKEN_RE.findall(text):
@@ -503,15 +552,29 @@ def _extract_translation_protected_tokens(text: str, source_language: str) -> se
         has_symbol = any(ch in "_.-+#/" for ch in match)
         is_acronym = len(match) >= 2 and match.isupper() and lower not in _GENERIC_TRANSLATABLE_WORDS
         is_camel = any(ch.isupper() for ch in match[1:]) and any(ch.islower() for ch in match)
-        is_non_en_proper_term = (
+        is_known_brand_term = (
             not is_english_source
             and len(match) >= 3
             and match[0].isupper()
             and lower not in _GENERIC_TRANSLATABLE_WORDS
+            and (
+                lower in _CORE_PROTECTED_BRANDS
+                or (extra_protected_terms is not None and lower in extra_protected_terms)
+            )
         )
-        if has_digit or has_symbol or is_acronym or is_camel or is_non_en_proper_term:
+        if has_digit or has_symbol or is_acronym or is_camel or is_known_brand_term:
             tokens.add(lower)
     return tokens
+
+
+def _extract_surface_token_map(text: str) -> dict[str, str]:
+    """Map lowercased ASCII token -> original surface casing from ``text`` for repair prompts."""
+    mapping: dict[str, str] = {}
+    for raw_match in _ASCII_TOKEN_RE.findall(text):
+        match = raw_match.rstrip(".-")
+        if match:
+            mapping.setdefault(match.lower(), match)
+    return mapping
 
 
 def _token_present_in_translation(token: str, cand_lower: str, cand_compact_lower: str) -> bool:
@@ -542,6 +605,7 @@ def validate_translated_output(
     target_language: str,
     *,
     source_language: str = "Chinese",
+    extra_protected_terms: frozenset[str] | None = None,
 ) -> tuple[bool, str]:
     """Hard invariant check for cross-language translation (anti-truncation, anti-hallucination, term preservation)."""
     orig_compact = compact_text(original)
@@ -551,12 +615,16 @@ def validate_translated_output(
 
     cand_lower = candidate.lower()
     orig_lower = original.lower()
-    for meta in _META_PREFIXES:
+    for meta in _TRANSLATION_META_PREFIXES:
         if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
             return False, "meta_prefix"
 
     cand_compact_lower = cand_compact.lower()
-    for token in _extract_translation_protected_tokens(original, source_language):
+    for token in _extract_translation_protected_tokens(
+        original,
+        source_language,
+        extra_protected_terms=extra_protected_terms,
+    ):
         if not _token_present_in_translation(token, cand_lower, cand_compact_lower):
             return False, "lost_protected_token"
 
@@ -571,7 +639,7 @@ def validate_translated_output(
         if orig_cjk > 0 or len(_LATIN_CHAR_RE.findall(orig_compact)) > 0:
             if cand_latin == 0:
                 return False, "wrong_script"
-            if cand_cjk / float(cand_len) >= 0.25:
+            if cand_cjk > 0:
                 return False, "untranslated_cjk"
         if orig_cjk >= max(1, orig_len // 2):
             # Chinese -> English/French character expansion ratio.
@@ -831,6 +899,61 @@ class OralPolisher:
         if domain == "technical" and norm_target in TRANSLATION_TECH_SYSTEM_PROMPTS:
             sys_prompt = TRANSLATION_TECH_SYSTEM_PROMPTS[norm_target]
         return self._build_chat_prompt(sys_prompt, few_shot, text)
+
+    def _build_translation_repair_prompt(
+        self,
+        text: str,
+        target_language: str,
+        *,
+        missing_tokens: list[str],
+    ) -> str:
+        norm_target = normalize_output_language(target_language) or "English"
+        if norm_target == "French":
+            sys_prompt = (
+                "Traduis entièrement le texte de l'utilisateur en français parlé naturel. "
+                "Produis UNIQUEMENT du français pur, sans aucun caractère chinois ni explication."
+            )
+            if missing_tokens:
+                sys_prompt += f" Conserve exactement ces termes/chiffres : {', '.join(missing_tokens)}."
+        elif norm_target == "Chinese":
+            sys_prompt = "请把用户的口述内容完整翻译成自然口语中文。只输出纯中文译文，不要加任何解释。"
+            if missing_tokens:
+                sys_prompt += f" 必须原样保留以下术语或数字：{', '.join(missing_tokens)}。"
+        else:
+            sys_prompt = (
+                "Translate the user's text completely into natural everyday English. "
+                "Output ONLY pure English with ZERO Chinese characters, NO explanations, and NO commentary."
+            )
+            if missing_tokens:
+                sys_prompt += f" Keep these exact terms/numbers verbatim: {', '.join(missing_tokens)}."
+        return self._build_chat_prompt(sys_prompt, (), text)
+
+    def _generate_translation_repair(
+        self,
+        text: str,
+        target_language: str,
+        *,
+        max_tokens: int,
+        missing_tokens: list[str],
+    ) -> str:
+        prompt = self._build_translation_repair_prompt(
+            text,
+            target_language,
+            missing_tokens=missing_tokens,
+        )
+        if self._generator is not None:
+            return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
+        from mlx_lm import generate as lm_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        return lm_generate(
+            self._model,
+            self._tokenizer,
+            prompt=prompt,
+            max_tokens=max_tokens,
+            sampler=make_sampler(temp=0.0),
+            verbose=False,
+        )
 
     def _eos_token_ids(self) -> set[int]:
         tok = self._tokenizer
@@ -1107,40 +1230,99 @@ class OralPolisher:
                 elapsed_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        extra_terms = _extract_hotword_terms(getattr(config, "system_prompt", ""))
         candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
         ok, reason = validate_translated_output(
             rule_cleaned,
             candidate,
             norm_target,
             source_language=config.language,
+            extra_protected_terms=extra_terms,
         )
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        mode_label = f"translate_{norm_target}_tech" if resolved_domain == "technical" else f"translate_{norm_target}"
         if not ok:
-            detail = reason
+            first_reason = reason
+            missing_surface: list[str] = []
             if reason == "lost_protected_token":
                 cand_lower = candidate.lower()
                 cand_compact_lower = compact_text(candidate).lower()
+                surface_map = _extract_surface_token_map(rule_cleaned)
+                missing_surface = [
+                    surface_map.get(tok, tok)
+                    for tok in sorted(
+                        _extract_translation_protected_tokens(
+                            rule_cleaned,
+                            config.language,
+                            extra_protected_terms=extra_terms,
+                        )
+                    )
+                    if not _token_present_in_translation(tok, cand_lower, cand_compact_lower)
+                ]
+            try:
+                repair_raw = self._generate_translation_repair(
+                    rule_cleaned,
+                    norm_target,
+                    max_tokens=max_tokens,
+                    missing_tokens=missing_surface,
+                )
+                repair_candidate = _strip_llm_wrappers(rule_cleaned, repair_raw)
+                repair_ok, repair_reason = validate_translated_output(
+                    rule_cleaned,
+                    repair_candidate,
+                    norm_target,
+                    source_language=config.language,
+                    extra_protected_terms=extra_terms,
+                )
+            except Exception:
+                repair_ok, repair_reason, repair_candidate = False, reason, candidate
+
+            elapsed_ms = (time.perf_counter() - start) * 1000.0
+            if repair_ok:
+                logger.info(
+                    "oral_polisher translation recovered_on_retry target=%s first_reason=%s elapsed_ms=%.1f",
+                    norm_target,
+                    first_reason,
+                    elapsed_ms,
+                )
+                return PolishResult(
+                    text=repair_candidate,
+                    mode=mode_label,
+                    reason="ok_retry",
+                    elapsed_ms=elapsed_ms,
+                )
+
+            final_reason = repair_reason
+            final_cand = repair_candidate
+            detail = final_reason
+            if final_reason == "lost_protected_token":
+                cand_lower = final_cand.lower()
+                cand_compact_lower = compact_text(final_cand).lower()
                 missing_kinds = sorted({
                     _classify_protected_token_kind(tok)
-                    for tok in _extract_translation_protected_tokens(rule_cleaned, config.language)
+                    for tok in _extract_translation_protected_tokens(
+                        rule_cleaned,
+                        config.language,
+                        extra_protected_terms=extra_terms,
+                    )
                     if not _token_present_in_translation(tok, cand_lower, cand_compact_lower)
                 })
                 if missing_kinds:
-                    detail = f"{reason}({','.join(missing_kinds)})"
+                    detail = f"{final_reason}({','.join(missing_kinds)})"
             logger.warning(
-                "oral_polisher translation rejected target=%s reason=%s elapsed_ms=%.1f",
+                "oral_polisher translation rejected target=%s reason=%s first_reason=%s elapsed_ms=%.1f",
                 norm_target,
                 detail,
+                first_reason,
                 elapsed_ms,
             )
             return PolishResult(
                 text=rule_cleaned,
                 mode="fallback_rules",
-                reason=f"translate_rejected:{reason}",
+                reason=f"translate_rejected:{final_reason}",
                 elapsed_ms=elapsed_ms,
             )
 
-        mode_label = f"translate_{norm_target}_tech" if resolved_domain == "technical" else f"translate_{norm_target}"
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
         return PolishResult(text=candidate, mode=mode_label, reason="ok", elapsed_ms=elapsed_ms)
 
     def process_final(self, text: str, config: AsrConfig) -> PolishResult:

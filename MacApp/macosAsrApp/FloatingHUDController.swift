@@ -6,6 +6,61 @@ struct HUDScreenBounds: Equatable {
     let visibleFrame: CGRect
 }
 
+enum HUDGrowthDirection: Equatable {
+    case upward
+    case downward
+}
+
+struct HUDDraftPreviewFormatted: Equatable {
+    let text: String
+    let truncatedHead: Bool
+    let fadedPrefixCount: Int
+}
+
+/// Tail-focused live draft preview formatter so long dictated sentences always keep the
+/// latest spoken words visible inside the 2-line expanded HUD without horizontal jitter.
+enum HUDDraftPreviewFormatter {
+    static func format(_ raw: String, maxVisualUnits: Double = 46.0) -> HUDDraftPreviewFormatted {
+        let normalized = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !normalized.isEmpty else {
+            return HUDDraftPreviewFormatted(text: "", truncatedHead: false, fadedPrefixCount: 0)
+        }
+
+        let chars = Array(normalized)
+        var totalUnits = 0.0
+        for ch in chars {
+            totalUnits += visualWeight(of: ch)
+        }
+        if totalUnits <= maxVisualUnits {
+            return HUDDraftPreviewFormatted(text: normalized, truncatedHead: false, fadedPrefixCount: 0)
+        }
+
+        let budget = max(4.0, maxVisualUnits - 1.0)
+        var kept: [Character] = []
+        var used = 0.0
+        for ch in chars.reversed() {
+            let w = visualWeight(of: ch)
+            if used + w > budget && !kept.isEmpty {
+                break
+            }
+            kept.append(ch)
+            used += w
+        }
+        let tail = String(kept.reversed()).trimmingCharacters(in: .whitespaces)
+        let display = "…" + tail
+        let fadedCount = min(display.count, 7)
+        return HUDDraftPreviewFormatted(text: display, truncatedHead: true, fadedPrefixCount: fadedCount)
+    }
+
+    private static func visualWeight(of ch: Character) -> Double {
+        guard let scalar = ch.unicodeScalars.first else { return 0.56 }
+        return scalar.value >= 0x2E80 ? 1.0 : 0.56
+    }
+}
+
 /// Pure multi-display geometry helpers for mouse-anchored HUD placement and
 /// seamless cross-display dragging (no invisible single-screen "glass walls").
 enum HUDMultiScreenLayout {
@@ -102,6 +157,34 @@ enum HUDMultiScreenLayout {
         return CGPoint(x: round(clampedX), y: round(clampedY))
     }
 
+    /// Anchors an expanding/collapsing pill along its horizontal center and fixed edge
+    /// (bottom edge when above cursor so upward expansion never covers the input box below;
+    /// top edge when flipped below cursor near the menu bar).
+    static func anchoredResizedPillOrigin(
+        anchorCenterX: CGFloat,
+        anchorEdgeY: CGFloat,
+        growthDirection: HUDGrowthDirection,
+        pillSize: CGSize,
+        screens: [HUDScreenBounds],
+        edgeMargin: CGFloat = defaultEdgeMargin
+    ) -> CGPoint {
+        let rawOrigin = CGPoint(
+            x: anchorCenterX - pillSize.width / 2.0,
+            y: growthDirection == .upward ? anchorEdgeY : (anchorEdgeY - pillSize.height)
+        )
+        let probePoint = CGPoint(
+            x: anchorCenterX,
+            y: growthDirection == .upward ? (anchorEdgeY + pillSize.height / 2.0) : (anchorEdgeY - pillSize.height / 2.0)
+        )
+        return settledPillOrigin(
+            pillOrigin: rawOrigin,
+            pillSize: pillSize,
+            mouse: probePoint,
+            screens: screens,
+            edgeMargin: edgeMargin
+        )
+    }
+
     /// Converts an AppKit global pill rect (bottom-left primary origin) into Quartz top-left coordinates.
     static func quartzHitRect(
         forAppKitPillFrame pillGlobal: CGRect,
@@ -169,15 +252,22 @@ final class FloatingHUDController {
     private let meterView = _WaveformView()
     private let progressView = _PillProgressView()
     private let label = NSTextField(labelWithString: "")
+    private let routeBadgeView = NSView()
+    private let routeBadgeLabel = NSTextField(labelWithString: "")
+    private let dividerLayer = CALayer()
+    private let draftPreviewLabel = NSTextField(wrappingLabelWithString: "")
 
     private var presentation: Presentation = .hidden
+    private var draftPreviewText: String?
     private var animationTimer: Timer?
     private var autoHideWorkItem: DispatchWorkItem?
     private var targetLevel: CGFloat = 0
     private var smoothedLevel: CGFloat = 0
     private var phase: CGFloat = 0
     private var isDragging = false
-    private var sessionAnchorCenter: NSPoint?
+    private var sessionAnchorCenterX: CGFloat?
+    private var sessionAnchorEdgeY: CGFloat?
+    private var sessionGrowthDirection: HUDGrowthDirection = .upward
     private var dragStartPanelOrigin: NSPoint?
     private var dragStartMouse: NSPoint?
 
@@ -185,7 +275,9 @@ final class FloatingHUDController {
     private let hitRectLock = NSLock()
     private var quartzHitRect: CGRect?
 
-    private let pillHeight: CGFloat = 32
+    private let compactPillHeight: CGFloat = 32
+    private let expandedPillHeight: CGFloat = 78
+    private let expandedPillWidth: CGFloat = 396
     private let shadowInsetX: CGFloat = 18
     private let shadowInsetTop: CGFloat = 12
     private let shadowInsetBottom: CGFloat = 22
@@ -196,7 +288,7 @@ final class FloatingHUDController {
     private static let legacySavedCenterYKey = "macosAsr.hudCenterY"
 
     private init() {
-        let initialPillSize = NSSize(width: 156, height: pillHeight)
+        let initialPillSize = NSSize(width: 156, height: compactPillHeight)
         let initialPanelSize = NSSize(
             width: initialPillSize.width + shadowInsetX * 2,
             height: initialPillSize.height + shadowInsetTop + shadowInsetBottom
@@ -226,7 +318,7 @@ final class FloatingHUDController {
 
         // Soft ambient floating shadow rendered cleanly on a dedicated backing layer.
         shadowLayer.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 0.92).cgColor
-        shadowLayer.cornerRadius = pillHeight / 2.0
+        shadowLayer.cornerRadius = compactPillHeight / 2.0
         shadowLayer.shadowColor = NSColor.black.cgColor
         shadowLayer.shadowOpacity = 0.34
         shadowLayer.shadowRadius = 11
@@ -234,7 +326,7 @@ final class FloatingHUDController {
         rootView.layer?.addSublayer(shadowLayer)
 
         pillContainer.wantsLayer = true
-        pillContainer.layer?.cornerRadius = pillHeight / 2.0
+        pillContainer.layer?.cornerRadius = compactPillHeight / 2.0
         pillContainer.layer?.masksToBounds = true
 
         // Force dark-obsidian glass so the capsule stays crisp on both Light and Dark themes.
@@ -243,7 +335,7 @@ final class FloatingHUDController {
         effectView.state = .active
         effectView.blendingMode = .behindWindow
         effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = pillHeight / 2.0
+        effectView.layer?.cornerRadius = compactPillHeight / 2.0
         effectView.layer?.masksToBounds = true
 
         // Deep obsidian glass gradient tint + subtle top specular highlight.
@@ -265,7 +357,7 @@ final class FloatingHUDController {
         glossLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
         effectView.layer?.addSublayer(glossLayer)
 
-        borderLayer.cornerRadius = pillHeight / 2.0
+        borderLayer.cornerRadius = compactPillHeight / 2.0
         borderLayer.borderWidth = 0.75
         borderLayer.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
         borderLayer.backgroundColor = NSColor.clear.cgColor
@@ -275,12 +367,38 @@ final class FloatingHUDController {
         label.textColor = NSColor.white.withAlphaComponent(0.94)
         label.lineBreakMode = .byTruncatingTail
 
+        routeBadgeView.wantsLayer = true
+        routeBadgeView.layer?.cornerRadius = 8.5
+        routeBadgeView.layer?.backgroundColor = NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 0.16).cgColor
+        routeBadgeView.isHidden = true
+
+        routeBadgeLabel.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+        routeBadgeLabel.textColor = NSColor(calibratedRed: 0.37, green: 0.92, blue: 0.83, alpha: 0.95)
+        routeBadgeLabel.lineBreakMode = .byClipping
+        routeBadgeView.addSubview(routeBadgeLabel)
+
+        dividerLayer.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        dividerLayer.isHidden = true
+
+        draftPreviewLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        draftPreviewLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        draftPreviewLabel.maximumNumberOfLines = 2
+        draftPreviewLabel.lineBreakMode = .byClipping
+        draftPreviewLabel.isEditable = false
+        draftPreviewLabel.isSelectable = false
+        draftPreviewLabel.drawsBackground = false
+        draftPreviewLabel.isBezeled = false
+        draftPreviewLabel.isHidden = true
+
         pillContainer.addSubview(effectView)
+        pillContainer.layer?.addSublayer(dividerLayer)
         pillContainer.addSubview(gripView)
         pillContainer.addSubview(beaconView)
         pillContainer.addSubview(meterView)
         pillContainer.addSubview(progressView)
         pillContainer.addSubview(label)
+        pillContainer.addSubview(routeBadgeView)
+        pillContainer.addSubview(draftPreviewLabel)
 
         rootView.pillContainer = pillContainer
         rootView.addSubview(pillContainer)
@@ -327,6 +445,23 @@ final class FloatingHUDController {
 
     func refreshForLanguageChange() {
         precondition(Thread.isMainThread)
+        if !ConfigManager.shared.isCrossLanguageOutput {
+            draftPreviewText = nil
+        }
+        guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
+        render(presentation)
+    }
+
+    /// Updates or clears the cross-language source draft shown inside the expanded Dynamic Island HUD.
+    func updateDraftPreview(_ text: String?) {
+        precondition(Thread.isMainThread)
+        let normalized: String? = {
+            guard let text else { return nil }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+        guard draftPreviewText != normalized else { return }
+        draftPreviewText = normalized
         guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
         render(presentation)
     }
@@ -380,6 +515,25 @@ final class FloatingHUDController {
         let steadyTextWidth: CGFloat?
 
         switch state {
+        case .listening, .polishing:
+            break
+        default:
+            draftPreviewText = nil
+        }
+
+        let formattedDraft: HUDDraftPreviewFormatted? = {
+            guard ConfigManager.shared.isCrossLanguageOutput,
+                  let raw = draftPreviewText, !raw.isEmpty
+            else { return nil }
+            let formatted = HUDDraftPreviewFormatter.format(raw)
+            return formatted.text.isEmpty ? nil : formatted
+        }()
+        let expanded = (formattedDraft != nil) && (state == .polishing || {
+            if case .listening = state { return true }
+            return false
+        }())
+
+        switch state {
         case .hidden:
             fadeOut()
             return
@@ -404,7 +558,10 @@ final class FloatingHUDController {
                 ? NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.46, alpha: 1.0)
                 : NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.44, alpha: 0.92)
             let baseText = speaking ? "Speaking" : "Listening"
-            if let badge = ConfigManager.shared.outputLanguageBadge {
+            if expanded {
+                text = baseText
+                steadyTextWidth = 60
+            } else if let badge = ConfigManager.shared.outputLanguageBadge {
                 text = "\(baseText) → \(badge)"
                 steadyTextWidth = 92
             } else {
@@ -414,7 +571,7 @@ final class FloatingHUDController {
             meterView.setPalette(
                 activeColor: NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.52, alpha: 1.0),
                 idleColor: NSColor.white.withAlphaComponent(0.42),
-                active: speaking
+                active: speaking || expanded
             )
         case .polishing:
             showMeter = true
@@ -422,7 +579,7 @@ final class FloatingHUDController {
             accentColor = NSColor(calibratedRed: 0.73, green: 0.48, blue: 1.0, alpha: 1.0)
             if ConfigManager.shared.isCrossLanguageOutput {
                 text = "Translating…"
-                steadyTextWidth = 92
+                steadyTextWidth = expanded ? 76 : 92
             } else {
                 text = "Polishing…"
                 steadyTextWidth = 55
@@ -462,8 +619,8 @@ final class FloatingHUDController {
         label.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [
-                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.94),
+                .font: NSFont.systemFont(ofSize: expanded ? 11.5 : 12, weight: .medium),
+                .foregroundColor: NSColor.white.withAlphaComponent(expanded ? 0.80 : 0.94),
                 .kern: -0.1,
             ]
         )
@@ -471,7 +628,19 @@ final class FloatingHUDController {
         meterView.isHidden = !showMeter
         progressView.isHidden = !showProgress
 
-        layoutCapsule(showMeter: showMeter, showProgress: showProgress, steadyTextWidth: steadyTextWidth)
+        if let formattedDraft, expanded {
+            let routeText = ConfigManager.shared.languageRouteBadge ?? "→ EN"
+            routeBadgeLabel.stringValue = routeText
+            routeBadgeLabel.sizeToFit()
+            draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(formattedDraft)
+        }
+
+        layoutCapsule(
+            showMeter: showMeter,
+            showProgress: showProgress,
+            steadyTextWidth: steadyTextWidth,
+            expanded: expanded
+        )
         fadeIn()
 
         if showMeter || state == .calibrating || state == .starting {
@@ -481,7 +650,35 @@ final class FloatingHUDController {
         }
     }
 
-    private func layoutCapsule(showMeter: Bool, showProgress: Bool, steadyTextWidth: CGFloat?) {
+    private func buildPreviewAttributedString(_ formatted: HUDDraftPreviewFormatted) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2.0
+        paragraph.lineBreakMode = .byClipping
+        let attr = NSMutableAttributedString(
+            string: formatted.text,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+                .paragraphStyle: paragraph,
+            ]
+        )
+        if formatted.truncatedHead, formatted.fadedPrefixCount > 0 {
+            let fadeEnd = formatted.text.index(
+                formatted.text.startIndex,
+                offsetBy: min(formatted.fadedPrefixCount, formatted.text.count)
+            )
+            let fadeRange = NSRange(formatted.text.startIndex ..< fadeEnd, in: formatted.text)
+            attr.addAttribute(.foregroundColor, value: NSColor.white.withAlphaComponent(0.48), range: fadeRange)
+        }
+        return attr
+    }
+
+    private func layoutCapsule(
+        showMeter: Bool,
+        showProgress: Bool,
+        steadyTextWidth: CGFloat?,
+        expanded: Bool
+    ) {
         let paddingLeft: CGFloat = 12
         let paddingRight: CGFloat = 13
         let gripWidth: CGFloat = 6
@@ -491,18 +688,29 @@ final class FloatingHUDController {
         let measuredTextWidth = ceil(label.frame.width)
         let textSlotWidth = max(measuredTextWidth, steadyTextWidth ?? 0)
 
-        var pillWidth = paddingLeft + gripWidth + 6 + beaconSize + 7 + textSlotWidth + paddingRight
-        if showMeter {
-            pillWidth += meterWidth + 8
+        let pillWidth: CGFloat
+        let activePillHeight: CGFloat
+        let cornerRadius: CGFloat
+        if expanded {
+            pillWidth = expandedPillWidth
+            activePillHeight = expandedPillHeight
+            cornerRadius = 15.0
+        } else {
+            var compactWidth = paddingLeft + gripWidth + 6 + beaconSize + 7 + textSlotWidth + paddingRight
+            if showMeter {
+                compactWidth += meterWidth + 8
+            }
+            if showProgress {
+                compactWidth += progressWidth + 10
+            }
+            pillWidth = max(minPillWidth, min(maxPillWidth, ceil(compactWidth)))
+            activePillHeight = compactPillHeight
+            cornerRadius = compactPillHeight / 2.0
         }
-        if showProgress {
-            pillWidth += progressWidth + 10
-        }
-        pillWidth = max(minPillWidth, min(maxPillWidth, ceil(pillWidth)))
 
         let panelWidth = pillWidth + shadowInsetX * 2
-        let panelHeight = pillHeight + shadowInsetTop + shadowInsetBottom
-        let pillSize = CGSize(width: pillWidth, height: pillHeight)
+        let panelHeight = activePillHeight + shadowInsetTop + shadowInsetBottom
+        let pillSize = CGSize(width: pillWidth, height: activePillHeight)
 
         let pillOrigin = resolvedPillOrigin(for: pillSize)
         let panelOrigin = NSPoint(
@@ -513,32 +721,45 @@ final class FloatingHUDController {
         panel.setFrame(NSRect(origin: panelOrigin, size: NSSize(width: panelWidth, height: panelHeight)), display: true)
         rootView.frame = NSRect(origin: .zero, size: NSSize(width: panelWidth, height: panelHeight))
 
-        let pillFrame = NSRect(x: shadowInsetX, y: shadowInsetBottom, width: pillWidth, height: pillHeight)
+        let pillFrame = NSRect(x: shadowInsetX, y: shadowInsetBottom, width: pillWidth, height: activePillHeight)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         shadowLayer.frame = pillFrame
+        shadowLayer.cornerRadius = cornerRadius
         shadowLayer.shadowPath = CGPath(
             roundedRect: CGRect(origin: .zero, size: pillFrame.size),
-            cornerWidth: pillHeight / 2.0,
-            cornerHeight: pillHeight / 2.0,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
             transform: nil
         )
         pillContainer.frame = pillFrame
+        pillContainer.layer?.cornerRadius = cornerRadius
         effectView.frame = pillContainer.bounds
+        effectView.layer?.cornerRadius = cornerRadius
         tintLayer.frame = effectView.bounds
         glossLayer.frame = effectView.bounds
         borderLayer.frame = effectView.bounds
+        borderLayer.cornerRadius = cornerRadius
+        if expanded {
+            dividerLayer.isHidden = false
+            dividerLayer.frame = CGRect(x: paddingLeft, y: 47.0, width: pillWidth - paddingLeft - paddingRight, height: 0.75)
+        } else {
+            dividerLayer.isHidden = true
+        }
         CATransaction.commit()
 
+        let headerBaseY: CGFloat = expanded ? (activePillHeight - 30.0) : 0.0
+        let headerHeight: CGFloat = expanded ? 30.0 : activePillHeight
+
         var x = paddingLeft
-        gripView.frame = NSRect(x: x, y: (pillHeight - 12) / 2.0, width: gripWidth, height: 12)
+        gripView.frame = NSRect(x: x, y: headerBaseY + (headerHeight - 12) / 2.0, width: gripWidth, height: 12)
         x += gripWidth + 6
 
-        beaconView.frame = NSRect(x: x, y: (pillHeight - beaconSize) / 2.0, width: beaconSize, height: beaconSize)
+        beaconView.frame = NSRect(x: x, y: headerBaseY + (headerHeight - beaconSize) / 2.0, width: beaconSize, height: beaconSize)
         x += beaconSize + 7
 
         if showMeter {
-            meterView.frame = NSRect(x: x, y: (pillHeight - 16) / 2.0, width: meterWidth, height: 16)
+            meterView.frame = NSRect(x: x, y: headerBaseY + (headerHeight - 16) / 2.0, width: meterWidth, height: 16)
             meterView.render(
                 level: smoothedLevel,
                 phase: phase * 1.3,
@@ -548,18 +769,56 @@ final class FloatingHUDController {
         }
 
         let labelHeight = ceil(label.frame.height)
-        let availableTextWidth = max(40, pillWidth - x - paddingRight - (showProgress ? progressWidth + 10 : 0))
-        label.frame = NSRect(
-            x: x,
-            y: round((pillHeight - labelHeight) / 2.0) + 0.5,
-            width: min(measuredTextWidth, availableTextWidth),
-            height: labelHeight
-        )
+        if expanded {
+            let badgeTextW = ceil(routeBadgeLabel.frame.width)
+            let badgeTextH = ceil(routeBadgeLabel.frame.height)
+            let badgeW = badgeTextW + 14
+            let badgeH: CGFloat = 17
+            routeBadgeView.isHidden = false
+            routeBadgeView.frame = NSRect(
+                x: pillWidth - paddingRight - badgeW,
+                y: headerBaseY + round((headerHeight - badgeH) / 2.0),
+                width: badgeW,
+                height: badgeH
+            )
+            routeBadgeLabel.frame = NSRect(
+                x: 7,
+                y: round((badgeH - badgeTextH) / 2.0) + 0.5,
+                width: badgeTextW,
+                height: badgeTextH
+            )
+
+            let availableHeaderTextWidth = max(40, routeBadgeView.frame.minX - x - 8)
+            label.frame = NSRect(
+                x: x,
+                y: headerBaseY + round((headerHeight - labelHeight) / 2.0) + 0.5,
+                width: min(measuredTextWidth, availableHeaderTextWidth),
+                height: labelHeight
+            )
+
+            draftPreviewLabel.isHidden = false
+            draftPreviewLabel.frame = NSRect(
+                x: paddingLeft + 1,
+                y: 7,
+                width: pillWidth - paddingLeft - paddingRight - 2,
+                height: 36
+            )
+        } else {
+            routeBadgeView.isHidden = true
+            draftPreviewLabel.isHidden = true
+            let availableTextWidth = max(40, pillWidth - x - paddingRight - (showProgress ? progressWidth + 10 : 0))
+            label.frame = NSRect(
+                x: x,
+                y: headerBaseY + round((headerHeight - labelHeight) / 2.0) + 0.5,
+                width: min(measuredTextWidth, availableTextWidth),
+                height: labelHeight
+            )
+        }
 
         if showProgress {
             progressView.frame = NSRect(
                 x: pillWidth - paddingRight - progressWidth,
-                y: (pillHeight - 4) / 2.0,
+                y: headerBaseY + (headerHeight - 4) / 2.0,
                 width: progressWidth,
                 height: 4
             )
@@ -587,32 +846,29 @@ final class FloatingHUDController {
         if isDragging {
             return currentPillOrigin()
         }
-        if let anchor = sessionAnchorCenter {
-            let rawOrigin = CGPoint(
-                x: anchor.x - pillSize.width / 2.0,
-                y: anchor.y - pillSize.height / 2.0
-            )
-            let settled = HUDMultiScreenLayout.settledPillOrigin(
-                pillOrigin: rawOrigin,
+        if let anchorX = sessionAnchorCenterX, let anchorY = sessionAnchorEdgeY {
+            return HUDMultiScreenLayout.anchoredResizedPillOrigin(
+                anchorCenterX: anchorX,
+                anchorEdgeY: anchorY,
+                growthDirection: sessionGrowthDirection,
                 pillSize: pillSize,
-                mouse: nil,
                 screens: screens
             )
-            sessionAnchorCenter = NSPoint(
-                x: settled.x + pillSize.width / 2.0,
-                y: settled.y + pillSize.height / 2.0
-            )
-            return settled
         }
+        let mouse = NSEvent.mouseLocation
         let anchored = HUDMultiScreenLayout.anchoredPillOrigin(
-            near: NSEvent.mouseLocation,
+            near: mouse,
             pillSize: pillSize,
             screens: screens
         )
-        sessionAnchorCenter = NSPoint(
-            x: anchored.x + pillSize.width / 2.0,
-            y: anchored.y + pillSize.height / 2.0
-        )
+        sessionAnchorCenterX = anchored.x + pillSize.width / 2.0
+        if anchored.y >= mouse.y {
+            sessionGrowthDirection = .upward
+            sessionAnchorEdgeY = anchored.y
+        } else {
+            sessionGrowthDirection = .downward
+            sessionAnchorEdgeY = anchored.y + pillSize.height
+        }
         return anchored
     }
 
@@ -620,14 +876,6 @@ final class FloatingHUDController {
         CGPoint(
             x: panel.frame.minX + shadowInsetX,
             y: panel.frame.minY + shadowInsetBottom
-        )
-    }
-
-    private func currentPillCenter() -> NSPoint {
-        let origin = currentPillOrigin()
-        return NSPoint(
-            x: origin.x + pillContainer.frame.width / 2.0,
-            y: origin.y + pillHeight / 2.0
         )
     }
 
@@ -666,10 +914,10 @@ final class FloatingHUDController {
             y: round(settledPill.y - shadowInsetBottom)
         )
         let targetFrame = NSRect(origin: targetOrigin, size: panel.frame.size)
-        sessionAnchorCenter = NSPoint(
-            x: settledPill.x + pillSize.width / 2.0,
-            y: settledPill.y + pillSize.height / 2.0
-        )
+        sessionAnchorCenterX = settledPill.x + pillSize.width / 2.0
+        sessionAnchorEdgeY = sessionGrowthDirection == .upward
+            ? settledPill.y
+            : (settledPill.y + pillSize.height)
         if abs(targetOrigin.x - panel.frame.origin.x) > 1 || abs(targetOrigin.y - panel.frame.origin.y) > 1 {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.14
@@ -686,15 +934,20 @@ final class FloatingHUDController {
 
     private func reanchorNearCurrentMouse(animated: Bool) {
         let pillSize = pillContainer.frame.size
+        let mouse = NSEvent.mouseLocation
         let anchored = HUDMultiScreenLayout.anchoredPillOrigin(
-            near: NSEvent.mouseLocation,
+            near: mouse,
             pillSize: pillSize,
             screens: allScreenBounds()
         )
-        sessionAnchorCenter = NSPoint(
-            x: anchored.x + pillSize.width / 2.0,
-            y: anchored.y + pillSize.height / 2.0
-        )
+        sessionAnchorCenterX = anchored.x + pillSize.width / 2.0
+        if anchored.y >= mouse.y {
+            sessionGrowthDirection = .upward
+            sessionAnchorEdgeY = anchored.y
+        } else {
+            sessionGrowthDirection = .downward
+            sessionAnchorEdgeY = anchored.y + pillSize.height
+        }
         let targetOrigin = NSPoint(
             x: round(anchored.x - shadowInsetX),
             y: round(anchored.y - shadowInsetBottom)
@@ -768,7 +1021,10 @@ final class FloatingHUDController {
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
-        sessionAnchorCenter = nil
+        draftPreviewText = nil
+        sessionAnchorCenterX = nil
+        sessionAnchorEdgeY = nil
+        sessionGrowthDirection = .upward
         isDragging = false
         dragStartPanelOrigin = nil
         dragStartMouse = nil
@@ -791,7 +1047,10 @@ final class FloatingHUDController {
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
-        sessionAnchorCenter = nil
+        draftPreviewText = nil
+        sessionAnchorCenterX = nil
+        sessionAnchorEdgeY = nil
+        sessionGrowthDirection = .upward
         isDragging = false
         dragStartPanelOrigin = nil
         dragStartMouse = nil

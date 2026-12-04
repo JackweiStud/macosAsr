@@ -64,6 +64,15 @@ final class InjectionStateMachine {
         }
     }
 
+    /// Tracks an utterance whose live partial is staged outside the target text box (e.g., cross-language HUD preview)
+    /// so user-input interrupts still invalidate it by utterance ID as well as timestamp.
+    func noteObservedUtterance(_ utterance: DictationUtterance) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard sessionID == utterance.sessionID, utterance.utteranceID > 0 else { return }
+        latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
+    }
+
     func onFinal(_ text: String, utterance: DictationUtterance) {
         guard let token = captureToken(for: utterance) else { return }
         runOnInjectionQueue {

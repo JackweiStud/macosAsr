@@ -4,23 +4,29 @@ import Cocoa
 final class LiveDictationController {
     private let stateMachine: InjectionStateMachine
     private var onStartFailure: ((String) -> Void)?
+    /// Cross-language live source-text preview routed strictly to the HUD (never typed into the target input box).
+    var onDraftPreviewChanged: ((String?) -> Void)?
 
     init(stateMachine: InjectionStateMachine) {
         self.stateMachine = stateMachine
-        DaemonManager.shared.onInjectionSessionStarted = { [weak stateMachine] sessionID, resumedCutoff in
+        DaemonManager.shared.onInjectionSessionStarted = { [weak self, weak stateMachine] sessionID, resumedCutoff in
+            self?.onDraftPreviewChanged?(nil)
             stateMachine?.onSessionStarted(sessionID, discardBefore: resumedCutoff ?? 0)
         }
-        DaemonManager.shared.finishInjectionSession = { [weak stateMachine] sessionID, completion in
+        DaemonManager.shared.finishInjectionSession = { [weak self, weak stateMachine] sessionID, completion in
+            self?.onDraftPreviewChanged?(nil)
             guard let stateMachine else { completion(); return }
             stateMachine.onSessionStopped(sessionID, completion: completion)
         }
-        DaemonManager.shared.cancelInjection = { [weak stateMachine] in
+        DaemonManager.shared.cancelInjection = { [weak self, weak stateMachine] in
+            self?.onDraftPreviewChanged?(nil)
             if let sessionID = stateMachine?.onUserInputInterrupted() {
                 stateMachine?.onSessionStopped(sessionID)
             }
         }
         DaemonManager.shared.onSessionFailure = { [weak self] message in
             guard let self else { return }
+            self.onDraftPreviewChanged?(nil)
             AppLogger.log("live_dictation_failed \(message)", level: "ERROR")
             let onFailure = self.onStartFailure
             self.onStartFailure = nil
@@ -40,6 +46,7 @@ final class LiveDictationController {
 
     func stop() {
         onStartFailure = nil
+        onDraftPreviewChanged?(nil)
         DaemonManager.shared.stopSession()
         AppLogger.log("live_dictation_stop_requested")
     }
@@ -48,7 +55,8 @@ final class LiveDictationController {
         // Called from the event tap: cancel queued/in-flight writes before main-thread IPC.
         let timestamp = Date().timeIntervalSince1970
         guard let sessionID = stateMachine.onUserInputInterrupted(at: timestamp) else { return }
-        DispatchQueue.main.async {
+        DispatchQueue.main.async { [weak self] in
+            self?.onDraftPreviewChanged?(nil)
             DaemonManager.shared.discardCurrentUtterance(sessionID: sessionID, before: timestamp)
         }
     }
@@ -57,13 +65,22 @@ final class LiveDictationController {
         switch event.type {
         case "partial":
             if let text = event.text, !text.isEmpty, let utterance = event.utterance {
-                stateMachine.onPartial(text, utterance: utterance)
+                let stageInHUD = event.translationActive ?? ConfigManager.shared.isCrossLanguageOutput
+                if stageInHUD {
+                    stateMachine.noteObservedUtterance(utterance)
+                    onDraftPreviewChanged?(text)
+                } else {
+                    onDraftPreviewChanged?(nil)
+                    stateMachine.onPartial(text, utterance: utterance)
+                }
             }
         case "final":
+            onDraftPreviewChanged?(nil)
             if let text = event.text, !text.isEmpty, let utterance = event.utterance {
                 stateMachine.onFinal(text, utterance: utterance)
             }
         case "filtered":
+            onDraftPreviewChanged?(nil)
             if let utterance = event.utterance {
                 stateMachine.onFiltered(utterance: utterance)
             }

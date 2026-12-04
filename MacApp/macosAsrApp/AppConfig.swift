@@ -149,6 +149,13 @@ enum RecognitionLanguage: String, CaseIterable {
         }
     }
 
+    var badge: String {
+        switch self {
+        case .chinese: return "ZH"
+        case .english: return "EN"
+        }
+    }
+
     init?(asrValue: String) {
         self.init(rawValue: asrValue)
     }

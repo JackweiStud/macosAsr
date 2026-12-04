@@ -46,12 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         DaemonManager.shared.onUtteranceSettled = {
+            FloatingHUDController.shared.updateDraftPreview(nil)
             if DaemonManager.shared.state == .listening {
                 FloatingHUDController.shared.update(.listening(speaking: false))
             }
         }
         DaemonManager.shared.onNoiseCalibrationEvent = { [weak self] event in
             self?.handleNoiseCalibrationEvent(event)
+        }
+        liveDictation.onDraftPreviewChanged = { text in
+            FloatingHUDController.shared.updateDraftPreview(text)
         }
         ConfigManager.shared.onLanguageConfigChanged = { [weak self] in
             self?.refreshOutputLanguageIndicators()

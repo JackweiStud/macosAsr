@@ -34,7 +34,8 @@ struct InjectionQueueSelfTest {
         testNativeEnglishStreamingAndFilteredUtterancePreserveSpacing()
         testChineseSentencesDoNotAddInterSentenceSpace()
         testUserInterruptAndSessionRestartResetInterSentenceSpace()
-        print("PASS: injection queue ordering, inter-sentence spacing, UTF-16 chunking, and send-residual regression self-test (15 cases)")
+        testHUDStagedCrossLanguageFinalsUseZeroBackspacesAndSurviveInterrupt()
+        print("PASS: injection queue ordering, inter-sentence spacing, HUD-staged zero-backspace finals, UTF-16 chunking, and send-residual regression self-test (16 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -331,6 +332,44 @@ struct InjectionQueueSelfTest {
         check(
             injector.text == "First line.Second line.Fresh session.",
             "new session should suppress leading space: \(injector.text)"
+        )
+    }
+
+    private static func testHUDStagedCrossLanguageFinalsUseZeroBackspacesAndSurviveInterrupt() {
+        let (injector, state) = fixture()
+        // u=1: cross-language partial is staged in HUD (only observed by state machine, never typed to box).
+        let u1 = utterance(1, at: 10)
+        state.noteObservedUtterance(u1)
+        state.onFinal("First translated sentence.", utterance: u1)
+        _ = state.pendingLen
+        check(injector.text == "First translated sentence.", "u1 final mismatch: \(injector.text)")
+        check(injector.operations == ["type:First translated sentence."], "u1 must not backspace: \(injector.operations)")
+
+        // u=2: user speaks, HUD shows Chinese draft, then user clicks before final -> zero Chinese left in box!
+        let u2 = utterance(2, at: 15)
+        state.noteObservedUtterance(u2)
+        _ = state.onUserInputInterrupted(at: 20)
+        // Even if a late final arrives with a jittered timestamp, observed utteranceID guard still drops it.
+        state.onFinal("Late interrupted sentence.", utterance: utterance(2, at: 21))
+        _ = state.pendingLen
+        check(injector.text == "First translated sentence.", "interrupted HUD-staged utterance leaked into box: \(injector.text)")
+
+        // u=3: new utterance after click injects cleanly with zero backspaces and no stray leading space.
+        let u3 = utterance(3, at: 25)
+        state.noteObservedUtterance(u3)
+        state.onFinal("After click.", utterance: u3)
+        // u=4: uninterrupted follow-up sentence gets automatic inter-sentence space with zero backspaces.
+        let u4 = utterance(4, at: 30)
+        state.noteObservedUtterance(u4)
+        state.onFinal("Second cleanly spaced.", utterance: u4)
+        _ = state.pendingLen
+        check(
+            injector.text == "First translated sentence.After click. Second cleanly spaced.",
+            "unexpected post-interrupt HUD-staged text: \(injector.text)"
+        )
+        check(
+            !injector.operations.contains(where: { $0.hasPrefix("backspace:") }),
+            "HUD-staged cross-language mode must perform zero backspaces: \(injector.operations)"
         )
     }
 }
