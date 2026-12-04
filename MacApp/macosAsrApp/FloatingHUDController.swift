@@ -269,7 +269,7 @@ final class FloatingHUDController {
 
     private let compactPillHeight: CGFloat = 32
     private let expandedPillHeight: CGFloat = 82
-    private let expandedPillWidth: CGFloat = 396
+    private let expandedPillWidth: CGFloat = 300
     private let shadowInsetX: CGFloat = 18
     private let shadowInsetTop: CGFloat = 12
     private let shadowInsetBottom: CGFloat = 22

@@ -159,7 +159,7 @@ enum HUDMultiScreenSelfTest {
         // 8. Dynamic Island upward expansion preserves bottom edge (never covers input box below) and collapses cleanly.
         do {
             let compactSize = CGSize(width: 188, height: 32)
-            let expandedSize = CGSize(width: 396, height: 78)
+            let expandedSize = CGSize(width: 300, height: 82)
             let anchorX: CGFloat = 700
             let bottomY: CGFloat = 526
 
@@ -171,7 +171,7 @@ enum HUDMultiScreenSelfTest {
                 screens: [primary, rightSecondary]
             )
             check(expandedOrigin.y == bottomY, "upward expansion must preserve bottom edge \(bottomY), got \(expandedOrigin.y)")
-            check(expandedOrigin.x == 502, "upward expansion should center at x=502, got \(expandedOrigin.x)")
+            check(expandedOrigin.x == 550, "upward expansion should center at x=550, got \(expandedOrigin.x)")
 
             // Near right edge: expanded card clamps inside screen, then collapsing returns to exact original anchorX.
             let edgeAnchorX: CGFloat = 1400
@@ -195,7 +195,7 @@ enum HUDMultiScreenSelfTest {
 
         // 9. Downward expansion (when pill flipped below cursor near top edge) preserves top edge.
         do {
-            let expandedSize = CGSize(width: 396, height: 78)
+            let expandedSize = CGSize(width: 300, height: 82)
             let topEdgeY: CGFloat = 1384
             let expandedOrigin = HUDMultiScreenLayout.anchoredResizedPillOrigin(
                 anchorCenterX: 2600,
