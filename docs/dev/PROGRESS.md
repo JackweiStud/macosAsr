@@ -23,6 +23,10 @@
 9. **P2 高频痛点收口（零提示词 GPU 回声恢复 + 窗口感知翻译双域）**：
    - `asr/streaming_decoder.py` & `asr/partial_engine.py`：`_PROMPT_KV_CACHE` 升为每模型 4 槽位常驻（主提示词 KV 与空提示词 KV 同时热驻显存）+ `clear_decode_state()` 保留 GPU 已编码音频特征；任一 partial / prefetch / final 命中 `prompt_echo` 时原地 `~34 ms`（`cached_blocks=1, encoded=0`）零提示词重解恢复真说话或静默滤除呼吸杂音；单句连续 2 次回声自动对该句免提示词，并将慢起句检测窗扩至 `4.5s`
    - `asr/oral_polisher.py` & `asr_daemon/session.py`：新增 `detect_translation_domain()`，按当前窗口标题自动在 `general` 与预缓存 `technical`（IDE / 终端 / 代码编辑器）译域 KV 间零开销切换，且会话内点击输入框清理脏前文时仍保留窗口译域；同步完成 `Qwen3-ASR-1.7B-8bit` 实机验证（冷启 `4.19s`、`max_partial_ms ~300–360ms`、100% 命中静音预跑、`0` 次回声报警）
+10. **跨语种草稿/终稿架构分离（灵动岛逐行平滑上滚 HUD 预览 + 零中文残留 + 翻译自愈护栏）**：
+    - `asr_daemon/session.py` + `LiveDictationController.swift` + `InjectionStateMachine.swift`：`partial` 事件附带 `translation_active` 权威标记；跨语种听写时源语言流式草稿完全绕过目标输入框、仅通过 `noteObservedUtterance` 跟踪 ID 防中断错乱，`onFinal` 纯前向零退格注入译文与句间空格，根治 Electron 退格丢键与中途点击残留半截中文
+    - `FloatingHUDController.swift`：新增 `HUDRollingDraftLayout` 与 `anchoredResizedPillOrigin`；跨语种开口说话时从 `188×32pt` 小胶囊锚定底边向上展开为固定 `396×82pt` 黑曜石灵动岛（顶部声波 + `ZH → EN` 角标 + 细分隔线 + 底部 `draftClipView` 2 行固定 `19pt` 行高视窗；前两行静止不动，换行至第 3 行及以上时以 `0.18s easeOut` 逐行平滑上推，零水平字符抖动，停嘴自动收拢回原胶囊）
+    - `asr/oral_polisher.py`：英文/法文译文零容忍残留汉字（`cjk == 0`）、拆分 `_TRANSLATION_META_PREFIXES` 消除「当然/好的/抱歉」自然起句误杀、以结构性技术标识 + 核心品牌 + 用户 `customHotwords` 精准界定保护词，并在首次校验失败时自动执行 1 次聚焦纠偏重试自愈（163/163 Python 单测 + 16/16 注入自测 + 10/10 HUD 自测 + M4 实机 10/10 全部通过）
 
 ## Next actions（后续候选）
 
@@ -60,6 +64,7 @@
 | Tier 1 + Tier 2 全链路提速 | ✅ | Copy-Speculative 顺稿 + 三层 ASR KV（单次前向 8s 冻结）+ 静音期推测预跑（`final_ms ≈ 0.1ms`）+ 并行校准/单次预热（冷启 `~3.6s`）+ `0.65s` 甜点与闭合「的。」断句 + `0.45s` 有效人声首帧防回声 + 原子 AX / 分块 CGEvent 注入 |
 | 实时跨语种听写翻译（中/英/法输出） | ✅ | Settings 与菜单栏热切 `Output Language`（`Chinese` / `English` / `French`）；复用 `Qwen3-1.7B-4bit` 分语种 Prefix KV + 静音期预跑（实测 14/14 零误杀、`final_ms=0.0–0.1ms`）+ 精准术语守卫 + 源语言前文隔离 + 连续外文句间自动补空格 + 设置窗退出防误清热词守卫 + 菜单栏/HUD 语种角标 |
 | P2 回声零提示词恢复 + 窗口双域翻译 | ✅ | 4 槽位 `_PROMPT_KV_CACHE` + `clear_decode_state()` + `~34ms` 零提示词 GPU 回声原地恢复与单句连错降级；基于窗口标题的 `general` / `technical` 双域预缓存翻译 KV（跨点击保留窗口译域）；`Qwen3-ASR-1.7B-8bit` 实机验证 0 回声、100% 预跑命中 |
+| 跨语种灵动岛逐行滚动预览 + 翻译自愈护栏 | ✅ | 跨语种草稿仅在 `396×82pt` 灵动岛 HUD 2 行逐行平滑上滚预览（锚定底边向上展开、满 3 行 `0.18s` 上推、目标输入框 0 中文写入/0 退格）；译文 `cjk==0` 严检 + 自然起句不误杀 + 热词驱动术语保护 + 失败 1 次纠偏重试自愈 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
 
@@ -121,5 +126,6 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 2026-12-02 | Tier 1 + Tier 2 全链路提速与收口：Copy-Speculative 顺稿、三层 ASR KV（单次前向 8s 冻结）、静音期推测预跑（`final_ms ≈ 0.1ms`）、并行校准与单次预热（冷启 `6.9s → 3.5–3.7s`）、`0.65s` 甜点与闭合「的。」结构断句、`0.45s` 有效人声首帧防回声、原子 AX / 分块 CGEvent 注入 |
 | 2026-12-02 | 实时跨语种听写翻译（`Output Language`：中/英/法）与体验加固：分语种 Prefix KV + 静音窗预跑（实测 14/14 `speculative_hit=True`、`final_ms=0.0–0.1ms`）、小数字数词与借词词形守卫优化（M4 31/31）、连续英文/法文句间自动补空格（代际守卫零竞态）、修复菜单栏切语言后退出误清自定义热词 Bug、同步中英文 README |
 | 2026-12-02 | P2 回声根治与译域自适应：4 槽位 `_PROMPT_KV_CACHE` + 原地 `~34ms` 零提示词 GPU 回声恢复与单句降级（实机 12/12 零回声报警）、窗口感知 `general`/`technical` 双域预缓存翻译（点击清理前文后仍保留窗口译域）、完成 `Qwen3-ASR-1.7B-8bit` 实机验证并同步 README / PROGRESS |
+| 2026-12-03 | 彻底根治跨语种输入框中英混杂：源语言草稿与目标框物理分离（移入 `396×82pt` 灵动岛 HUD 2 行逐行平滑上滚视窗，零水平字符抖动、目标框 0 中文写入/0 退格）、`cjk==0` 零汉字泄漏严检、修复 `meta_prefix` 与普通首字母大写词误杀、热词驱动术语保护与失败 1 次纠偏重试自愈 |
 
 Agent 交接归档见 [`archive/AGENT_HANDOFF.md`](./archive/AGENT_HANDOFF.md)。

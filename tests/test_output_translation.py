@@ -460,7 +460,7 @@ class SwiftOutputLanguageGuardrails(unittest.TestCase):
 
         hud = (root / "MacApp/macosAsrApp/FloatingHUDController.swift").read_text()
         self.assertIn("Translating…", hud)
-        self.assertIn("HUDDraftPreviewFormatter", hud)
+        self.assertIn("HUDRollingDraftLayout", hud)
         self.assertIn("anchoredResizedPillOrigin", hud)
         self.assertIn("func updateDraftPreview(", hud)
         self.assertIn("draftPreviewLabel.lineBreakMode = .byWordWrapping", hud)

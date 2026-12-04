@@ -11,53 +11,43 @@ enum HUDGrowthDirection: Equatable {
     case downward
 }
 
-struct HUDDraftPreviewFormatted: Equatable {
-    let text: String
-    let truncatedHead: Bool
-    let fadedPrefixCount: Int
+struct HUDRollingDraftGeometry: Equatable {
+    let labelFrame: CGRect
+    let animationStartY: CGFloat?
 }
 
-/// Tail-focused live draft preview formatter so long dictated sentences always keep the
-/// latest spoken words visible inside the 2-line expanded HUD without horizontal jitter.
-enum HUDDraftPreviewFormatter {
-    static func format(_ raw: String, maxVisualUnits: Double = 46.0) -> HUDDraftPreviewFormatted {
-        let normalized = raw
+/// Line-by-line vertical rolling viewport geometry (teleprompter / Live Captions style).
+/// Keeps lines 1–2 stationary while speaking, then slides smoothly upward by one line height
+/// whenever wrapped text grows onto line 3, 4, ... with zero horizontal character crawling.
+enum HUDRollingDraftLayout {
+    static let lineHeight: CGFloat = 19.0
+    static let visibleLines: Int = 2
+    static let viewportHeight: CGFloat = lineHeight * CGFloat(visibleLines)
+
+    static func normalize(_ raw: String) -> String {
+        raw
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
             .joined(separator: " ")
-        guard !normalized.isEmpty else {
-            return HUDDraftPreviewFormatted(text: "", truncatedHead: false, fadedPrefixCount: 0)
-        }
-
-        let chars = Array(normalized)
-        var totalUnits = 0.0
-        for ch in chars {
-            totalUnits += visualWeight(of: ch)
-        }
-        if totalUnits <= maxVisualUnits {
-            return HUDDraftPreviewFormatted(text: normalized, truncatedHead: false, fadedPrefixCount: 0)
-        }
-
-        let budget = max(4.0, maxVisualUnits - 1.0)
-        var kept: [Character] = []
-        var used = 0.0
-        for ch in chars.reversed() {
-            let w = visualWeight(of: ch)
-            if used + w > budget && !kept.isEmpty {
-                break
-            }
-            kept.append(ch)
-            used += w
-        }
-        let tail = String(kept.reversed()).trimmingCharacters(in: .whitespaces)
-        let display = "…" + tail
-        let fadedCount = min(display.count, 7)
-        return HUDDraftPreviewFormatted(text: display, truncatedHead: true, fadedPrefixCount: fadedCount)
     }
 
-    private static func visualWeight(of ch: Character) -> Double {
-        guard let scalar = ch.unicodeScalars.first else { return 0.56 }
-        return scalar.value >= 0x2E80 ? 1.0 : 0.56
+    static func geometry(
+        contentHeight: CGFloat,
+        previousContentHeight: CGFloat,
+        viewportWidth: CGFloat,
+        viewportHeight: CGFloat = HUDRollingDraftLayout.viewportHeight
+    ) -> HUDRollingDraftGeometry {
+        let clampedHeight = max(0, ceil(contentHeight))
+        let targetY = max(0, viewportHeight - clampedHeight)
+        let frame = CGRect(x: 0, y: targetY, width: viewportWidth, height: clampedHeight)
+        let startY: CGFloat?
+        if clampedHeight > viewportHeight && previousContentHeight > 0 && clampedHeight > previousContentHeight {
+            let delta = clampedHeight - max(viewportHeight, previousContentHeight)
+            startY = delta > 0.5 ? -delta : nil
+        } else {
+            startY = nil
+        }
+        return HUDRollingDraftGeometry(labelFrame: frame, animationStartY: startY)
     }
 }
 
@@ -255,10 +245,12 @@ final class FloatingHUDController {
     private let routeBadgeView = NSView()
     private let routeBadgeLabel = NSTextField(labelWithString: "")
     private let dividerLayer = CALayer()
+    private let draftClipView = NSView()
     private let draftPreviewLabel = NSTextField(wrappingLabelWithString: "")
 
     private var presentation: Presentation = .hidden
     private var draftPreviewText: String?
+    private var lastDraftContentHeight: CGFloat = 0
     private var animationTimer: Timer?
     private var autoHideWorkItem: DispatchWorkItem?
     private var targetLevel: CGFloat = 0
@@ -381,9 +373,14 @@ final class FloatingHUDController {
         dividerLayer.isHidden = true
         effectView.layer?.addSublayer(dividerLayer)
 
+        draftClipView.wantsLayer = true
+        draftClipView.layer?.masksToBounds = true
+        draftClipView.isHidden = true
+
+        draftPreviewLabel.wantsLayer = true
         draftPreviewLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
         draftPreviewLabel.textColor = NSColor.white.withAlphaComponent(0.95)
-        draftPreviewLabel.maximumNumberOfLines = 2
+        draftPreviewLabel.maximumNumberOfLines = 0
         draftPreviewLabel.lineBreakMode = .byWordWrapping
         draftPreviewLabel.usesSingleLineMode = false
         draftPreviewLabel.cell?.wraps = true
@@ -392,7 +389,7 @@ final class FloatingHUDController {
         draftPreviewLabel.isSelectable = false
         draftPreviewLabel.drawsBackground = false
         draftPreviewLabel.isBezeled = false
-        draftPreviewLabel.isHidden = true
+        draftClipView.addSubview(draftPreviewLabel)
 
         pillContainer.addSubview(effectView)
         pillContainer.addSubview(gripView)
@@ -401,7 +398,7 @@ final class FloatingHUDController {
         pillContainer.addSubview(progressView)
         pillContainer.addSubview(label)
         pillContainer.addSubview(routeBadgeView)
-        pillContainer.addSubview(draftPreviewLabel)
+        pillContainer.addSubview(draftClipView)
 
         rootView.pillContainer = pillContainer
         rootView.addSubview(pillContainer)
@@ -450,6 +447,7 @@ final class FloatingHUDController {
         precondition(Thread.isMainThread)
         if !ConfigManager.shared.isCrossLanguageOutput {
             draftPreviewText = nil
+            lastDraftContentHeight = 0
         }
         guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
         render(presentation)
@@ -460,10 +458,13 @@ final class FloatingHUDController {
         precondition(Thread.isMainThread)
         let normalized: String? = {
             guard let text else { return nil }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : trimmed
+            let cleaned = HUDRollingDraftLayout.normalize(text)
+            return cleaned.isEmpty ? nil : cleaned
         }()
         guard draftPreviewText != normalized else { return }
+        if normalized == nil {
+            lastDraftContentHeight = 0
+        }
         draftPreviewText = normalized
         guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
         render(presentation)
@@ -522,16 +523,16 @@ final class FloatingHUDController {
             break
         default:
             draftPreviewText = nil
+            lastDraftContentHeight = 0
         }
 
-        let formattedDraft: HUDDraftPreviewFormatted? = {
+        let activeDraftText: String? = {
             guard ConfigManager.shared.isCrossLanguageOutput,
                   let raw = draftPreviewText, !raw.isEmpty
             else { return nil }
-            let formatted = HUDDraftPreviewFormatter.format(raw)
-            return formatted.text.isEmpty ? nil : formatted
+            return raw
         }()
-        let expanded = (formattedDraft != nil) && (state == .polishing || {
+        let expanded = (activeDraftText != nil) && (state == .polishing || {
             if case .listening = state { return true }
             return false
         }())
@@ -631,11 +632,11 @@ final class FloatingHUDController {
         meterView.isHidden = !showMeter
         progressView.isHidden = !showProgress
 
-        if let formattedDraft, expanded {
+        if let activeDraftText, expanded {
             let routeText = ConfigManager.shared.languageRouteBadge ?? "→ EN"
             routeBadgeLabel.stringValue = routeText
             routeBadgeLabel.sizeToFit()
-            draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(formattedDraft)
+            draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(activeDraftText)
         }
 
         layoutCapsule(
@@ -653,27 +654,19 @@ final class FloatingHUDController {
         }
     }
 
-    private func buildPreviewAttributedString(_ formatted: HUDDraftPreviewFormatted) -> NSAttributedString {
+    private func buildPreviewAttributedString(_ text: String) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 2.5
+        paragraph.minimumLineHeight = HUDRollingDraftLayout.lineHeight
+        paragraph.maximumLineHeight = HUDRollingDraftLayout.lineHeight
         paragraph.lineBreakMode = .byWordWrapping
-        let attr = NSMutableAttributedString(
-            string: formatted.text,
+        return NSAttributedString(
+            string: text,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.95),
                 .paragraphStyle: paragraph,
             ]
         )
-        if formatted.truncatedHead, formatted.fadedPrefixCount > 0 {
-            let fadeEnd = formatted.text.index(
-                formatted.text.startIndex,
-                offsetBy: min(formatted.fadedPrefixCount, formatted.text.count)
-            )
-            let fadeRange = NSRange(formatted.text.startIndex ..< fadeEnd, in: formatted.text)
-            attr.addAttribute(.foregroundColor, value: NSColor.white.withAlphaComponent(0.48), range: fadeRange)
-        }
-        return attr
     }
 
     private func layoutCapsule(
@@ -800,17 +793,42 @@ final class FloatingHUDController {
             )
 
             let previewWidth = pillWidth - paddingLeft - paddingRight - 2
-            draftPreviewLabel.isHidden = false
-            draftPreviewLabel.preferredMaxLayoutWidth = previewWidth
-            draftPreviewLabel.frame = NSRect(
+            let viewportHeight = HUDRollingDraftLayout.viewportHeight
+            draftClipView.isHidden = false
+            draftClipView.frame = NSRect(
                 x: paddingLeft + 1,
                 y: 8,
                 width: previewWidth,
-                height: 38
+                height: viewportHeight
             )
+            draftPreviewLabel.preferredMaxLayoutWidth = previewWidth
+            let measuredHeight = draftPreviewLabel.cell?.cellSize(
+                forBounds: NSRect(x: 0, y: 0, width: previewWidth, height: 10000)
+            ).height ?? HUDRollingDraftLayout.lineHeight
+            let geom = HUDRollingDraftLayout.geometry(
+                contentHeight: measuredHeight,
+                previousContentHeight: lastDraftContentHeight,
+                viewportWidth: previewWidth,
+                viewportHeight: viewportHeight
+            )
+            lastDraftContentHeight = geom.labelFrame.height
+
+            if let startY = geom.animationStartY {
+                var startFrame = geom.labelFrame
+                startFrame.origin.y = startY
+                draftPreviewLabel.frame = startFrame
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.18
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    draftPreviewLabel.animator().frame = geom.labelFrame
+                }
+            } else {
+                draftPreviewLabel.frame = geom.labelFrame
+            }
         } else {
             routeBadgeView.isHidden = true
-            draftPreviewLabel.isHidden = true
+            draftClipView.isHidden = true
+            lastDraftContentHeight = 0
             let availableTextWidth = max(40, pillWidth - x - paddingRight - (showProgress ? progressWidth + 10 : 0))
             label.frame = NSRect(
                 x: x,
@@ -1027,6 +1045,7 @@ final class FloatingHUDController {
         targetLevel = 0
         smoothedLevel = 0
         draftPreviewText = nil
+        lastDraftContentHeight = 0
         sessionAnchorCenterX = nil
         sessionAnchorEdgeY = nil
         sessionGrowthDirection = .upward
@@ -1053,6 +1072,7 @@ final class FloatingHUDController {
         targetLevel = 0
         smoothedLevel = 0
         draftPreviewText = nil
+        lastDraftContentHeight = 0
         sessionAnchorCenterX = nil
         sessionAnchorEdgeY = nil
         sessionGrowthDirection = .upward

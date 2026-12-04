@@ -207,19 +207,36 @@ enum HUDMultiScreenSelfTest {
             check(expandedOrigin.y + expandedSize.height == topEdgeY, "downward expansion must preserve top edge \(topEdgeY), got \(expandedOrigin.y + expandedSize.height)")
         }
 
-        // 10. Draft preview formatter normalizes whitespace and head-truncates long text to keep latest words visible.
+        // 10. Line-by-line vertical rolling viewport geometry (stationary lines 1-2, smooth 1-line slide on line 3+).
         do {
-            let short = HUDDraftPreviewFormatter.format("  正在测试  实时翻译\n效果 ")
-            check(short.text == "正在测试 实时翻译 效果" && !short.truncatedHead, "short draft unexpected: \(short)")
+            let normalized = HUDRollingDraftLayout.normalize("  正在测试  实时翻译\n效果 ")
+            check(normalized == "正在测试 实时翻译 效果", "normalize unexpected: \(normalized)")
 
-            let longZh = "昨天开启中文翻译成英文以后，偶尔会出现输入框里面一部分是中文一部分是英文的现象，现在我们把它放进悬浮灵动岛预览彻底根治这个问题。"
-            let formatted = HUDDraftPreviewFormatter.format(longZh, maxVisualUnits: 46.0)
-            check(formatted.truncatedHead, "long CJK draft should head-truncate")
-            check(formatted.text.hasPrefix("…"), "head-truncated draft must start with ellipsis: \(formatted.text)")
-            check(formatted.text.hasSuffix("彻底根治这个问题。"), "head-truncated draft must preserve latest spoken tail: \(formatted.text)")
-            check(formatted.fadedPrefixCount > 0, "head-truncated draft should fade leading prefix")
+            let w: CGFloat = 370
+            let vh = HUDRollingDraftLayout.viewportHeight // 38 (2 lines x 19pt)
+            let lh = HUDRollingDraftLayout.lineHeight     // 19
+
+            // Line 1: pinned at top (y = 19), no scroll animation.
+            let g1 = HUDRollingDraftLayout.geometry(contentHeight: lh, previousContentHeight: 0, viewportWidth: w, viewportHeight: vh)
+            check(g1.labelFrame == CGRect(x: 0, y: lh, width: w, height: lh) && g1.animationStartY == nil, "line 1 geometry unexpected: \(g1)")
+
+            // Line 2: fills viewport (y = 0); line 1 stays at y=19..38 with zero movement, no scroll animation.
+            let g2 = HUDRollingDraftLayout.geometry(contentHeight: lh * 2, previousContentHeight: lh, viewportWidth: w, viewportHeight: vh)
+            check(g2.labelFrame == CGRect(x: 0, y: 0, width: w, height: lh * 2) && g2.animationStartY == nil, "line 2 geometry unexpected: \(g2)")
+
+            // Line 3: triggers smooth 1-line upward slide (starts at y = -19 -> animates to y = 0).
+            let g3 = HUDRollingDraftLayout.geometry(contentHeight: lh * 3, previousContentHeight: lh * 2, viewportWidth: w, viewportHeight: vh)
+            check(g3.labelFrame == CGRect(x: 0, y: 0, width: w, height: lh * 3) && g3.animationStartY == -lh, "line 3 slide unexpected: \(g3)")
+
+            // Still typing on Line 3: stationary (no redundant animation).
+            let g3Stay = HUDRollingDraftLayout.geometry(contentHeight: lh * 3, previousContentHeight: lh * 3, viewportWidth: w, viewportHeight: vh)
+            check(g3Stay.labelFrame == CGRect(x: 0, y: 0, width: w, height: lh * 3) && g3Stay.animationStartY == nil, "staying on line 3 should not re-animate: \(g3Stay)")
+
+            // Line 4: triggers another smooth 1-line upward slide (-19 -> 0).
+            let g4 = HUDRollingDraftLayout.geometry(contentHeight: lh * 4, previousContentHeight: lh * 3, viewportWidth: w, viewportHeight: vh)
+            check(g4.labelFrame == CGRect(x: 0, y: 0, width: w, height: lh * 4) && g4.animationStartY == -lh, "line 4 slide unexpected: \(g4)")
         }
 
-        print("PASS: multi-display HUD mouse-anchor, Dynamic Island expansion, and cross-display drag self-test (10 cases)")
+        print("PASS: multi-display HUD mouse-anchor, Dynamic Island line-by-line roll, and cross-display drag self-test (10 cases)")
     }
 }
