@@ -26,7 +26,7 @@
 10. **跨语种草稿/终稿架构分离（灵动岛逐行平滑上滚 HUD 预览 + 零中文残留 + 翻译自愈护栏）**：
     - `asr_daemon/session.py` + `LiveDictationController.swift` + `InjectionStateMachine.swift`：`partial` 事件附带 `translation_active` 权威标记；跨语种听写时源语言流式草稿完全绕过目标输入框、仅通过 `noteObservedUtterance` 跟踪 ID 防中断错乱，`onFinal` 纯前向零退格注入译文与句间空格，根治 Electron 退格丢键与中途点击残留半截中文
     - `FloatingHUDController.swift`：新增 `HUDRollingDraftLayout` 与 `anchoredResizedPillOrigin`；跨语种开口说话时从 `188×32pt` 小胶囊锚定底边向上展开为固定 `300×82pt` 黑曜石灵动岛（顶部声波 + `ZH → EN` 角标 + 细分隔线 + 底部 `draftClipView` 2 行固定 `19pt` 行高视窗；前两行静止不动，换行至第 3 行及以上时以 `0.18s easeOut` 逐行平滑上推，零水平字符抖动，停嘴自动收拢回原胶囊）
-    - `asr/oral_polisher.py`：英文/法文译文零容忍残留汉字（`cjk == 0`）、拆分 `_TRANSLATION_META_PREFIXES` 消除「当然/好的/抱歉」自然起句误杀、以结构性技术标识 + 核心品牌 + 用户 `customHotwords` 精准界定保护词，并在首次校验失败时自动执行 1 次聚焦纠偏重试自愈（163/163 Python 单测 + 16/16 注入自测 + 10/10 HUD 自测 + M4 实机 10/10 全部通过）
+    - `asr/oral_polisher.py` & `asr/partial_engine.py`：英文/法文译文零容忍残留汉字（`cjk == 0`）、拆分 `_TRANSLATION_META_PREFIXES` 消除「当然/好的/抱歉」自然起句误杀、以结构性技术标识 + 核心品牌 + 用户 `customHotwords` 精准界定保护词；中/英/法翻译提示词升级 `<text>...</text>` 数据隔离与多句长段/第二人称提问 few-shot，严格按序逐句直译、杜绝小模型代答提问或长段擅自汇总，并新增 `answered_question` 与 20+ 汉字防压缩下限护栏、一次携带失败原因的自愈纠偏重试、`max_tokens` 上限升至 `768` 以及无文本泄露的 `raw_len` 指标（164/164 Python 单测 + 16/16 注入自测 + 10/10 HUD 自测 + M4 实机 14/14 长段/提问回归及 26s–29s 真实口述全部一次通过）
 
 ## Next actions（后续候选）
 
@@ -64,7 +64,7 @@
 | Tier 1 + Tier 2 全链路提速 | ✅ | Copy-Speculative 顺稿 + 三层 ASR KV（单次前向 8s 冻结）+ 静音期推测预跑（`final_ms ≈ 0.1ms`）+ 并行校准/单次预热（冷启 `~3.6s`）+ `0.65s` 甜点与闭合「的。」断句 + `0.45s` 有效人声首帧防回声 + 原子 AX / 分块 CGEvent 注入 |
 | 实时跨语种听写翻译（中/英/法输出） | ✅ | Settings 与菜单栏热切 `Output Language`（`Chinese` / `English` / `French`）；复用 `Qwen3-1.7B-4bit` 分语种 Prefix KV + 静音期预跑（实测 14/14 零误杀、`final_ms=0.0–0.1ms`）+ 精准术语守卫 + 源语言前文隔离 + 连续外文句间自动补空格 + 设置窗退出防误清热词守卫 + 菜单栏/HUD 语种角标 |
 | P2 回声零提示词恢复 + 窗口双域翻译 | ✅ | 4 槽位 `_PROMPT_KV_CACHE` + `clear_decode_state()` + `~34ms` 零提示词 GPU 回声原地恢复与单句连错降级；基于窗口标题的 `general` / `technical` 双域预缓存翻译 KV（跨点击保留窗口译域）；`Qwen3-ASR-1.7B-8bit` 实机验证 0 回声、100% 预跑命中 |
-| 跨语种灵动岛逐行滚动预览 + 翻译自愈护栏 | ✅ | 跨语种草稿仅在 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚预览（锚定底边向上展开、满 3 行 `0.18s` 上推、目标输入框 0 中文写入/0 退格）；译文 `cjk==0` 严检 + 自然起句不误杀 + 热词驱动术语保护 + 失败 1 次纠偏重试自愈 |
+| 跨语种灵动岛逐行滚动预览 + 忠实逐句翻译护栏 | ✅ | 跨语种草稿仅在 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚预览（锚定底边向上展开、满 3 行 `0.18s` 上推、目标输入框 0 中文写入/0 退格）；`<text>...</text>` 输入隔离严禁汇总与助手代答 + 译文 `cjk==0` / `answered_question` / 长句防压缩严检 + 自然起句不误杀 + 热词驱动术语保护 + 失败 1 次聚焦重试自愈 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
 
