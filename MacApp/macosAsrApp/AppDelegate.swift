@@ -12,6 +12,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var outputLanguageMenuItems: [NSMenuItem] = []
     private var preDictationApp: NSRunningApplication?
     private let hotkeyMonitor = GlobalHotkeyMonitor()
+    /// 1B 可选能力：听写期间临时静音系统外放，结束/异常/退出时精准恢复。
+    private let audioMuter = SystemAudioMuter()
     private var didWarnInputMonitoring = false
     private var lastThresholdSummary: String?
 
@@ -60,12 +62,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ConfigManager.shared.onLanguageConfigChanged = { [weak self] in
             self?.refreshOutputLanguageIndicators()
         }
+        ConfigManager.shared.onMuteOutputConfigChanged = { [weak self] _ in
+            self?.syncSystemAudioMute(for: DaemonManager.shared.state)
+        }
 
         // 启动后立即 warm daemon（不再等用户点 Start）
         DaemonManager.shared.warmUp()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // 无论何时 ⌘Q 退出，优先还原由本 App 接管的系统静音状态，防止遗留静音。
+        audioMuter.restoreIfNeeded()
         hotkeyMonitor.stop()
         NotificationCenter.default.removeObserver(self)
         DaemonManager.shared.shutdown()
@@ -205,7 +212,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.contentTintColor = nil
     }
 
+    private func syncSystemAudioMute(for state: DaemonState) {
+        // .starting / .listening / .stopping 均视为听写周期内，避免开麦瞬间串音或快速重启间出现短暂爆音；
+        // 进入 .ready / .idle / .loading / .error 立即恢复用户原有静音状态。
+        let dictationActive: Bool
+        switch state {
+        case .starting, .listening, .stopping:
+            dictationActive = true
+        case .idle, .loading, .ready, .error:
+            dictationActive = false
+        }
+        audioMuter.sync(
+            dictationActive: dictationActive,
+            featureEnabled: ConfigManager.shared.muteOutputWhileDictating
+        )
+    }
+
     private func applyDaemonState(_ state: DaemonState, updateHUD: Bool = true) {
+        syncSystemAudioMute(for: state)
         guard let button = statusItem?.button else { return }
         resetStatusBarButtonStyle()
 

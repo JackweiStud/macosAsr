@@ -38,10 +38,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         target: nil,
         action: nil
     )
+    private let muteOutputCheckbox = NSButton(
+        checkboxWithTitle: "Mute system audio output while dictating (optional)",
+        target: nil,
+        action: nil
+    )
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 706),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 766),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -237,6 +242,18 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         hudHint.textColor = .secondaryLabelColor
         hudHint.translatesAutoresizingMaskIntoConstraints = false
 
+        // 1B 可选开关：听写期间通过 CoreAudio 临时静音系统外放，结束自动恢复原静音状态。
+        muteOutputCheckbox.target = self
+        muteOutputCheckbox.action = #selector(muteOutputToggled(_:))
+        muteOutputCheckbox.translatesAutoresizingMaskIntoConstraints = false
+
+        let muteOutputHint = NSTextField(
+            wrappingLabelWithString: "Off by default. Automatically mutes Mac audio output while dictating to prevent speaker bleed, then restores your exact previous mute state when dictation ends (skips if already muted or unsupported)."
+        )
+        muteOutputHint.font = NSFont.systemFont(ofSize: 11)
+        muteOutputHint.textColor = .secondaryLabelColor
+        muteOutputHint.translatesAutoresizingMaskIntoConstraints = false
+
         for view in [
             label, languagePopUp, outputLangLabel, outputLanguagePopUp, outputLangHint,
             advancedTitle, modelLabel, asrModelPopUp,
@@ -244,6 +261,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             contextTitle, hotwordsLabel, scrollView, applyHotwordsButton,
             resetHotwordsButton, hotwordsStatusLabel, oralPolishLabel, oralPolishPopUp,
             oralPolishHint, screenContextCheckbox, screenContextHint, hudCheckbox, hudHint,
+            muteOutputCheckbox, muteOutputHint,
         ] {
             contentView.addSubview(view)
         }
@@ -347,6 +365,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             hudHint.topAnchor.constraint(equalTo: hudCheckbox.bottomAnchor, constant: 4),
             hudHint.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 42),
             hudHint.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+
+            muteOutputCheckbox.topAnchor.constraint(equalTo: hudHint.bottomAnchor, constant: 12),
+            muteOutputCheckbox.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+
+            muteOutputHint.topAnchor.constraint(equalTo: muteOutputCheckbox.bottomAnchor, constant: 4),
+            muteOutputHint.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 42),
+            muteOutputHint.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
         ])
     }
 
@@ -377,6 +402,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         )
         screenContextCheckbox.state = ConfigManager.shared.screenContextEnabled ? .on : .off
         hudCheckbox.state = ConfigManager.shared.hudEnabled ? .on : .off
+        muteOutputCheckbox.state = ConfigManager.shared.muteOutputWhileDictating ? .on : .off
     }
 
     @objc private func languageChanged(_ sender: NSPopUpButton) {
@@ -457,6 +483,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         do {
             try ConfigManager.shared.saveHudEnabled(enabled)
             FloatingHUDController.shared.setEnabled(enabled)
+        } catch {
+            AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
+            reloadFromConfig()
+        }
+    }
+
+    @objc private func muteOutputToggled(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        do {
+            try ConfigManager.shared.saveMuteOutputWhileDictating(enabled)
         } catch {
             AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
             reloadFromConfig()

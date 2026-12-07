@@ -72,6 +72,25 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
     if vad_end_env:
         config.vad_end_silence_seconds = float(vad_end_env)
 
+    # 1B：允许开发者通过环境变量切换 VAD 后端或微调 Silero 迟滞阈值 / 本地权重路径。
+    vad_backend_env = environ.get("MACOSASR_VAD_BACKEND")
+    if vad_backend_env:
+        normalized_backend = vad_backend_env.strip().lower()
+        if normalized_backend in {"silero", "rms", "auto"}:
+            config.vad_backend = normalized_backend
+
+    vad_speech_thr_env = environ.get("MACOSASR_VAD_SPEECH_THRESHOLD")
+    if vad_speech_thr_env:
+        config.vad_speech_threshold = max(0.05, min(0.95, float(vad_speech_thr_env)))
+
+    vad_release_thr_env = environ.get("MACOSASR_VAD_RELEASE_THRESHOLD")
+    if vad_release_thr_env:
+        config.vad_release_threshold = max(0.01, min(0.95, float(vad_release_thr_env)))
+
+    vad_silero_model_env = environ.get("MACOSASR_VAD_SILERO_MODEL")
+    if vad_silero_model_env:
+        config.vad_silero_model_path = vad_silero_model_env.strip()
+
     vad_soft_max_env = environ.get("MACOSASR_VAD_SOFT_MAX_UTTERANCE")
     if vad_soft_max_env:
         config.vad_soft_max_utterance_seconds = max(0.0, float(vad_soft_max_env))

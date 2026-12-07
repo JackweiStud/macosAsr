@@ -25,6 +25,12 @@ class SourceGuardrailTests(unittest.TestCase):
         self.assertIn("proc.terminate()", shutdown)
         self.assertIn("SIGKILL", shutdown)
 
+    def test_app_terminate_restores_system_audio_mute_override(self) -> None:
+        source = (ROOT / "MacApp/macosAsrApp/AppDelegate.swift").read_text()
+        terminate = source.split("func applicationWillTerminate", 1)[1].split("func appDidBecomeActive", 1)[0]
+
+        self.assertIn("audioMuter.restoreIfNeeded()", terminate)
+
 
 if __name__ == "__main__":
     unittest.main()

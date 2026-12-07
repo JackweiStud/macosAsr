@@ -15,11 +15,13 @@ swiftc -O -whole-module-optimization \
   -framework Cocoa \
   -framework ApplicationServices \
   -framework Carbon \
+  -framework CoreAudio \
   -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PLIST" \
   "$SRC/main.swift" \
   "$SRC/AppConfig.swift" \
   "$SRC/ConfigManager.swift" \
   "$SRC/ScreenContextReader.swift" \
+  "$SRC/SystemAudioMuter.swift" \
   "$SRC/FloatingHUDController.swift" \
   "$SRC/SettingsWindowController.swift" \
   "$SRC/AppLogger.swift" \

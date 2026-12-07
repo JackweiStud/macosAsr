@@ -274,6 +274,8 @@ class SessionController(EventCallback):
             "output_language": self._config.effective_output_language(),
             "noise_floor": round(float(getattr(self._engine, "noise_floor", 0.0)), 5),
             "vad_threshold": round(float(getattr(self._engine, "active_threshold", 0.0)), 5),
+            # 1B：透出当前生效的 VAD 后端（"silero" | "rms"），方便诊断确认神经网络 VAD 是否命中。
+            "vad_backend": str(getattr(self._engine, "vad_backend", "rms")),
         }
 
     def _normalize_session_context(self, session_context: str | None) -> str:

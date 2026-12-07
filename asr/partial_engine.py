@@ -31,6 +31,7 @@ from asr.endpointing import EndpointDecision, compute_end_silence_threshold
 from asr.oral_polisher import OralPolisher, PolishResult, detect_translation_domain
 from asr.streaming_decoder import Qwen3StreamingSession, supports_native_streaming
 from asr.transcript import RollingTranscript
+from asr.vad import RmsSpeechDetector, SpeechActivityDetector, create_speech_detector
 
 try:
     import sounddevice as sd
@@ -150,6 +151,9 @@ class PartialEngine:
         self._voiced_run_started_at: float | None = None
         self._active_threshold = 0.0
         self._measured_noise_floor = 0.0
+        # 1B：构造期默认挂接无状态 RMS 检测器（保持既有单元测试在不跑 _worker_loop 时 100% 兼容）；
+        # 真实守护进程启动时在 _worker_loop 内初始化 Silero ONNX 神经网络 VAD（不可用自动降级 RMS）。
+        self._vad: SpeechActivityDetector = RmsSpeechDetector()
         self._calibrated = False
         self._model_loaded = False
         self._warmed_up = False
@@ -192,6 +196,11 @@ class PartialEngine:
     @property
     def noise_floor(self) -> float:
         return self._measured_noise_floor
+
+    @property
+    def vad_backend(self) -> str:
+        """当前实际生效的 VAD 后端名称（"silero" 或 "rms"）。"""
+        return self._vad.backend_name
 
     @property
     def recalibrating(self) -> bool:
@@ -417,6 +426,8 @@ class PartialEngine:
             self._voiced_run_seconds = 0.0
             self._voiced_run_started_at = None
             self._pending_audio_blocks.clear()
+            # 1B：清空音频态时同步复位 VAD（清零 Silero LSTM 隐状态与未满帧缓冲），防止跨会话串扰。
+            self._vad.reset()
         if old_utterance is not None and old_utterance.streaming_session is not None:
             old_utterance.streaming_session.reset()
         while True:
@@ -463,6 +474,9 @@ class PartialEngine:
                 except TypeError:
                     self._polisher.preload_if_cached(cfg.oral_polish_model)
             self._model_loaded = True
+            # 1B：在 worker 线程初始化 Silero ONNX 神经网络 VAD（纯 CPU 推理，~27ms 加载；
+            # 缺失依赖/离线无缓存/显式配置 RMS 时自动降级，绝不中断守护进程启动）。
+            self._vad = create_speech_detector(cfg)
             self._set_load_status("calibrating")
             self._calibrate_noise(cfg)
             self._set_load_status("ready")
@@ -572,6 +586,8 @@ class PartialEngine:
             # These frames precede audio still in the queue. Replaying them lets
             # the next sentence start immediately, even during an in-flight ASR.
             self._pending_audio_blocks.extendleft(reversed(replay))
+            # 1B：用户输入打断并丢弃未定稿语音后，复位 Silero 隐状态，避免旧句上下文污染回放帧。
+            self._vad.reset()
         logger.debug("utterance discarded before=%.6f replay_blocks=%s", before, len(replay))
 
     def _release_utterance(self) -> None:
@@ -580,6 +596,8 @@ class PartialEngine:
             self._pre_roll.clear()
             self._voiced_run_seconds = 0.0
             self._voiced_run_started_at = None
+            # 1B：每句定稿释放后复位 Silero 隐状态（句末已经历 0.65~1.5s 静音），防止长会话数值漂移。
+            self._vad.reset()
 
     def _run_recalibrate_noise(self) -> None:
         """Temporarily open the mic while idle, re-measure noise floor, then close."""
@@ -668,7 +686,12 @@ class PartialEngine:
             calibration_rms = calibration_rms[-target_blocks:]
 
         buffered_seconds = len(calibration_rms) * block_seconds
-        remaining_seconds = max(0.0, cfg.noise_calibration_seconds - buffered_seconds)
+        # 1B：Silero 神经网络 VAD 启动时不再强求额外 3 秒安静等待；仅零阻塞复用加载期间已采集的
+        # 环境块来初始化 HUD 7 柱声波刻度与 RMS 兜底阈值。用户手动点击 Recalibrate Noise 时仍完整采样。
+        if self._vad.backend_name == "silero" and not self._recalibrating:
+            remaining_seconds = 0.0
+        else:
+            remaining_seconds = max(0.0, cfg.noise_calibration_seconds - buffered_seconds)
         wait_started_at = time.perf_counter()
         if remaining_seconds > 0.0:
             logger.info(
@@ -699,9 +722,10 @@ class PartialEngine:
         self._set_threshold(cfg, measured)
         self._calibrated = True
         logger.info(
-            "VAD threshold=%.3f noise_floor=%.4f samples=%d buffered_s=%.2f waited_s=%.2f",
+            "VAD threshold=%.3f noise_floor=%.4f backend=%s samples=%d buffered_s=%.2f waited_s=%.2f",
             self._active_threshold,
             self._measured_noise_floor,
+            self._vad.backend_name,
             len(calibration_rms),
             buffered_seconds,
             waited_seconds,
@@ -786,6 +810,13 @@ class PartialEngine:
                 if listening_override is None and not self._listening:
                     self._pending_audio_blocks.appendleft(block)
                     return False
+                # 1B：必须在确认本帧被正式消费后再送入 VAD（避免退回队列的帧被 Silero LSTM 重复读取）。
+                # Silero 生效时按神经网络人声概率 + 双阈值迟滞判定；RMS 模式下等价于 block_rms >= _active_threshold。
+                is_speech = self._vad.process_block(
+                    block.samples,
+                    block_rms=block_rms,
+                    rms_threshold=self._active_threshold,
+                ).is_speech
                 self._pre_roll.append(block)
                 self._last_audio_at = time.perf_counter()
                 if block_rms > self._max_listen_rms:
@@ -793,12 +824,12 @@ class PartialEngine:
                 utterance = self._utterance
                 speaking_now = bool(
                     (utterance is not None and utterance.silence_run_seconds < 0.25)
-                    or block_rms >= self._active_threshold
+                    or is_speech
                 )
                 if listening_override is None:
                     self._emit_audio_level_if_due(block_rms, speaking_now)
                 if utterance is None:
-                    if block_rms >= self._active_threshold:
+                    if is_speech:
                         if self._voiced_run_started_at is None:
                             self._voiced_run_started_at = block.captured_at
                         self._voiced_run_seconds += len(block.samples) / float(cfg.sample_rate)
@@ -833,7 +864,7 @@ class PartialEngine:
 
                 utterance.blocks.append(block)
                 utterance.audio_seconds += len(block.samples) / float(cfg.sample_rate)
-                if block_rms >= self._active_threshold:
+                if is_speech:
                     utterance.window_has_voice = True
                     utterance.last_voice_at = block.captured_at
                     utterance.silence_run_seconds = 0.0
@@ -1151,6 +1182,15 @@ class PartialEngine:
             start = max(1, len(blocks) // 2)
         return blocks[start:]
 
+    def _blocks_have_speech(self, blocks: list[AudioBlock]) -> bool:
+        """检查音频块切片是否含有效人声（Silero 走无状态批量校验，RMS 维持逐块门限）。"""
+        if not blocks:
+            return False
+        if self._vad.backend_name == "rms":
+            return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
+        joined = np.concatenate([b.samples for b in blocks])
+        return self._vad.has_speech(joined, rms_threshold=self._active_threshold)
+
     def _checkpoint_utterance(self, utterance: _UtteranceState) -> None:
         """Move a bounded compute window while retaining sentence ownership."""
         cfg = self._config
@@ -1169,7 +1209,7 @@ class PartialEngine:
         prefix_blocks = utterance.blocks[:len(utterance.blocks) - len(overlap_blocks)]
         overlap_hypothesis = (
             generate_utterance_text(self._model, overlap_blocks, effective_cfg)
-            if overlap_blocks and any(audio_rms(b.samples) >= self._active_threshold for b in overlap_blocks)
+            if self._blocks_have_speech(overlap_blocks)
             else ""
         )
         # A suffix alone does not establish the audio/text boundary: an
@@ -1180,8 +1220,7 @@ class PartialEngine:
             generate_utterance_text(self._model, prefix_blocks, effective_cfg)
             if (
                 utterance.transcript.can_anchor_overlap(hypothesis, overlap_hypothesis)
-                and prefix_blocks
-                and any(audio_rms(b.samples) >= self._active_threshold for b in prefix_blocks)
+                and self._blocks_have_speech(prefix_blocks)
             )
             else ""
         )
@@ -1191,7 +1230,7 @@ class PartialEngine:
         fallback = not accepted and seconds >= hard_limit - 1e-9
         if accepted:
             utterance.blocks = overlap_blocks
-            utterance.window_has_voice = any(audio_rms(b.samples) >= self._active_threshold for b in overlap_blocks)
+            utterance.window_has_voice = self._blocks_have_speech(overlap_blocks)
             utterance.last_checkpoint_audio_seconds = None
         elif fallback:
             visible = utterance.transcript.seal_window(hypothesis)

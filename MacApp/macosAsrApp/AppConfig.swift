@@ -11,6 +11,8 @@ struct AppConfig: Codable, Equatable {
     var screenContextEnabled: Bool
     var oralPolishEnabled: Bool
     var hudEnabled: Bool
+    /// 1B 可选能力：听写期间自动静音系统音频输出，结束后精准还原（默认关闭，零干扰）。
+    var muteOutputWhileDictating: Bool
 
     static let defaultLanguage = "Chinese"
     static let defaultOutputLanguage = "Chinese"
@@ -21,6 +23,7 @@ struct AppConfig: Codable, Equatable {
     static let defaultScreenContextEnabled = false
     static let defaultOralPolishEnabled = false
     static let defaultHudEnabled = true
+    static let defaultMuteOutputWhileDictating = false
 
     static var defaults: AppConfig {
         AppConfig(
@@ -32,7 +35,8 @@ struct AppConfig: Codable, Equatable {
             customHotwords: defaultCustomHotwords,
             screenContextEnabled: defaultScreenContextEnabled,
             oralPolishEnabled: defaultOralPolishEnabled,
-            hudEnabled: defaultHudEnabled
+            hudEnabled: defaultHudEnabled,
+            muteOutputWhileDictating: defaultMuteOutputWhileDictating
         )
     }
 
@@ -45,7 +49,8 @@ struct AppConfig: Codable, Equatable {
         customHotwords: String = defaultCustomHotwords,
         screenContextEnabled: Bool = defaultScreenContextEnabled,
         oralPolishEnabled: Bool = defaultOralPolishEnabled,
-        hudEnabled: Bool = defaultHudEnabled
+        hudEnabled: Bool = defaultHudEnabled,
+        muteOutputWhileDictating: Bool = defaultMuteOutputWhileDictating
     ) {
         self.language = language
         self.outputLanguage = outputLanguage ?? language
@@ -56,6 +61,7 @@ struct AppConfig: Codable, Equatable {
         self.screenContextEnabled = screenContextEnabled
         self.oralPolishEnabled = oralPolishEnabled
         self.hudEnabled = hudEnabled
+        self.muteOutputWhileDictating = muteOutputWhileDictating
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -68,6 +74,7 @@ struct AppConfig: Codable, Equatable {
         case screenContextEnabled
         case oralPolishEnabled
         case hudEnabled
+        case muteOutputWhileDictating
     }
 
     init(from decoder: Decoder) throws {
@@ -93,6 +100,9 @@ struct AppConfig: Codable, Equatable {
             ?? Self.defaultOralPolishEnabled
         hudEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudEnabled)
             ?? Self.defaultHudEnabled
+        // 向下兼容旧版 config.json：缺失字段时默认关闭，不改变老用户行为。
+        muteOutputWhileDictating = try container.decodeIfPresent(Bool.self, forKey: .muteOutputWhileDictating)
+            ?? Self.defaultMuteOutputWhileDictating
     }
 }
 

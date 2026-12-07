@@ -48,7 +48,16 @@ class AsrConfig:
     speculative_prefetch_silence_seconds: float = 0.32  # 停嘴超过该时长即在后台预跑（略大于尾部保留静音 0.30s）
 
     # --- VAD ---
-    vad_rms_threshold: float = 0.0  # 0 表示启动时由噪声校准覆盖
+    # 1B：默认启用 Silero ONNX 神经网络 VAD（纯 CPU 推理，零 MLX GPU 竞争）；
+    # 若 onnxruntime / 模型不可用或显式设置了 vad_rms_threshold > 0 / vad_backend="rms"，
+    # 自动优雅降级为原 RMS 能量门限，不影响既有功能与测试。
+    vad_backend: str = "silero"  # "silero"（默认，自动回退 rms）| "rms"
+    vad_silero_repo: str = "onnx-community/silero-vad"  # HuggingFace Silero ONNX 仓库（MIT）
+    vad_silero_filename: str = "onnx/model.onnx"  # 仓库内 ONNX 权重路径（~2.2 MB）
+    vad_silero_model_path: str = ""  # 可选：显式本地 .onnx 路径覆盖（离线/自托管场景）
+    vad_speech_threshold: float = 0.50  # Silero 进入语音态的概率阈值（0~1）
+    vad_release_threshold: float = 0.35  # Silero 退出语音态的迟滞阈值（防轻声字尾抖动误切）
+    vad_rms_threshold: float = 0.0  # 0 表示启动时由噪声校准覆盖；>0 时强制走固定 RMS 门限
     vad_end_silence_seconds: float = 1.50  # 判定句末所需静音
     vad_start_speech_seconds: float = 0.20  # 判定句首所需连续语音
     vad_min_utterance_seconds: float = 0.60  # 最短有效 utterance，过短丢弃
@@ -123,6 +132,9 @@ class AsrConfig:
             f"streaming_unfixed_chunks={self.streaming_unfixed_chunks} "
             f"streaming_unfixed_tokens={self.streaming_unfixed_tokens} "
             f"streaming_max_audio={self.streaming_max_audio_seconds:.2f}s "
+            f"vad_backend={self.vad_backend} "
+            f"vad_speech_threshold={self.vad_speech_threshold:.2f} "
+            f"vad_release_threshold={self.vad_release_threshold:.2f} "
             f"vad_rms_threshold={self.vad_rms_threshold:.4f} "
             f"vad_end_silence={self.vad_end_silence_seconds:.2f}s "
             f"vad_start_speech={self.vad_start_speech_seconds:.2f}s "

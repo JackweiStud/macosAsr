@@ -17,6 +17,8 @@ final class ConfigManager {
     }
 
     var onLanguageConfigChanged: (() -> Void)?
+    /// 1B：用户在设置页热切换「听写自动静音」开关时回调，便于听写中途立刻生效或解除静音。
+    var onMuteOutputConfigChanged: ((Bool) -> Void)?
 
     var language: String { config.language }
     var outputLanguage: String { config.outputLanguage }
@@ -40,6 +42,7 @@ final class ConfigManager {
     var screenContextEnabled: Bool { config.screenContextEnabled }
     var oralPolishEnabled: Bool { config.oralPolishEnabled }
     var hudEnabled: Bool { config.hudEnabled }
+    var muteOutputWhileDictating: Bool { config.muteOutputWhileDictating }
 
     func saveLanguage(_ language: String) throws {
         guard RecognitionLanguage(asrValue: language) != nil else {
@@ -107,6 +110,13 @@ final class ConfigManager {
         config.hudEnabled = enabled
         try save()
         AppLogger.log("config_saved hud_enabled=\(enabled) path=\(configURL.path)")
+    }
+
+    func saveMuteOutputWhileDictating(_ enabled: Bool) throws {
+        config.muteOutputWhileDictating = enabled
+        try save()
+        AppLogger.log("config_saved mute_output_while_dictating=\(enabled) path=\(configURL.path)")
+        onMuteOutputConfigChanged?(enabled)
     }
 
     // MARK: - Private

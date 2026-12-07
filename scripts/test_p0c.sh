@@ -9,6 +9,7 @@ SWIFT_SOURCES=(
   MacApp/macosAsrApp/AppConfig.swift
   MacApp/macosAsrApp/ConfigManager.swift
   MacApp/macosAsrApp/ScreenContextReader.swift
+  MacApp/macosAsrApp/SystemAudioMuter.swift
   MacApp/macosAsrApp/FloatingHUDController.swift
   MacApp/macosAsrApp/SettingsWindowController.swift
   MacApp/macosAsrApp/AppLogger.swift
@@ -30,6 +31,7 @@ swiftc -Onone \
   -framework Cocoa \
   -framework ApplicationServices \
   -framework Carbon \
+  -framework CoreAudio \
   "${SWIFT_SOURCES[@]}" \
   -o /tmp/macosAsrApp_build_check
 echo "PASS compile"
@@ -80,6 +82,19 @@ swiftc -Onone \
   MacApp/Tools/hud_multiscreen_selftest.swift \
   -o /tmp/macosAsr_hud_multiscreen_selftest
 /tmp/macosAsr_hud_multiscreen_selftest
+
+echo "== 1B: SystemAudioMuter CoreAudio guardrails & config compatibility self-test =="
+swiftc -Onone \
+  -target arm64-apple-macosx15.0 \
+  -framework Cocoa \
+  -framework CoreAudio \
+  MacApp/macosAsrApp/ProjectPaths.swift \
+  MacApp/macosAsrApp/AppLogger.swift \
+  MacApp/macosAsrApp/AppConfig.swift \
+  MacApp/macosAsrApp/SystemAudioMuter.swift \
+  MacApp/Tools/system_audio_muter_selftest.swift \
+  -o /tmp/macosAsr_system_audio_muter_selftest
+/tmp/macosAsr_system_audio_muter_selftest
 
 echo ""
 echo "All automated P0c checks passed."
