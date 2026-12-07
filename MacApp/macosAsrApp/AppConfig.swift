@@ -13,6 +13,8 @@ struct AppConfig: Codable, Equatable {
     var hudEnabled: Bool
     /// 1B 可选能力：听写期间自动静音系统音频输出，结束后精准还原（默认关闭，零干扰）。
     var muteOutputWhileDictating: Bool
+    /// HuggingFace 下载源策略：auto（连通性探测后自动切国内镜像）| mirror | official
+    var hfEndpointMode: String
 
     static let defaultLanguage = "Chinese"
     static let defaultOutputLanguage = "Chinese"
@@ -24,6 +26,7 @@ struct AppConfig: Codable, Equatable {
     static let defaultOralPolishEnabled = false
     static let defaultHudEnabled = true
     static let defaultMuteOutputWhileDictating = false
+    static let defaultHfEndpointMode = HfEndpointPreset.auto.rawValue
 
     static var defaults: AppConfig {
         AppConfig(
@@ -36,7 +39,8 @@ struct AppConfig: Codable, Equatable {
             screenContextEnabled: defaultScreenContextEnabled,
             oralPolishEnabled: defaultOralPolishEnabled,
             hudEnabled: defaultHudEnabled,
-            muteOutputWhileDictating: defaultMuteOutputWhileDictating
+            muteOutputWhileDictating: defaultMuteOutputWhileDictating,
+            hfEndpointMode: defaultHfEndpointMode
         )
     }
 
@@ -50,7 +54,8 @@ struct AppConfig: Codable, Equatable {
         screenContextEnabled: Bool = defaultScreenContextEnabled,
         oralPolishEnabled: Bool = defaultOralPolishEnabled,
         hudEnabled: Bool = defaultHudEnabled,
-        muteOutputWhileDictating: Bool = defaultMuteOutputWhileDictating
+        muteOutputWhileDictating: Bool = defaultMuteOutputWhileDictating,
+        hfEndpointMode: String = defaultHfEndpointMode
     ) {
         self.language = language
         self.outputLanguage = outputLanguage ?? language
@@ -62,6 +67,7 @@ struct AppConfig: Codable, Equatable {
         self.oralPolishEnabled = oralPolishEnabled
         self.hudEnabled = hudEnabled
         self.muteOutputWhileDictating = muteOutputWhileDictating
+        self.hfEndpointMode = hfEndpointMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -75,6 +81,7 @@ struct AppConfig: Codable, Equatable {
         case oralPolishEnabled
         case hudEnabled
         case muteOutputWhileDictating
+        case hfEndpointMode
     }
 
     init(from decoder: Decoder) throws {
@@ -103,6 +110,12 @@ struct AppConfig: Codable, Equatable {
         // 向下兼容旧版 config.json：缺失字段时默认关闭，不改变老用户行为。
         muteOutputWhileDictating = try container.decodeIfPresent(Bool.self, forKey: .muteOutputWhileDictating)
             ?? Self.defaultMuteOutputWhileDictating
+        let decodedHfMode = try container.decodeIfPresent(String.self, forKey: .hfEndpointMode)
+        if let decodedHfMode, HfEndpointPreset(rawValue: decodedHfMode) != nil {
+            hfEndpointMode = decodedHfMode
+        } else {
+            hfEndpointMode = Self.defaultHfEndpointMode
+        }
     }
 }
 
@@ -207,6 +220,20 @@ enum OralPolishPreset: String, CaseIterable {
         switch self {
         case .off: return "Off (default, raw dictation)"
         case .localLLM: return "Local LLM (rules + Qwen3 1.7B)"
+        }
+    }
+}
+
+enum HfEndpointPreset: String, CaseIterable {
+    case auto = "auto"
+    case mirror = "mirror"
+    case official = "official"
+
+    var displayName: String {
+        switch self {
+        case .auto: return "Auto (HF → China Mirror fallback)"
+        case .mirror: return "China Mirror (hf-mirror.com)"
+        case .official: return "Hugging Face Official"
         }
     }
 }

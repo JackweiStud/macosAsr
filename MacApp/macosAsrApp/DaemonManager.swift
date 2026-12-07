@@ -206,6 +206,7 @@ final class DaemonManager {
                 "vad_end_silence_seconds": ConfigManager.shared.vadEndSilenceSeconds,
                 "custom_hotwords": hotwords,
                 "oral_polish_enabled": oralPolish,
+                "hf_endpoint_mode": ConfigManager.shared.hfEndpointMode,
             ]
         )
         AppLogger.log(
@@ -393,7 +394,8 @@ final class DaemonManager {
                 completion(.failure(launchError))
                 return
             }
-            self.waitForSocketThenPing(deadline: deadline, epoch: epoch, completion: completion)
+            let waitDeadline = max(deadline, Date().addingTimeInterval(120))
+            self.waitForSocketThenPing(deadline: waitDeadline, epoch: epoch, completion: completion)
         }
     }
 
@@ -405,23 +407,90 @@ final class DaemonManager {
             return
         }
 
-        let python = root.appendingPathComponent(".venv/bin/python")
-        guard FileManager.default.fileExists(atPath: python.path) else {
+        let python = ProjectPaths.venvPython
+        if !FileManager.default.fileExists(atPath: python.path) {
+            if let bootstrapScript = ProjectPaths.bundledBootstrapScript() {
+                bootstrapRuntimeAndSpawn(root: root, python: python, script: bootstrapScript, completion: completion)
+                return
+            }
             completion(NSError(domain: "DaemonManager", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: "Python venv not found. Run ./scripts/setup_env.sh first.",
             ]))
             return
         }
 
+        spawnPythonDaemon(root: root, python: python, completion: completion)
+    }
+
+    private func bootstrapRuntimeAndSpawn(
+        root: URL,
+        python: URL,
+        script: URL,
+        completion: @escaping (Error?) -> Void
+    ) {
+        Self.onMain { [weak self] in
+            self?.loadingStatus = DaemonLoadingStatus(stage: "bootstrapping", downloadProgress: nil)
+        }
+        AppLogger.log("runtime_bootstrap_started script=\(script.path)")
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+            proc.arguments = [script.path]
+            var env = ProcessInfo.processInfo.environment
+            env["MACOSASR_APP_SUPPORT_DIR"] = ProjectPaths.appSupportDir.path
+            env["MACOSASR_HF_ENDPOINT_MODE"] = ConfigManager.shared.hfEndpointMode
+            if let reqFile = ProjectPaths.bundledRequirementsFile() {
+                env["MACOSASR_REQUIREMENTS_FILE"] = reqFile.path
+            }
+            proc.environment = env
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0,
+                      FileManager.default.fileExists(atPath: python.path)
+                else {
+                    let logPath = ProjectPaths.appSupportDir.appendingPathComponent("log/bootstrap.log").path
+                    let err = NSError(domain: "DaemonManager", code: 13, userInfo: [
+                        NSLocalizedDescriptionKey: "Runtime bootstrap failed (exit \(proc.terminationStatus)). Check \(logPath)",
+                    ])
+                    DispatchQueue.main.async { completion(err) }
+                    return
+                }
+                AppLogger.log("runtime_bootstrap_succeeded")
+                DispatchQueue.main.async {
+                    self?.spawnPythonDaemon(root: root, python: python, completion: completion)
+                }
+            } catch {
+                DispatchQueue.main.async { completion(error) }
+            }
+        }
+    }
+
+    private func spawnPythonDaemon(root: URL, python: URL, completion: @escaping (Error?) -> Void) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: ProjectPaths.socketPath.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: ProjectPaths.daemonLogFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+
         let task = Process()
         task.executableURL = python
-        task.arguments = ["-m", "asr_daemon", "--model", ConfigManager.shared.asrModel]
+        task.arguments = [
+            "-m", "asr_daemon",
+            "--model", ConfigManager.shared.asrModel,
+            "--socket", ProjectPaths.socketPath.path,
+            "--log-file", ProjectPaths.daemonLogFile.path,
+        ]
         task.currentDirectoryURL = root
         var env = ProcessInfo.processInfo.environment
         env["PYTHONPATH"] = root.path
         env["MACOSASR_ROOT"] = root.path
         env["MACOSASR_PARTIAL_INTERVAL"] = String(format: "%.2f", ConfigManager.shared.partialIntervalSeconds)
         env["MACOSASR_VAD_END_SILENCE"] = String(format: "%.2f", ConfigManager.shared.vadEndSilenceSeconds)
+        env["MACOSASR_HF_ENDPOINT_MODE"] = ConfigManager.shared.hfEndpointMode
+        env["MACOSASR_EAGER_POLISHER_DOWNLOAD"] = "1"
         if !ConfigManager.shared.customHotwords.isEmpty && env["MACOSASR_CONTEXT"] == nil {
             env["MACOSASR_CONTEXT"] = ConfigManager.shared.customHotwords
         }

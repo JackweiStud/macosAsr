@@ -1,17 +1,73 @@
-"""Local-cache-first HuggingFace model resolver with byte-level download progress."""
+"""Local-cache-first HuggingFace model resolver with byte-level progress and mirror auto-fallback."""
 
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
+import urllib.error
+import urllib.request
+
+from asr.config import normalize_hf_endpoint_mode
 
 logger = logging.getLogger(__name__)
 
+OFFICIAL_HF_ENDPOINT = "https://huggingface.co"
+MIRROR_HF_ENDPOINT = "https://hf-mirror.com"
+
 # Callback signature: (stage, progress_0_to_1_or_none, downloaded_bytes, total_bytes)
 ProgressCallback = Callable[[str, float | None, int, int], None]
+
+
+def _probe_endpoint_reachable(endpoint: str, model_id: str, *, timeout: float = 2.5) -> bool:
+    """Fast HEAD probe to avoid hanging 60s when huggingface.co is blocked."""
+    url = f"{endpoint.rstrip('/')}/api/models/{model_id}"
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "macosAsr/0.2"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except urllib.error.HTTPError:
+        # An HTTP response (401/403/404) still proves the host is reachable.
+        return True
+    except Exception:
+        return False
+
+
+def resolve_hf_endpoints(
+    model_id: str,
+    *,
+    mode: str | None = None,
+    probe_fn: Callable[[str, str], bool] | None = None,
+) -> list[str]:
+    """Return ordered candidate HuggingFace endpoints without duplicates."""
+    effective_mode = normalize_hf_endpoint_mode(
+        mode if mode is not None else os.environ.get("MACOSASR_HF_ENDPOINT_MODE", "auto")
+    ) or "auto"
+    env_endpoint = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+
+    if effective_mode == "official":
+        candidates = [OFFICIAL_HF_ENDPOINT]
+    elif effective_mode == "mirror":
+        candidates = [MIRROR_HF_ENDPOINT, OFFICIAL_HF_ENDPOINT]
+    elif env_endpoint:
+        candidates = [env_endpoint, MIRROR_HF_ENDPOINT]
+    else:
+        probe = probe_fn or _probe_endpoint_reachable
+        if probe(OFFICIAL_HF_ENDPOINT, model_id):
+            candidates = [OFFICIAL_HF_ENDPOINT, MIRROR_HF_ENDPOINT]
+        else:
+            logger.info("huggingface.co unreachable within timeout; preferring mirror %s", MIRROR_HF_ENDPOINT)
+            candidates = [MIRROR_HF_ENDPOINT, OFFICIAL_HF_ENDPOINT]
+
+    deduped: list[str] = []
+    for ep in candidates:
+        clean = ep.rstrip("/")
+        if clean and clean not in deduped:
+            deduped.append(clean)
+    return deduped
 
 
 def make_progress_tqdm_class(
@@ -114,8 +170,10 @@ def resolve_or_download_model(
     *,
     on_progress: ProgressCallback | None = None,
     snapshot_download_fn: Callable[..., str] | None = None,
+    hf_endpoint_mode: str | None = None,
+    probe_fn: Callable[[str, str], bool] | None = None,
 ) -> str:
-    """Return a local model directory, downloading with byte progress only when not cached."""
+    """Return a local model directory, downloading with byte progress and mirror fallback when not cached."""
     raw = model_id.strip()
     if not raw:
         return model_id
@@ -124,6 +182,7 @@ def resolve_or_download_model(
             on_progress("loading", None, 0, 0)
         return raw
 
+    custom_fn = snapshot_download_fn is not None
     if snapshot_download_fn is None:
         try:
             from huggingface_hub import snapshot_download as snapshot_download_fn
@@ -141,11 +200,65 @@ def resolve_or_download_model(
     except Exception:
         pass
 
-    if on_progress is not None:
-        on_progress("downloading", 0.0, 0, 0)
-        tqdm_cls = make_progress_tqdm_class(on_progress)
-        downloaded = snapshot_download_fn(raw, tqdm_class=tqdm_cls)
-        on_progress("loading", None, 0, 0)
-        return downloaded
+    if custom_fn:
+        if on_progress is not None:
+            on_progress("downloading", 0.0, 0, 0)
+            tqdm_cls = make_progress_tqdm_class(on_progress)
+            downloaded = snapshot_download_fn(raw, tqdm_class=tqdm_cls)
+            on_progress("loading", None, 0, 0)
+            return downloaded
+        return snapshot_download_fn(raw)
 
-    return snapshot_download_fn(raw)
+    endpoints = resolve_hf_endpoints(raw, mode=hf_endpoint_mode, probe_fn=probe_fn)
+    last_exc: Exception | None = None
+    for idx, endpoint in enumerate(endpoints):
+        try:
+            if on_progress is not None:
+                on_progress("downloading", 0.0, 0, 0)
+                tqdm_cls = make_progress_tqdm_class(on_progress)
+                downloaded = snapshot_download_fn(raw, endpoint=endpoint, tqdm_class=tqdm_cls)
+                on_progress("loading", None, 0, 0)
+                return downloaded
+            return snapshot_download_fn(raw, endpoint=endpoint)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(endpoints):
+                logger.warning(
+                    "HuggingFace endpoint %s failed for %s (%s); retrying via %s",
+                    endpoint,
+                    raw,
+                    exc,
+                    endpoints[idx + 1],
+                )
+    assert last_exc is not None
+    raise last_exc
+
+
+def download_hf_file_with_mirror(
+    repo_id: str,
+    filename: str,
+    *,
+    hf_endpoint_mode: str | None = None,
+    probe_fn: Callable[[str, str], bool] | None = None,
+) -> str:
+    """Download a single file from HuggingFace with automatic mirror fallback."""
+    from huggingface_hub import hf_hub_download
+
+    endpoints = resolve_hf_endpoints(repo_id, mode=hf_endpoint_mode, probe_fn=probe_fn)
+    last_exc: Exception | None = None
+    for idx, endpoint in enumerate(endpoints):
+        try:
+            return hf_hub_download(repo_id=repo_id, filename=filename, endpoint=endpoint)
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < len(endpoints):
+                logger.warning(
+                    "HuggingFace file download failed at %s for %s/%s (%s); retrying via %s",
+                    endpoint,
+                    repo_id,
+                    filename,
+                    exc,
+                    endpoints[idx + 1],
+                )
+    assert last_exc is not None
+    raise last_exc

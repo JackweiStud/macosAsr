@@ -43,10 +43,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         target: nil,
         action: nil
     )
+    private let hfEndpointPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
 
     private init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 766),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 806),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -254,6 +255,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         muteOutputHint.textColor = .secondaryLabelColor
         muteOutputHint.translatesAutoresizingMaskIntoConstraints = false
 
+        let hfEndpointLabel = NSTextField(labelWithString: "Model download source:")
+        hfEndpointLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        hfEndpointPopUp.translatesAutoresizingMaskIntoConstraints = false
+        for preset in HfEndpointPreset.allCases {
+            hfEndpointPopUp.addItem(withTitle: preset.displayName)
+            hfEndpointPopUp.lastItem?.representedObject = preset.rawValue
+        }
+        hfEndpointPopUp.target = self
+        hfEndpointPopUp.action = #selector(hfEndpointChanged(_:))
+
         for view in [
             label, languagePopUp, outputLangLabel, outputLanguagePopUp, outputLangHint,
             advancedTitle, modelLabel, asrModelPopUp,
@@ -261,7 +273,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             contextTitle, hotwordsLabel, scrollView, applyHotwordsButton,
             resetHotwordsButton, hotwordsStatusLabel, oralPolishLabel, oralPolishPopUp,
             oralPolishHint, screenContextCheckbox, screenContextHint, hudCheckbox, hudHint,
-            muteOutputCheckbox, muteOutputHint,
+            muteOutputCheckbox, muteOutputHint, hfEndpointLabel, hfEndpointPopUp,
         ] {
             contentView.addSubview(view)
         }
@@ -372,6 +384,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             muteOutputHint.topAnchor.constraint(equalTo: muteOutputCheckbox.bottomAnchor, constant: 4),
             muteOutputHint.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 42),
             muteOutputHint.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+
+            hfEndpointLabel.topAnchor.constraint(equalTo: muteOutputHint.bottomAnchor, constant: 14),
+            hfEndpointLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            hfEndpointLabel.widthAnchor.constraint(equalTo: label.widthAnchor),
+
+            hfEndpointPopUp.centerYAnchor.constraint(equalTo: hfEndpointLabel.centerYAnchor),
+            hfEndpointPopUp.leadingAnchor.constraint(equalTo: asrModelPopUp.leadingAnchor),
+            hfEndpointPopUp.widthAnchor.constraint(equalTo: asrModelPopUp.widthAnchor),
         ])
     }
 
@@ -403,6 +423,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         screenContextCheckbox.state = ConfigManager.shared.screenContextEnabled ? .on : .off
         hudCheckbox.state = ConfigManager.shared.hudEnabled ? .on : .off
         muteOutputCheckbox.state = ConfigManager.shared.muteOutputWhileDictating ? .on : .off
+        selectPopup(hfEndpointPopUp, value: ConfigManager.shared.hfEndpointMode)
     }
 
     @objc private func languageChanged(_ sender: NSPopUpButton) {
@@ -493,6 +514,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         let enabled = sender.state == .on
         do {
             try ConfigManager.shared.saveMuteOutputWhileDictating(enabled)
+        } catch {
+            AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
+            reloadFromConfig()
+        }
+    }
+
+    @objc private func hfEndpointChanged(_ sender: NSPopUpButton) {
+        guard let mode = sender.selectedItem?.representedObject as? String else { return }
+        do {
+            try ConfigManager.shared.saveHfEndpointMode(mode)
+            DaemonManager.shared.pushRuntimeDictationSettings()
         } catch {
             AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
             reloadFromConfig()

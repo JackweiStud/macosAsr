@@ -3,6 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+
+
+def normalize_hf_endpoint_mode(value: Any) -> str | None:
+    """Normalize Hugging Face endpoint mode ('auto' | 'official' | 'mirror')."""
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    if normalized in {"auto", "official", "mirror"}:
+        return normalized
+    return None
 
 
 @dataclass
@@ -90,6 +101,7 @@ class AsrConfig:
     oral_polish_enabled: bool = False  # 默认关闭（0 内存）；开启后规则快洗 + 本地 LLM 语义顺稿 + 强守卫
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
+    hf_endpoint_mode: str = "auto"  # "auto" | "official" | "mirror"（国内自动切 hf-mirror.com）
 
     def effective_output_language(self) -> str:
         out = self.output_language.strip()

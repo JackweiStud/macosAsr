@@ -43,6 +43,7 @@ final class ConfigManager {
     var oralPolishEnabled: Bool { config.oralPolishEnabled }
     var hudEnabled: Bool { config.hudEnabled }
     var muteOutputWhileDictating: Bool { config.muteOutputWhileDictating }
+    var hfEndpointMode: String { config.hfEndpointMode }
 
     func saveLanguage(_ language: String) throws {
         guard RecognitionLanguage(asrValue: language) != nil else {
@@ -119,6 +120,15 @@ final class ConfigManager {
         onMuteOutputConfigChanged?(enabled)
     }
 
+    func saveHfEndpointMode(_ mode: String) throws {
+        guard HfEndpointPreset(rawValue: mode) != nil else {
+            throw ConfigError.invalidHfEndpointMode
+        }
+        config.hfEndpointMode = mode
+        try save()
+        AppLogger.log("config_saved hf_endpoint_mode=\(mode) path=\(configURL.path)")
+    }
+
     // MARK: - Private
 
     private enum ConfigError: LocalizedError {
@@ -127,6 +137,7 @@ final class ConfigManager {
         case invalidAsrModel
         case invalidPartialInterval
         case invalidVadEndSilence
+        case invalidHfEndpointMode
 
         var errorDescription: String? {
             switch self {
@@ -135,6 +146,7 @@ final class ConfigManager {
             case .invalidAsrModel: return "不支持的 ASR 模型"
             case .invalidPartialInterval: return "不支持的实时文字刷新速度"
             case .invalidVadEndSilence: return "不支持的断句等待时间"
+            case .invalidHfEndpointMode: return "不支持的模型下载源"
             }
         }
     }

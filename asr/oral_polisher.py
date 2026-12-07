@@ -875,6 +875,27 @@ class OralPolisher:
             self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         return loaded
 
+    def preload_or_download(
+        self,
+        model_id: str,
+        *,
+        target_language: str | None = None,
+        domain: str = "general",
+    ) -> bool:
+        """Load local cached model or download with mirror fallback, then warm prefix cache."""
+        model_id = model_id.strip()
+        if not model_id:
+            return False
+        mode_key = (
+            self._translation_mode_key(target_language, domain)
+            if target_language
+            else None
+        )
+        loaded = self._ensure_loaded(model_id)
+        if loaded and target_language and mode_key and self._loader is None and self._generator is None:
+            self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
+        return loaded
+
     def _ensure_loaded(self, model_id: str) -> bool:
         if self._model is not None and self._model_id == model_id:
             return True
@@ -889,7 +910,9 @@ class OralPolisher:
                 model, tokenizer = self._loader(model_id)
             else:
                 from mlx_lm import load as load_lm
-                resolved = self._resolve_local_cache(model_id) or model_id
+                from asr.model_download import resolve_or_download_model
+
+                resolved = self._resolve_local_cache(model_id) or resolve_or_download_model(model_id)
                 model, tokenizer = load_lm(resolved)
         except Exception:
             self._load_failed_for = model_id

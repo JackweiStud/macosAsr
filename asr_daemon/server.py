@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from asr.asr_core import format_hotwords_prompt, require_runtime_dependencies
-from asr.config import AsrConfig
+from asr.config import AsrConfig, normalize_hf_endpoint_mode
 from asr.oral_polisher import normalize_output_language
 from asr.partial_engine import EventCallback, PartialEngine
 from asr_daemon.session import SessionController
@@ -283,6 +283,13 @@ class DaemonServer:
                 post_processor_changed = True
             else:
                 logger.warning("config_update ignored non-bool oral_polish_enabled=%r", raw_polish)
+        if "hf_endpoint_mode" in msg:
+            normalized_hf = normalize_hf_endpoint_mode(msg.get("hf_endpoint_mode"))
+            if normalized_hf is not None:
+                self._config.hf_endpoint_mode = normalized_hf
+                os.environ["MACOSASR_HF_ENDPOINT_MODE"] = normalized_hf
+            else:
+                logger.warning("config_update ignored invalid hf_endpoint_mode=%r", msg.get("hf_endpoint_mode"))
         if post_processor_changed and self._engine is not None:
             sync_fn = getattr(self._engine, "sync_post_processor", None)
             if callable(sync_fn):

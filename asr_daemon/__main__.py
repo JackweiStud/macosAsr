@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from asr.asr_core import format_hotwords_prompt
-from asr.config import AsrConfig
+from asr.config import AsrConfig, normalize_hf_endpoint_mode
 from asr.oral_polisher import normalize_output_language
 from asr.run_utils import DEFAULT_DAEMON_LOG, PROJECT_ROOT, setup_tee
 from asr_daemon.server import DaemonServer
@@ -120,6 +120,12 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
         normalized_out = normalize_output_language(output_lang_env)
         if normalized_out is not None:
             config.output_language = normalized_out
+
+    hf_mode_env = environ.get("MACOSASR_HF_ENDPOINT_MODE")
+    if hf_mode_env is not None:
+        normalized_hf = normalize_hf_endpoint_mode(hf_mode_env)
+        if normalized_hf is not None:
+            config.hf_endpoint_mode = normalized_hf
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

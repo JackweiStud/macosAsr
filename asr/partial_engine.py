@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import os
 import queue
 import threading
 import time
@@ -517,13 +518,21 @@ class PartialEngine:
                 continue
             if isinstance(cmd, _ConfigurePolisher):
                 if cmd.enabled:
+                    eager_download = os.environ.get("MACOSASR_EAGER_POLISHER_DOWNLOAD") == "1"
+                    preload_fn = (
+                        getattr(self._polisher, "preload_or_download", None)
+                        if eager_download
+                        else None
+                    )
+                    if not callable(preload_fn):
+                        preload_fn = self._polisher.preload_if_cached
                     try:
-                        self._polisher.preload_if_cached(
+                        preload_fn(
                             self._config.oral_polish_model,
                             target_language=cmd.target_language,
                         )
                     except TypeError:
-                        self._polisher.preload_if_cached(self._config.oral_polish_model)
+                        preload_fn(self._config.oral_polish_model)
                 else:
                     self._polisher.unload()
                 continue

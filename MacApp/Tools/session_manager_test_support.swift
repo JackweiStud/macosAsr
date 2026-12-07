@@ -20,6 +20,7 @@ final class ConfigManager {
     let screenContextEnabled = false
     let oralPolishEnabled = false
     let hudEnabled = true
+    let hfEndpointMode = "auto"
 }
 
 enum ProjectPaths {
@@ -27,6 +28,11 @@ enum ProjectPaths {
         case repositoryNotFound
         var errorDescription: String? { "self-test must never spawn a real daemon" }
     }
+    static var appSupportDir: URL { URL(fileURLWithPath: "/tmp/macosAsr-selftest-support", isDirectory: true) }
+    static var daemonLogFile: URL { URL(fileURLWithPath: "/tmp/macosAsr-selftest-daemon.log") }
+    static var venvPython: URL { URL(fileURLWithPath: "/tmp/macosAsr-selftest-venv/bin/python") }
+    static func bundledBootstrapScript() -> URL? { nil }
+    static func bundledRequirementsFile() -> URL? { nil }
     static var socketPath: URL {
         guard let path = ProcessInfo.processInfo.environment["MACOSASR_SELFTEST_SOCKET"],
               path.contains("session-manager-selftest-")

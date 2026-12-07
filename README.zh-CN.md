@@ -22,23 +22,58 @@
 
 ---
 
+## 快速安装（推荐，无需 Xcode、无需自己配 Python）
+
+> **系统要求**：仅支持 **Apple Silicon Mac（M1 / M2 / M3 / M4），macOS 15.0+**，建议 16 GB 内存。  
+> **不支持**：**Windows、Linux 及 Intel 芯片 Mac**（底层依赖苹果芯片 MLX 统一内存推理与 macOS 原生系统接口）。
+
+### 方式一：一行命令安装（免浏览器安全拦截，最推荐）
+
+打开 Mac **终端（Terminal）** 粘贴回车即可（国内用户推荐直接用第二条加速命令）：
+
+```bash
+# GitHub 官方直连
+curl -fsSL https://raw.githubusercontent.com/JackweiStud/macosAsr/main/install.sh | bash
+
+# 国内网络加速版
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/macosAsr/main/install.sh | bash
+```
+
+脚本会自动完成：
+- 检查是否为 Apple Silicon + macOS 15+；
+- 下载独立版 `macosAsr.app` 到 `/Applications`（无系统目录权限时自动装到 `~/Applications`，**全程不弹密码框、不用 `sudo`**）；
+- 自动初始化独立的 Python 3.12 + MLX 运行环境（国内网络自动切清华 PyPI 镜像）；
+- 自动去除隔离标记并直接打开 App。
+
+### 方式二：去 GitHub Releases 手动下载 `.dmg` / `.zip`
+
+1. 前往 [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) 下载 **`macosAsr-v0.2.0-arm64.dmg`**（或 `.zip`），将 `macosAsr.app` 拖入「应用程序」。
+2. **macOS 15 首次打开提示说明**（当前为免 \$99 苹果公证的社区版）：若系统提示“无法验证恶意软件”，在终端执行一行即可放行：
+   ```bash
+   xattr -cr /Applications/macosAsr.app
+   ```
+   或打开 **系统设置 → 隐私与安全性**，滑到底部点击 **「仍要打开」**。
+3. 首次启动菜单栏会显示 `⏳ Setup…`（约 1–2 分钟自动配置运行环境），随后显示 `⏳ %` 下载默认语音模型（Silero 抗噪 VAD 已内置；国内连不上 Hugging Face 时会在 2.5 秒内**自动切换 `hf-mirror.com` 镜像**，也可在 `Settings…` 手动切换）。
+
+### 授予两项系统权限（仅首次）
+
+菜单栏出现 **`🎤 ASR`** 后：
+1. **系统设置 → 隐私与安全性 → 辅助功能**：打开 **`macosAsr`** 开关（用于将文字注入光标处）；
+2. **系统设置 → 隐私与安全性 → 输入监控**：打开 **`macosAsr`** 开关（用于全局 **`⌥Z`** 快捷键）；
+3. 点菜单栏 **`🎤 ASR → Quit (⌘Q)`** 后重新打开一次即可使用。
+
+---
+
 ## 适用对象
 
-**面向会在 Mac 上 clone、构建、运行的开发者/高级用户**，不是「下载即用」的 App Store 产品。
-
-**适合你如果：**
-
-- 使用 **macOS 15+ / Apple Silicon**
-- 希望 **本地** 听写，音频不离开机器
-- 能接受 `./scripts/setup_env.sh` + `./scripts/build_macapp.sh` 自建流程
+**面向 Apple Silicon Mac 用户与开发者**，想要 100% 本地隐私听写、以及「说中文直接往光标处出地道英文/法文」的效率体验。
 
 **不适合如果你：**
 
-- 需要 Mac App Store 一键安装
-- 使用 Intel Mac 或 macOS 14 及以下
+- 使用 **Windows、Linux 或 Intel 芯片 Mac**，或 macOS 14 及以下系统
 - 不愿授予 **辅助功能**（将文字注入到光标处）或 **输入监控**（全局 **⌥Z** 快捷键）
 
-分发方式：**GitHub 开源 + 本机自建**（见 [LICENSE](LICENSE)）。
+分发方式：**MIT 开源 + GitHub Releases 独立安装包**（见 [LICENSE](LICENSE)）。
 
 ---
 
@@ -58,7 +93,7 @@
 | **ASR 逻辑来源** | `asr/` 核心 | 衍生自 ASR-QWEN，见 [NOTICE](NOTICE) |
 | **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | 本地推理 | Apache-2.0（以其仓库为准） |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | 默认语音识别模型 | 首次运行从 Hugging Face 下载；遵守模型卡片与 Qwen 许可 |
-| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU 神经网络 VAD | MIT（首次运行自动缓存 ~2.2 MB ONNX；缺失时自动回退 RMS） |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU 神经网络 VAD | MIT（~2.1 MB ONNX 已随包内置；缺失时自动回退 RMS） |
 | **numpy**, **sounddevice** | 音频与数值 | 各自上游许可（BSD / MIT） |
 | **PortAudio**（系统可选依赖） | 麦克风后端 | 见 [portaudio.com](http://www.portaudio.com/) |
 
@@ -66,7 +101,9 @@
 
 ---
 
-## 系统要求
+## 源码自建（开发者模式）
+
+> 普通用户直接看顶部「快速安装」即可，无需以下操作。
 
 | 项 | 要求 |
 |----|------|
@@ -74,12 +111,10 @@
 | Python | **3.11+**（推荐 3.12；本地曾在 3.14 验证） |
 | 硬件 | 建议 16GB 内存（0.6B 模型） |
 | 工具 | Xcode **Command Line Tools**（`xcode-select --install`）— **不需要**完整 Xcode.app |
-| 构建 | **`scripts/build_macapp.sh`**（`swiftc`）— 仓库内无 `.xcodeproj` |
+| 构建 | **`scripts/build_macapp.sh`**（开发自签版）或 **`scripts/build_release.sh`**（Release 独立包） |
 | 可选 | [Homebrew](https://brew.sh)（安装 PortAudio） |
 
----
-
-## 第一次使用（完整流程）
+### 第一次源码构建流程
 
 ### 1. 克隆并进入目录
 

@@ -310,6 +310,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyLoadingStatus(_ status: DaemonLoadingStatus?) {
         guard DaemonManager.shared.state == .loading, let button = statusItem?.button else { return }
         switch status?.stage {
+        case "bootstrapping":
+            button.title = "⏳ Setup…"
+            statusMenuItem?.title = "Status: Installing Python & MLX runtime (first run)…"
+            FloatingHUDController.shared.update(.hidden)
         case "downloading":
             if let progress = status?.downloadProgress {
                 let pct = Int(round(max(0, min(1, progress)) * 100))
@@ -412,14 +416,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func requireAccessibility() -> Bool {
         if injector.isAccessibilityTrusted { return true }
 
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "macosAsr"
         let alert = NSAlert()
         alert.messageText = "Accessibility Permission Required"
         alert.informativeText = """
         Follow these steps (the toggle must be ON / blue):
 
         1. Click "Open System Settings"
-        2. Find macosAsrApp and turn the switch ON
-        3. If ON still fails: remove macosAsrApp from the list, relaunch the app, and grant access again
+        2. Find \(appName) and turn the switch ON
+        3. If ON still fails: remove \(appName) from the list, relaunch the app, and grant access again
         4. Menu bar ASR → Quit (⌘Q), then launch the app again
         """
         alert.addButton(withTitle: "Open System Settings")
@@ -445,13 +452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !didWarnInputMonitoring else { return }
         didWarnInputMonitoring = true
 
+        let appName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? "macosAsr"
         let alert = NSAlert()
         alert.messageText = "Input Monitoring Permission Required"
         alert.informativeText = """
         Global shortcut ⌥Z needs Input Monitoring so macosAsr can Start/Stop while another app is focused — without opening the menu bar first.
 
         1. Click "Open System Settings"
-        2. Find macosAsrApp under Input Monitoring and turn the switch ON
+        2. Find \(appName) under Input Monitoring and turn the switch ON
         3. Menu bar ASR → Quit (⌘Q), then launch the app again
         """
         alert.addButton(withTitle: "Open System Settings")

@@ -22,23 +22,60 @@ Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md`
 
 ---
 
+## Quick Install (Recommended — No Xcode or Manual Python Setup)
+
+> **Platform requirement**: **Apple Silicon Mac (M1 / M2 / M3 / M4), macOS 15.0+**, 16 GB RAM recommended.  
+> **Not supported**: **Windows, Linux, and Intel Macs** (relies on Apple MLX unified-memory GPU and native macOS Accessibility/CoreAudio APIs).
+
+### Option 1: One-Line Install (Zero Gatekeeper Popup)
+
+Open **Terminal** and run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JackweiStud/macosAsr/main/install.sh | bash
+```
+
+Mainland China mirror:
+
+```bash
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/macosAsr/main/install.sh | bash
+```
+
+What this does automatically:
+- Checks that you are on Apple Silicon + macOS 15+;
+- Downloads the pre-built standalone `macosAsr.app` into `/Applications` (or `~/Applications` if needed);
+- Bootstraps an isolated Python 3.12 + MLX runtime into `~/Library/Application Support/macosAsr/venv` (zero `sudo` / Mac password required);
+- Launches `macosAsr` directly without browser quarantine prompts.
+
+### Option 2: Download `.dmg` / `.zip` from GitHub Releases
+
+1. Download **`macosAsr-v0.2.0-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) and drag `macosAsr.app` to **Applications**.
+2. **First launch on macOS 15 Sequoia** (currently ad-hoc signed while pre-notarization): if macOS blocks the downloaded app, either run once in Terminal:
+   ```bash
+   xattr -cr /Applications/macosAsr.app
+   ```
+   or open **System Settings → Privacy & Security**, scroll to the bottom, and click **Open Anyway**.
+3. On first launch, the menu bar shows `⏳ Setup…` for ~1–2 minutes while initializing the local Python/MLX runtime, then `⏳ %` while downloading the default model (`Silero VAD` is bundled; Mainland China users automatically fall back to `hf-mirror.com`, configurable in `Settings…`).
+
+### Grant Two Permissions (One-Time)
+
+Once **`🎤 ASR`** appears in the menu bar:
+1. **System Settings → Privacy & Security → Accessibility** → enable **`macosAsr`** (lets it type at your cursor).
+2. **System Settings → Privacy & Security → Input Monitoring** → enable **`macosAsr`** (enables global **`⌥Z`** shortcut).
+3. Click **`🎤 ASR → Quit (⌘Q)`** and reopen `macosAsr.app`.
+
+---
+
 ## Who is this for?
 
-**For developers and power users** who clone, build, and run on their own Mac — not a “download and go” App Store app.
-
-**Good fit if you:**
-
-- Run **macOS 15+ on Apple Silicon**
-- Want **on-device** dictation with audio that never leaves your Mac
-- Are fine with `./scripts/setup_env.sh` + `./scripts/build_macapp.sh`
+**For Apple Silicon Mac users & developers** who want 100% local voice dictation and real-time Chinese ↔ English/French cursor translation without cloud subscriptions.
 
 **Not a good fit if you:**
 
-- Need a one-click Mac App Store install
-- Use an Intel Mac or macOS 14 or older
+- Use **Windows, Linux, or an Intel Mac**, or macOS 14 or older
 - Won’t grant **Accessibility** (required to inject text at the cursor) or **Input Monitoring** (required for the global **⌥Z** shortcut)
 
-Distribution: **open source on GitHub + self-build** ([LICENSE](LICENSE)).
+Distribution: **MIT open source on GitHub** ([LICENSE](LICENSE)).
 
 ---
 
@@ -58,7 +95,7 @@ Distribution: **open source on GitHub + self-build** ([LICENSE](LICENSE)).
 | **ASR logic** | `asr/` core | Derived from ASR-QWEN; see [NOTICE](NOTICE) |
 | **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | Local inference | Apache-2.0 (see upstream repos) |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | Default ASR model | Downloaded from Hugging Face on first run; follow model card / Qwen terms |
-| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU neural VAD | MIT (~2.2 MB ONNX auto-cached on first run; falls back to RMS if absent) |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU neural VAD | MIT (~2.1 MB ONNX bundled in app; falls back to RMS if absent) |
 | **numpy**, **sounddevice** | Audio / numerics | Upstream licenses (BSD / MIT) |
 | **PortAudio** (optional system dep) | Mic backend | [portaudio.com](http://www.portaudio.com/) |
 
@@ -66,7 +103,9 @@ Model weights are **not** shipped in this repo. First launch downloads ~**3 GB**
 
 ---
 
-## Requirements
+## Build from Source (For Developers)
+
+> Normal users can skip this section and use **Quick Install** above.
 
 | Item | Requirement |
 |------|-------------|
@@ -74,12 +113,10 @@ Model weights are **not** shipped in this repo. First launch downloads ~**3 GB**
 | Python | **3.11+** (3.12 recommended; 3.14 tested locally) |
 | RAM | 16 GB recommended (0.6B model) |
 | Tools | Xcode **Command Line Tools** (`xcode-select --install`) — **not** full Xcode.app |
-| Build | **`scripts/build_macapp.sh`** (`swiftc`) — no `.xcodeproj` in repo |
+| Build | **`scripts/build_macapp.sh`** (`swiftc`) or **`scripts/build_release.sh`** — no `.xcodeproj` in repo |
 | Optional | [Homebrew](https://brew.sh) (for PortAudio) |
 
----
-
-## First-time setup
+### First-time source setup
 
 ### 1. Clone
 

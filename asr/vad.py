@@ -112,7 +112,7 @@ def resolve_silero_onnx_path(
     local_path: str = "",
     download_fn: Callable[..., str] | None = None,
 ) -> Path:
-    """按「显式本地路径 → 本地 HF 缓存 → 联网下载」顺序解析 Silero ONNX 权重。"""
+    """按「显式本地路径 → 内置资源 → 本地 HF 缓存 → 联网下载(含镜像回退)」顺序解析 Silero ONNX 权重。"""
     explicit = local_path.strip()
     if explicit:
         candidate = Path(explicit).expanduser()
@@ -120,6 +120,16 @@ def resolve_silero_onnx_path(
             return candidate
         raise FileNotFoundError(f"configured Silero VAD model not found: {candidate}")
 
+    if (
+        download_fn is None
+        and repo_id == "onnx-community/silero-vad"
+        and filename == "onnx/model.onnx"
+    ):
+        bundled = Path(__file__).resolve().parent / "assets" / "silero_vad.onnx"
+        if bundled.is_file():
+            return bundled
+
+    custom_fn = download_fn is not None
     if download_fn is None:
         from huggingface_hub import hf_hub_download as download_fn
 
@@ -131,7 +141,12 @@ def resolve_silero_onnx_path(
     except Exception:
         pass
 
-    downloaded = download_fn(repo_id=repo_id, filename=filename)
+    if custom_fn:
+        downloaded = download_fn(repo_id=repo_id, filename=filename)
+    else:
+        from asr.model_download import download_hf_file_with_mirror
+
+        downloaded = download_hf_file_with_mirror(repo_id, filename)
     path = Path(downloaded)
     if not path.is_file():
         raise FileNotFoundError(f"downloaded Silero VAD model missing: {path}")
