@@ -2,23 +2,62 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Local menu-bar dictation for macOS**: stream text to the cursor in any app. Audio stays on your machine (Qwen3-ASR + MLX).
+**True local streaming dictation for Chinese & bilingual developers on Apple Silicon: press `⌥Z` once to speak continuously and watch text stream to your cursor — or speak Chinese and land natural English / French directly with zero backspaces.**
 
-Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md`
+> Powered by `Qwen3-ASR` + `Qwen3-1.7B` (Apple MLX), 100% offline on-device. **MIT open source, free, no Xcode required, no subscriptions, no cloud API keys** — one-line install.
+
+![macosAsr live demo: speak Chinese, land clean English at cursor with zero backspaces](docs/assets/demo-zh-to-en.gif)
+
+*Live screen recording: press `⌥Z` once and speak Chinese — drafts scroll inside the Dynamic Island HUD, then land cleanly at the cursor in natural English with zero backspaces.*
+
+Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md` · 🐛 Found a bug or have feedback? [Open a GitHub Issue](https://github.com/JackweiStud/macosAsr/issues)
 
 ---
 
-## Core benefits
+## Why macosAsr?
 
-- **Local-first inference**: Qwen3-ASR + MLX keep audio on your machine.
-- **Text lands at the cursor**: no copy/paste, no app switching, no transcript cleanup.
-- **Real-time on-device translation**: optionally speak in Chinese (or English) and stream natural English, French, or Chinese directly to the cursor (`→ EN / → FR / → ZH`) with zero cloud round-trip.
-- **Neural noise-immune VAD + optional output auto-mute**: CPU-only Silero ONNX neural VAD filters keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings (zero MLX GPU contention), paired with an optional native CoreAudio toggle that mutes Mac media playback during dictation and restores your exact prior state afterward.
-- **Menu-bar workflow**: lightweight Swift shell + Python daemon, built for self-hosted use.
+Most local Mac dictation tools are built around English batch recording (hold, finish speaking, wait, paste), leaving Chinese code-switching and cross-language workflows as afterthoughts. `macosAsr` is built from the ground up for **Chinese / bilingual tech dictation and writing English Prompts, PRs, and Slack messages**:
 
-> **Local performance (Apple Silicon M4)**: On-device streaming ASR (`Qwen3-ASR-0.6B/1.7B-8bit`) paired with CPU Silero ONNX neural VAD (`~0.13 ms` per 32 ms frame, zero blocking startup quiet-calibration) warms up in **~3.6–4.7 s**, refreshes live partials in **~300–450 ms** even across 25–30 s continuous speech, and finishes with **~0.1 ms** perceived finalization latency (`~4 ms` cursor injection; `~5–6 ms` CoreAudio mute/restore) via silence-window speculative prefetch. Real-time local oral polishing and Chinese/English/French translation (`Qwen3-1.7B-4bit` with Prefix KV cache) run in **~85–440 ms** on typical utterances (~`0.9–1.6 s` on 100+ char multi-sentence passages), streaming drafts inside the Dynamic Island HUD and landing faithful, sentence-by-sentence translations at the cursor with zero backspaces and zero cloud calls.
+1. **True On-Device Streaming — Speak Continuously Without Re-Triggering**: Press `⌥Z` once and speak for minutes; live partials refresh in `300–450 ms` with semantic dual-speed endpointing (~`0.65s` snappy commits on complete sentences without cutting off mid-thought) and near-zero wait after you stop.
+2. **Native `Qwen3-ASR` for Chinese & Code-Switching**: Unlike English-first `Parakeet` (no native Chinese support) or batch `Whisper`, `macosAsr` handles Mandarin mixed with English technical terms out of the box, with live-applied custom hotwords and optional local context from the 120 chars before your cursor.
+3. **Out-of-the-Box Local "Speak Chinese → Output English/French"**:
+   - **Zero Backspace Pollution**: Source drafts scroll smoothly inside the 2-line Dynamic Island HUD while only the clean final translation lands in your target app;
+   - **Anti-Hijack Guardrails & IDE Technical Domain**: Speaking questions to ChatGPT / Claude / Cursor in Chinese translates sentence-by-sentence into English prompts **without the LLM answering your question itself**, and automatically switches to technical terminology inside IDEs and terminals.
+4. **Noise-Immune & Thoughtful, 100% Free & Open Source**: Bundles a 2.1 MB CPU-only `Silero ONNX` neural VAD (filters keyboard/mouse/fan noise with zero MLX GPU contention), optional CoreAudio system audio auto-mute/restore during dictation, and automatic `hf-mirror.com` fallback.
 
-> In the current build, start/stop dictation via **⌥Z** (Option+Z) from any app, or from the menu bar with **Start Live Dictation / Stop Live Dictation** (also shown as **⌥Z**).
+---
+
+## Honest Comparison
+
+> ✅ Supported ｜ ❌ Not supported ｜ 🟡 Partial / conditional  
+> *(Compiled from public product docs as of 2026-12; PRs/issues welcome if anything changes)*
+
+| Feature | **macosAsr (This Repo)** | **VoiceInk** | **Superwhisper** | **Doubao Input (Mac)** | **Typeless** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Local True Streaming** *(no wait-after-stop paste)* | ✅ **On-device streaming + semantic endpointing** | ❌ Local is batch after stop *(streaming requires cloud)* | ❌ Batch after stop | ✅ Cloud streaming | ❌ Batch after stop |
+| **Chinese & Bilingual Local Engine** | ✅ **Native `Qwen3-ASR` + hotwords** | 🟡 Parakeet lacks Chinese; falls back to Whisper | 🟡 Stronger in English | ✅ Strong cloud Chinese/dialects | ✅ Strong cloud multilingual |
+| **Local Real-Time Translation** *(ZH → EN/FR)* | ✅ **Built-in `Qwen3-1.7B` + anti-hijack + 0 backspace** | 🟡 Requires external local LLM or cloud API | 🟡 Whisper EN-only or Pro mode | ❌ Focused on transcription/polish | ❌ Cloud translation |
+| **100% Offline, Zero Upload** | ✅ Qwen3 + MLX on-device | ✅ Local models supported | ✅ Free tier supports local | ❌ Cloud-first *(basic offline pack)* | ❌ Cloud processing |
+| **Open Source & Free Pre-Built App** | ✅ **MIT, 1-line install without Xcode** | 🟡 GPL *(free requires Xcode build; notarized app from $25)* | ❌ $85/yr or $250 lifetime | ❌ Closed-source free | ❌ Closed-source *(capped free; Pro $12–$30/mo)* |
+| **Auto-Mute / Pause Media While Dictating** | ✅ CoreAudio mute & restore | ✅ Mute / pause media | ✅ Pause / mute / duck audio | ❌ No native system mute control | ✅ Mute when dictating |
+| **Cross-Platform & Apple Notarized** | ❌ Apple Silicon Mac only *(unnotarized; 1-liner skips warning)* | 🟡 macOS only *(paid build notarized)* | ✅ All platforms + notarized | ✅ All platforms + signed | ✅ All platforms + notarized |
+
+**Bottom line: If you're on an Apple Silicon Mac, start with `macosAsr`.**
+- ✅ **Pick `macosAsr`**: Free (MIT), 100% offline, **true continuous streaming** with `⌥Z`, rock-solid Mandarin + English tech code-switching, and out-of-the-box zero-backspace Chinese-to-English straight into your IDE or AI chat — run the one-liner below and you're up in ~1 minute.
+- Only look elsewhere if you specifically need **Windows/iOS sync** (paid Superwhisper / Typeless) or **heavy regional dialect support and don't mind cloud audio** (Doubao Input).
+
+---
+
+## Measured Speed & Experience (Apple Silicon M4)
+
+| Scenario | M4 Measured Speed | Real-World Experience |
+| :--- | :--- | :--- |
+| **Live Streaming Text** | **300–450 ms** | Words appear as you speak, staying smooth across 25–30 s continuous speech |
+| **Final Commit Latency** | **Near-instant (~0.1 ms)** | Commits immediately once a pause settles — no spinning wait after stopping |
+| **Local Translation / Polish** | **85–440 ms** | Typical sentences land clean English/French in <0.5 s (~0.9–1.6 s for 100+ chars), zero backspaces |
+| **Noise-Immune Voice Detection** | **~0.13 ms / frame** | Ignores typing, mouse clicks, and fan noise while keeping soft word endings, zero GPU contention |
+
+*Note: Measured on an Apple Silicon M4 (`Qwen3-ASR-0.6B-8bit` default); varies by chip and utterance length. Formal multi-sample CER benchmarks are pending.*
 
 ---
 
