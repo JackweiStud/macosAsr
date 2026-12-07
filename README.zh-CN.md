@@ -13,9 +13,10 @@
 - **本地推理**：Qwen3-ASR + MLX，音频不出本机。
 - **说哪写哪**：识别结果直接写到当前 App 的光标处，不用复制、切换、再粘贴。
 - **端侧实时跨语种翻译**：可选「中说英出 / 中说法出 / 英说中出」等模式，菜单栏一键热切换（`→ EN / → FR / → ZH`），零云端往返延迟直接把自然译文注入光标。
+- **神经网络抗噪 VAD + 可选外放自动静音**：默认启用 CPU 单线程 Silero ONNX 神经网络 VAD（过滤敲键盘/点击/风扇/环境杂音、保留轻声尾字、零 MLX GPU 竞争），并支持在设置中一键开启听写期 CoreAudio 自动静音系统外放、结束精准还原。
 - **菜单栏常驻**：轻量 Swift 壳 + Python Daemon，适合开发者自建，不依赖 App Store。
 
-> **本机实测性能（Apple Silicon M4）**：端侧流式语音识别（`Qwen3-ASR-0.6B/1.7B-8bit`）冷启动约 **3.6–4.2 秒**，即使连续口述 25–30 秒长段也能以 **~300–450 ms** 实时刷新，并借助句末静音预取实现 **~0.1 ms** 定稿感知延迟（光标注入约 **4 ms**）。本地口语顺稿与中/英/法实时翻译（`Qwen3-1.7B-4bit` + Prefix KV 缓存）在常规句子仅需 **~85–440 ms**（百字以上多句长段约 **0.9–1.6 秒**），跨语种草稿在灵动岛悬浮 HUD 内逐行预览，停嘴即零退格、逐句忠实落盘译文，全程零云端调用。
+> **本机实测性能（Apple Silicon M4）**：端侧流式语音识别（`Qwen3-ASR-0.6B/1.7B-8bit`）搭配 CPU Silero ONNX 神经网络 VAD（每 32 ms 帧 **~0.13 ms**、启动免等待安静校准）冷启动约 **3.6–4.7 秒**，即使连续口述 25–30 秒长段也能以 **~300–450 ms** 实时刷新，并借助句末静音预取实现 **~0.1 ms** 定稿感知延迟（光标注入约 **4 ms**，CoreAudio 自动静音/还原约 **5–6 ms**）。本地口语顺稿与中/英/法实时翻译（`Qwen3-1.7B-4bit` + Prefix KV 缓存）在常规句子仅需 **~85–440 ms**（百字以上多句长段约 **0.9–1.6 秒**），跨语种草稿在灵动岛悬浮 HUD 内逐行预览，停嘴即零退格、逐句忠实落盘译文，全程零云端调用。
 
 > 当前版本可通过全局快捷键 **⌥Z**（Option+Z）在任意 App 中 Start/Stop，也可从菜单栏 **Start Live Dictation / Stop Live Dictation** 触发（菜单中同样显示 **⌥Z**）。
 
@@ -57,6 +58,7 @@
 | **ASR 逻辑来源** | `asr/` 核心 | 衍生自 ASR-QWEN，见 [NOTICE](NOTICE) |
 | **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | 本地推理 | Apache-2.0（以其仓库为准） |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | 默认语音识别模型 | 首次运行从 Hugging Face 下载；遵守模型卡片与 Qwen 许可 |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU 神经网络 VAD | MIT（首次运行自动缓存 ~2.2 MB ONNX；缺失时自动回退 RMS） |
 | **numpy**, **sounddevice** | 音频与数值 | 各自上游许可（BSD / MIT） |
 | **PortAudio**（系统可选依赖） | 麦克风后端 | 见 [portaudio.com](http://www.portaudio.com/) |
 
@@ -95,6 +97,7 @@ cd macosAsr
 会创建 `.venv/` 并安装 `requirements.txt` 中的固定版本：
 
 - `mlx` / `mlx-audio` — 本地 ASR
+- `onnxruntime` — CPU Silero 神经网络 VAD（缺失时自动优雅降级为 RMS）
 - `numpy` / `sounddevice` — 音频采集
 
 **若麦克风无数据**，安装 PortAudio：
@@ -127,9 +130,9 @@ brew install portaudio
 ./scripts/launch_macapp.sh
 ```
 
-菜单栏出现 **`⏳ ASR`**（首次未缓存模型下载时实时显示 **`⏳ 42%`** 及悬浮下载进度）→ 本地已缓存模型时约 **3.5–4 秒** 变为 **`🎤 ASR`**（并行底噪采样校准 + 单次原生流式预热，启动瞬间保持简短安静即可）。
+菜单栏出现 **`⏳ ASR`**（首次未缓存模型下载时实时显示 **`⏳ 42%`** 及悬浮下载进度）→ 本地已缓存模型时约 **3.5–4.7 秒** 变为 **`🎤 ASR`**（单次原生流式预热 + Silero ONNX 神经网络 VAD 加载，启动零阻塞等待安静校准）。
 
-> **无需** 手动运行 `python -m asr_daemon`，App 会自动启动。若环境噪音变化（如切换咖啡馆/开空调），空闲时可随时点菜单栏 **Recalibrate Noise…** 原地重校准 3 秒，无需重启。
+> **无需** 手动运行 `python -m asr_daemon`，App 会自动启动。默认启用 Silero 神经网络 VAD 后无需因环境噪声变化频繁校准；如需刷新 HUD 声波刻度或在 RMS 回退模式下重测底噪，空闲时仍可随时点菜单栏 **Recalibrate Noise…** 原地重校准 3 秒，无需重启。
 
 ### 6. 授权辅助功能（一次性）
 
@@ -242,8 +245,7 @@ cd /path/to/macosAsr
 
 **流式、神经 VAD 与断句机制（当前默认启用）**：
 
-- **Silero ONNX 神经网络 VAD（纯 CPU 推理 + 自动优雅降级）**：使用轻量 `silero_vad.onnx`（~2.2 MB，`onnxruntime` 单线程 CPU 每 32 ms 帧约 `~0.13 ms`，零 MLX GPU 竞争）+ 双阈值迟滞（`0.50` 触发 / `0.35` 释放）判断真实人声，精准滤除键盘敲击、鼠标点击、空调/风扇与突发杂音，保留轻声尾字，且启动无需等待 3 秒安静校准；若缺失运行环境或显式配置 `MACOSASR_VAD_BACKEND=rms` / 固定 RMS 阈值时自动无缝回退原 RMS 门限。
-
+- **Silero ONNX 神经网络 VAD（纯 CPU 推理 + 自动优雅降级）**：使用轻量 `silero_vad.onnx`（~2.2 MB，`onnxruntime` 单线程 CPU 每 32 ms 帧约 `~0.13 ms`，零 MLX GPU 竞争）+ 双阈值迟滞（`0.50` 触发 / `0.35` 释放）判断真实人声，精准滤除键盘敲击、鼠标点击、空调/风扇与突发杂音，保留轻声尾字，且启动无需等待 3 秒安静校准；支持通过 `MACOSASR_VAD_BACKEND` / `MACOSASR_VAD_SPEECH_THRESHOLD` / `MACOSASR_VAD_RELEASE_THRESHOLD` / `MACOSASR_VAD_SILERO_MODEL` 微调或强制切换 RMS，缺失运行环境时自动无缝回退原 RMS 门限。
 - **Qwen3-ASR 原生 8 秒块缓存 + 三层 KV + 静音期推测预跑引擎**：缓存已完成 8 秒音频编码块，单次因果前向冻结静态提示词与已完成 8 秒音频块 KV；首帧以 `≥ 0.45s` 有效人声触发并带 10-token 提示词回声早停 + **`~34 ms` 原地零提示词 GPU 恢复**（复用已编码音频特征与多槽位提示词 KV，真说话即时恢复不丢帧、纯呼吸杂音静默过滤）；停嘴 `0.32s` 后在静音期内后台预跑定稿与顺稿，定稿瞬间 `final_ms ≈ 0.1 ms` 零等待命中。
 - **语义标点双速断句**：完整陈述句 / 问句及闭合中文「……的。」句式在默认 `1.5s` 档下约 **`0.65s`** 即干脆定稿；遇到逗号、连接词或未闭合定语/思考停顿自动保持完整 `Sentence end wait`，防止抢话切句。
 - **原子 AX + 分块 CGEvent 文本注入与句间空格**：在原生文本框优先走校验过的原子 Accessibility 区间替换（`< 1 ms` 零闪烁），Electron/WebView 自动回退至 UTF-16 分块 `CGEvent` + 大段退格节流防丢键；并在同一连续会话的英文/法文句子间自动补 1 个空格（中文句子与用户按键/点击中断后不误加）。
@@ -259,7 +261,7 @@ cd /path/to/macosAsr
 | PortAudio | 麦克风采集 | `brew install portaudio` |
 | Command Line Tools | 编译 Swift App | `xcode-select --install` |
 | `macosAsr Local` 证书 | 稳定签名 | `./scripts/create_codesign_cert.sh` |
-| MLX 模型 | 首次下载 ~3GB | 首次启动自动从 HuggingFace 拉取 |
+| MLX / ONNX 模型 | 首次下载 ~3 GB（ASR）+ ~2.2 MB（Silero VAD） | 首次启动自动从 HuggingFace 拉取并缓存 |
 
 Python 包见 [`requirements.txt`](requirements.txt)。
 

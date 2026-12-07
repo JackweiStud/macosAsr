@@ -13,9 +13,10 @@ Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md`
 - **Local-first inference**: Qwen3-ASR + MLX keep audio on your machine.
 - **Text lands at the cursor**: no copy/paste, no app switching, no transcript cleanup.
 - **Real-time on-device translation**: optionally speak in Chinese (or English) and stream natural English, French, or Chinese directly to the cursor (`→ EN / → FR / → ZH`) with zero cloud round-trip.
+- **Neural noise-immune VAD + optional output auto-mute**: CPU-only Silero ONNX neural VAD filters keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings (zero MLX GPU contention), paired with an optional native CoreAudio toggle that mutes Mac media playback during dictation and restores your exact prior state afterward.
 - **Menu-bar workflow**: lightweight Swift shell + Python daemon, built for self-hosted use.
 
-> **Local performance (Apple Silicon M4)**: On-device streaming ASR (`Qwen3-ASR-0.6B/1.7B-8bit`) warms up in **~3.6–4.2 s**, refreshes live partials in **~300–450 ms** even across 25–30 s continuous speech, and finishes with **~0.1 ms** perceived finalization latency (`~4 ms` cursor injection) via silence-window speculative prefetch. Real-time local oral polishing and Chinese/English/French translation (`Qwen3-1.7B-4bit` with Prefix KV cache) run in **~85–440 ms** on typical utterances (~`0.9–1.6 s` on 100+ char multi-sentence passages), streaming drafts inside the Dynamic Island HUD and landing faithful, sentence-by-sentence translations at the cursor with zero backspaces and zero cloud calls.
+> **Local performance (Apple Silicon M4)**: On-device streaming ASR (`Qwen3-ASR-0.6B/1.7B-8bit`) paired with CPU Silero ONNX neural VAD (`~0.13 ms` per 32 ms frame, zero blocking startup quiet-calibration) warms up in **~3.6–4.7 s**, refreshes live partials in **~300–450 ms** even across 25–30 s continuous speech, and finishes with **~0.1 ms** perceived finalization latency (`~4 ms` cursor injection; `~5–6 ms` CoreAudio mute/restore) via silence-window speculative prefetch. Real-time local oral polishing and Chinese/English/French translation (`Qwen3-1.7B-4bit` with Prefix KV cache) run in **~85–440 ms** on typical utterances (~`0.9–1.6 s` on 100+ char multi-sentence passages), streaming drafts inside the Dynamic Island HUD and landing faithful, sentence-by-sentence translations at the cursor with zero backspaces and zero cloud calls.
 
 > In the current build, start/stop dictation via **⌥Z** (Option+Z) from any app, or from the menu bar with **Start Live Dictation / Stop Live Dictation** (also shown as **⌥Z**).
 
@@ -57,6 +58,7 @@ Distribution: **open source on GitHub + self-build** ([LICENSE](LICENSE)).
 | **ASR logic** | `asr/` core | Derived from ASR-QWEN; see [NOTICE](NOTICE) |
 | **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | Local inference | Apache-2.0 (see upstream repos) |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | Default ASR model | Downloaded from Hugging Face on first run; follow model card / Qwen terms |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU neural VAD | MIT (~2.2 MB ONNX auto-cached on first run; falls back to RMS if absent) |
 | **numpy**, **sounddevice** | Audio / numerics | Upstream licenses (BSD / MIT) |
 | **PortAudio** (optional system dep) | Mic backend | [portaudio.com](http://www.portaudio.com/) |
 
@@ -95,6 +97,7 @@ cd macosAsr
 Creates `.venv/` and installs pinned packages from `requirements.txt`:
 
 - `mlx` / `mlx-audio` — local ASR
+- `onnxruntime` — CPU Silero neural VAD (automatically falls back to RMS if unavailable)
 - `numpy` / `sounddevice` — audio capture
 
 If the mic produces no data, install PortAudio:
@@ -129,9 +132,9 @@ Expected: `Signed with: macosAsr Local`
 ./scripts/launch_macapp.sh
 ```
 
-Menu bar shows **`⏳ ASR`** (or **`⏳ 42%`** with floating progress capsule on first-time model download), then **`🎤 ASR`** in ~**3.5–4s** once models are cached (parallel noise calibration + single-pass native warmup — stay quiet briefly).
+Menu bar shows **`⏳ ASR`** (or **`⏳ 42%`** with floating progress capsule on first-time model download), then **`🎤 ASR`** in ~**3.5–4.7s** once models are cached (single-pass native warmup + Silero ONNX neural VAD load — no blocking 3s quiet calibration required).
 
-> You do **not** need to run `python -m asr_daemon` manually; the app starts it. If ambient noise changes later, click **Recalibrate Noise…** in the menu bar while idle for an instant 3s recalibration without restarting.
+> You do **not** need to run `python -m asr_daemon` manually; the app starts it. With Silero neural VAD active by default, ambient noise shifts rarely require recalibration; you can still click **Recalibrate Noise…** while idle to refresh the HUD waveform scale or RMS fallback threshold without restarting.
 
 ### 6. Accessibility (once)
 
@@ -244,8 +247,7 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 
 **Streaming, neural VAD & endpointing (enabled by default)**:
 
-- **Silero ONNX neural VAD (CPU-only + automatic RMS fallback)**: runs `silero_vad.onnx` (~2.2 MB via single-thread `onnxruntime` CPU, `~0.13 ms` per 32 ms frame, zero MLX GPU contention) with dual-threshold hysteresis (`0.50` enter / `0.35` release) to ignore keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings without blocking startup for 3s quiet calibration; automatically falls back to RMS when unavailable or when `MACOSASR_VAD_BACKEND=rms` is set.
-
+- **Silero ONNX neural VAD (CPU-only + automatic RMS fallback)**: runs `silero_vad.onnx` (~2.2 MB via single-thread `onnxruntime` CPU, `~0.13 ms` per 32 ms frame, zero MLX GPU contention) with dual-threshold hysteresis (`0.50` enter / `0.35` release) to ignore keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings without blocking startup for 3s quiet calibration; configurable via `MACOSASR_VAD_BACKEND`, `MACOSASR_VAD_SPEECH_THRESHOLD`, `MACOSASR_VAD_RELEASE_THRESHOLD`, and `MACOSASR_VAD_SILERO_MODEL`, and automatically falls back to RMS when unavailable.
 - **Native Qwen3-ASR 8s block-cached + 3-layer KV + speculative streaming**: caches completed 8s `AudioEncoder` blocks, freezes static prompt + completed 8s audio block KV in a single causal pass, gates the first partial on `≥ 0.45s` voiced speech with 10-token prompt-echo early-abort + in-place `~34 ms` zero-prompt GPU recovery (reusing cached audio features & dual-slot prompt KV so real speech is never dropped while silent breath echoes are cleanly suppressed), and speculatively prefetches final ASR + oral polish during the trailing silence window (`0.32s+`) for `~0.1 ms` finalization tail latency.
 - **Semantic dual-speed endpointing**: closes complete declarative/question sentences (including closed Mandarin `……的。` predicates) quickly (`0.65s` on the default `1.5s` end-wait) while holding the full configured `Sentence end wait` on mid-thought pauses, conjunctions, or unfinished modifiers.
 - **Atomic AX + chunked CGEvent injection with inter-sentence spacing**: uses verified atomic Accessibility range replacement (`< 1 ms`, zero flicker) on native text inputs, falls back seamlessly to chunked UTF-16 `CGEvent` injection with paced bulk-backspace on Electron/WebView apps, and automatically inserts a single space between consecutive uninterrupted Latin-script sentences without affecting Chinese text or post-click/newline input.
@@ -261,7 +263,7 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 | PortAudio | Microphone | `brew install portaudio` |
 | Command Line Tools | Swift build | `xcode-select --install` |
 | `macosAsr Local` cert | Stable signing | `./scripts/create_codesign_cert.sh` |
-| MLX model | ~3 GB first download | Auto from Hugging Face on first run |
+| MLX / ONNX models | ~3 GB (ASR) + ~2.2 MB (Silero VAD) first download | Auto from Hugging Face on first run |
 
 See [`requirements.txt`](requirements.txt) for pinned Python versions.
 
