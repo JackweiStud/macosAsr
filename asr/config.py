@@ -56,7 +56,8 @@ class AsrConfig:
     streaming_seal_min_seconds: float = 40.0  # 超长连续口述遇短停顿可安全封窗的起始时长
     streaming_max_audio_seconds: float = 48.0  # 单段原生流式音频上限（超限封窗并续写）
     speculative_final_prefetch_enabled: bool = True  # 静音等待期内提前推测运行 final + 顺稿，定稿瞬间零等待命中
-    speculative_prefetch_silence_seconds: float = 0.32  # 停嘴超过该时长即在后台预跑（略大于尾部保留静音 0.30s）
+    speculative_prefetch_silence_seconds: float = 0.32  # 停嘴超过该时长即在后台预跑 Stage 1（final ASR）
+    speculative_polish_lead_seconds: float = 0.75  # 距预期断句剩余 ≤ 该时长时才跑 Stage 2（顺稿/翻译），避免句中思考停顿被长 LLM 阻塞
 
     # --- VAD ---
     # 1B：默认启用 Silero ONNX 神经网络 VAD（纯 CPU 推理，零 MLX GPU 竞争）；
@@ -94,6 +95,10 @@ class AsrConfig:
     stream_min_chunk_duration: float = 1.0  # 最小分块时长
     warmup_enabled: bool = True  # 启动时用静音跑一次推理预热
     warmup_audio_seconds: float = 1.0  # 预热音频时长
+    # --- 会话启动按需预热（降低空闲后首句延迟，真实语音优先）---
+    session_warmup_enabled: bool = True  # ⌥Z 开启会话后在 MLX 工作线程按需预建 Prompt KV / 唤醒冷页
+    session_warmup_idle_seconds: float = 30.0  # 距上次 ASR 推理超过该空闲秒数时同步轻触 AudioEncoder
+    session_warmup_encoder_frames: int = 20  # 空闲恢复时 AudioEncoder 最小预热帧数（20 帧 ≈ 0.2s）
     min_final_chars: int = 2  # final 最短字符数，过短丢弃
     filter_fillers: bool = True  # 是否过滤「嗯/啊」等填充词
 
@@ -165,6 +170,8 @@ class AsrConfig:
             f"stream_min_chunk_duration={self.stream_min_chunk_duration:.2f} "
             f"warmup_enabled={self.warmup_enabled} "
             f"warmup_audio={self.warmup_audio_seconds:.2f}s "
+            f"session_warmup={self.session_warmup_enabled} "
+            f"session_warmup_idle={self.session_warmup_idle_seconds:.0f}s "
             f"min_final_chars={self.min_final_chars} "
             f"filter_fillers={self.filter_fillers} "
             f"oral_polish={self.oral_polish_enabled} "

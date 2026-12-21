@@ -96,6 +96,9 @@ class SessionController(EventCallback):
             }
         )
         self._engine.set_listening(True)
+        warmup_fn = getattr(self._engine, "request_session_warmup", None)
+        if callable(warmup_fn):
+            warmup_fn()
         logger.info(
             "session_started id=%s lang=%s out_lang=%s base_ctx_chars=%s session_ctx_chars=%s",
             self._session_id,
@@ -136,6 +139,7 @@ class SessionController(EventCallback):
     def on_partial(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
         if self._session_id is None:
             return
+        now_unix = time.time()
         self._emit(
             {
                 "protocol": 1,
@@ -143,9 +147,10 @@ class SessionController(EventCallback):
                 "session_id": self._session_id,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
+                "emitted_at": now_unix,
                 "text": text,
                 "translation_active": self._config.translation_active,
-                "ts": time.time(),
+                "ts": now_unix,
             }
         )
 
@@ -155,6 +160,7 @@ class SessionController(EventCallback):
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
         if self._session_id is None:
             return
+        now_unix = time.time()
         self._emit(
             {
                 "protocol": 1,
@@ -162,8 +168,9 @@ class SessionController(EventCallback):
                 "session_id": self._session_id,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
+                "emitted_at": now_unix,
                 "text": text,
-                "ts": time.time(),
+                "ts": now_unix,
             }
         )
         context_text = text

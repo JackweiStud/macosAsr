@@ -91,6 +91,14 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
     if vad_silero_model_env:
         config.vad_silero_model_path = vad_silero_model_env.strip()
 
+    session_warmup_env = environ.get("MACOSASR_SESSION_WARMUP")
+    if session_warmup_env is not None:
+        config.session_warmup_enabled = _env_flag_enabled(session_warmup_env)
+
+    session_warmup_idle_env = environ.get("MACOSASR_SESSION_WARMUP_IDLE_SECONDS")
+    if session_warmup_idle_env:
+        config.session_warmup_idle_seconds = max(0.0, float(session_warmup_idle_env))
+
     vad_soft_max_env = environ.get("MACOSASR_VAD_SOFT_MAX_UTTERANCE")
     if vad_soft_max_env:
         config.vad_soft_max_utterance_seconds = max(0.0, float(vad_soft_max_env))

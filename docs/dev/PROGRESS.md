@@ -30,6 +30,9 @@
 11. **1B 局部底座优化 — Silero ONNX 神经网络 VAD + 可选 CoreAudio 听写自动静音**：
     - `asr/vad.py` + `asr/partial_engine.py` + `asr/config.py`：引入单线程 CPU `onnxruntime` + `silero_vad.onnx`（~2.2 MB、每 32 ms 帧 ~0.13 ms、零 MLX GPU 竞争），桥接 20 ms 音频块至 512 采样点 + 64 采样点上下文并加入 `0.50/0.35` 双阈值迟滞，精准拦截敲键盘/鼠标/白噪/突发杂音且启动零阻塞校准；显式 `vad_rms_threshold > 0` / `MACOSASR_VAD_BACKEND=rms` 或无依赖时自动无缝回退 RMS，既有流式/断句/顺稿/翻译/注入模块零破坏
     - `MacApp/macosAsrApp/SystemAudioMuter.swift` + `AppConfig.swift` + `SettingsWindowController.swift` + `AppDelegate.swift`：原生 CoreAudio 可选「听写期间自动静音系统外放」开关（默认关闭，不接管用户原本已静音的设备、不支持静音的 HDMI/虚拟声卡静默跳过、听写结束/异常/设置热关/⌘Q 退出均精准还原）
+12. **全链路防偶发卡顿 + 统一三段延迟计时 + 受保护文本注入与手动找回**：
+    - `asr/streaming_decoder.py` + `asr/oral_polisher.py` + `asr/partial_engine.py` + `asr_daemon/session.py` + `LiveDictationController.swift`：统一以 `utterance_started_at` 为起点补充 daemon 发出（`emitted_at`）、Swift 收到、首次写入成功 / HUD 草稿分离三段耗时与会话级无草稿/取消/写入失败/无结果汇总；上线按需单次会话预热（Prompt KV + 30s+ 空闲恢复时触摸 `AudioEncoder` 与 `OralPolisher` 权重页，真实语音到达立即让路）、会话内保留 MLX Metal 缓冲池、以及两段式可打断静音推测预跑（`0.32s` 仅先跑极速 ASR，顺稿/翻译推迟至距断句阈值 `0.75s` 内，且队列积压指标入日志）
+    - `TextInjector.swift` + `InjectionStateMachine.swift` + `FloatingHUDController.swift` + `AppDelegate.swift`：注入结果细分为成功 / 安全输入阻断 / 不支持 AX / 目标冲突 / 写入不确定 / 已取消，逐句绑定焦点控件并在安全输入/密码框/密码管理器拦截全部路径且零缓存；AX 写入后回读异常绝不重试或回退 `CGEvent`，不可校验的非 AX 控件实时草稿改走 HUD 预览并仅单次前向落字，过滤回滚严格校验目标与后缀；新增 `UnconfirmedTextRecoveryStore` 内存单条找回缓冲（60s 过期 / 取消 / 退出清零，仅用户显式点击 HUD `Copy` 或菜单项时写剪贴板）
 
 ## Next actions（后续候选）
 
@@ -69,6 +72,7 @@
 | P2 回声零提示词恢复 + 窗口双域翻译 | ✅ | 4 槽位 `_PROMPT_KV_CACHE` + `clear_decode_state()` + `~34ms` 零提示词 GPU 回声原地恢复与单句连错降级；基于窗口标题的 `general` / `technical` 双域预缓存翻译 KV（跨点击保留窗口译域）；`Qwen3-ASR-1.7B-8bit` 实机验证 0 回声、100% 预跑命中 |
 | 跨语种灵动岛逐行滚动预览 + 忠实逐句翻译护栏 | ✅ | 跨语种草稿仅在 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚预览（锚定底边向上展开、满 3 行 `0.18s` 上推、目标输入框 0 中文写入/0 退格）；`<text>...</text>` 输入隔离严禁汇总与助手代答 + 译文 `cjk==0` / `answered_question` / 长句防压缩严检 + 自然起句不误杀 + 热词驱动术语保护 + 失败 1 次聚焦重试自愈 |
 | 1B：Silero 神经网络 VAD + 可选 CoreAudio 自动静音 | ✅ | `asr/vad.py` 单线程 CPU `onnxruntime` Silero VAD（双阈值迟滞 + 自动回退 RMS + 启动免等待）与 `SystemAudioMuter.swift` 原生 CoreAudio 听写自动静音/还原开关（默认关闭） |
+| 全链路防卡顿 + 受保护文本注入与手动找回 | ✅ | 统一三段延迟计时 + 按需单次会话预热 + 两段式可打断推测预跑 + 会话内保留 Metal 缓冲池；AX/安全输入/焦点/后缀/回读分级防误删与防重复 + 非 AX HUD 预览单次落字 + 60s 内存手动复制找回 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
 

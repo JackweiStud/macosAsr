@@ -226,7 +226,11 @@ final class FloatingHUDController {
         case calibrating
         case calibrationDone
         case calibrationFailed(String)
+        case recoveryNotice(message: String, canCopy: Bool)
     }
+
+    var onCopyRecovery: (() -> Void)?
+    var onDismissRecovery: (() -> Void)?
 
     private let panel: _NonActivatingHUDPanel
     private let rootView: _HUDRootView
@@ -247,6 +251,8 @@ final class FloatingHUDController {
     private let dividerLayer = CALayer()
     private let draftClipView = NSView()
     private let draftPreviewLabel = NSTextField(wrappingLabelWithString: "")
+    private let recoveryCopyButton = _NonActivatingHUDButton(title: "Copy")
+    private let recoveryDismissButton = _NonActivatingHUDButton(title: "×")
 
     private var presentation: Presentation = .hidden
     private var draftPreviewText: String?
@@ -400,7 +406,20 @@ final class FloatingHUDController {
         pillContainer.addSubview(routeBadgeView)
         pillContainer.addSubview(draftClipView)
 
+        recoveryCopyButton.isHidden = true
+        recoveryCopyButton.target = self
+        recoveryCopyButton.action = #selector(copyRecoveryClicked)
+        recoveryCopyButton.configurePillStyle(accent: true)
+        pillContainer.addSubview(recoveryCopyButton)
+
+        recoveryDismissButton.isHidden = true
+        recoveryDismissButton.target = self
+        recoveryDismissButton.action = #selector(dismissRecoveryClicked)
+        recoveryDismissButton.configurePillStyle(accent: false)
+        pillContainer.addSubview(recoveryDismissButton)
+
         rootView.pillContainer = pillContainer
+        rootView.actionButtons = [recoveryCopyButton, recoveryDismissButton]
         rootView.addSubview(pillContainer)
         panel.contentView = rootView
 
@@ -453,7 +472,16 @@ final class FloatingHUDController {
         render(presentation)
     }
 
-    /// Updates or clears the cross-language source draft shown inside the expanded Dynamic Island HUD.
+    @objc private func copyRecoveryClicked() {
+        onCopyRecovery?()
+    }
+
+    @objc private func dismissRecoveryClicked() {
+        onDismissRecovery?()
+    }
+
+    /// Updates or clears the live draft staged inside the expanded Dynamic Island HUD
+    /// (used for both cross-language previews and unverifiable non-AX targets).
     func updateDraftPreview(_ text: String?) {
         precondition(Thread.isMainThread)
         let normalized: String? = {
@@ -527,15 +555,17 @@ final class FloatingHUDController {
         }
 
         let activeDraftText: String? = {
-            guard ConfigManager.shared.isCrossLanguageOutput,
-                  let raw = draftPreviewText, !raw.isEmpty
-            else { return nil }
+            guard let raw = draftPreviewText, !raw.isEmpty else { return nil }
             return raw
         }()
         let expanded = (activeDraftText != nil) && (state == .polishing || {
             if case .listening = state { return true }
             return false
         }())
+        let showRecoveryActions: Bool = {
+            if case let .recoveryNotice(_, canCopy) = state { return canCopy }
+            return false
+        }()
 
         switch state {
         case .hidden:
@@ -617,6 +647,14 @@ final class FloatingHUDController {
             accentColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.34, alpha: 1.0)
             text = "Calibration failed"
             steadyTextWidth = nil
+        case let .recoveryNotice(message, canCopy):
+            showMeter = false
+            showProgress = false
+            accentColor = canCopy
+                ? NSColor(calibratedRed: 1.0, green: 0.68, blue: 0.20, alpha: 1.0)
+                : NSColor(calibratedRed: 1.0, green: 0.38, blue: 0.36, alpha: 1.0)
+            text = message
+            steadyTextWidth = nil
         }
 
         beaconView.accentColor = accentColor
@@ -631,9 +669,11 @@ final class FloatingHUDController {
         label.sizeToFit()
         meterView.isHidden = !showMeter
         progressView.isHidden = !showProgress
+        recoveryCopyButton.isHidden = !showRecoveryActions
+        recoveryDismissButton.isHidden = !showRecoveryActions
 
         if let activeDraftText, expanded {
-            let routeText = ConfigManager.shared.languageRouteBadge ?? "→ EN"
+            let routeText = ConfigManager.shared.languageRouteBadge ?? "Draft"
             routeBadgeLabel.stringValue = routeText
             routeBadgeLabel.sizeToFit()
             draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(activeDraftText)
@@ -642,6 +682,7 @@ final class FloatingHUDController {
         layoutCapsule(
             showMeter: showMeter,
             showProgress: showProgress,
+            showRecoveryActions: showRecoveryActions,
             steadyTextWidth: steadyTextWidth,
             expanded: expanded
         )
@@ -672,6 +713,7 @@ final class FloatingHUDController {
     private func layoutCapsule(
         showMeter: Bool,
         showProgress: Bool,
+        showRecoveryActions: Bool = false,
         steadyTextWidth: CGFloat?,
         expanded: Bool
     ) {
@@ -681,6 +723,7 @@ final class FloatingHUDController {
         let beaconSize: CGFloat = 12
         let meterWidth: CGFloat = showMeter ? 29 : 0
         let progressWidth: CGFloat = showProgress ? 54 : 0
+        let recoveryActionsWidth: CGFloat = showRecoveryActions ? 70 : 0
         let measuredTextWidth = ceil(label.frame.width)
         let textSlotWidth = max(measuredTextWidth, steadyTextWidth ?? 0)
 
@@ -699,7 +742,11 @@ final class FloatingHUDController {
             if showProgress {
                 compactWidth += progressWidth + 10
             }
-            pillWidth = max(minPillWidth, min(maxPillWidth, ceil(compactWidth)))
+            if showRecoveryActions {
+                compactWidth += recoveryActionsWidth + 10
+            }
+            let effectiveMaxWidth: CGFloat = showRecoveryActions ? 360 : maxPillWidth
+            pillWidth = max(minPillWidth, min(effectiveMaxWidth, ceil(compactWidth)))
             activePillHeight = compactPillHeight
             cornerRadius = compactPillHeight / 2.0
         }
@@ -714,8 +761,11 @@ final class FloatingHUDController {
             y: round(pillOrigin.y - shadowInsetBottom)
         )
 
-        panel.setFrame(NSRect(origin: panelOrigin, size: NSSize(width: panelWidth, height: panelHeight)), display: true)
-        rootView.frame = NSRect(origin: .zero, size: NSSize(width: panelWidth, height: panelHeight))
+        let targetPanelFrame = NSRect(origin: panelOrigin, size: NSSize(width: panelWidth, height: panelHeight))
+        if !panel.frame.equalTo(targetPanelFrame) {
+            panel.setFrame(targetPanelFrame, display: true)
+            rootView.frame = NSRect(origin: .zero, size: targetPanelFrame.size)
+        }
 
         let pillFrame = NSRect(x: shadowInsetX, y: shadowInsetBottom, width: pillWidth, height: activePillHeight)
         CATransaction.begin()
@@ -829,13 +879,24 @@ final class FloatingHUDController {
             routeBadgeView.isHidden = true
             draftClipView.isHidden = true
             lastDraftContentHeight = 0
-            let availableTextWidth = max(40, pillWidth - x - paddingRight - (showProgress ? progressWidth + 10 : 0))
+            let rightReserved = (showProgress ? progressWidth + 10 : 0) + (showRecoveryActions ? recoveryActionsWidth + 10 : 0)
+            let availableTextWidth = max(40, pillWidth - x - paddingRight - rightReserved)
             label.frame = NSRect(
                 x: x,
                 y: headerBaseY + round((headerHeight - labelHeight) / 2.0) + 0.5,
                 width: min(measuredTextWidth, availableTextWidth),
                 height: labelHeight
             )
+            if showRecoveryActions {
+                let dismissW: CGFloat = 20
+                let copyW: CGFloat = 44
+                let btnH: CGFloat = 20
+                let btnY = headerBaseY + round((headerHeight - btnH) / 2.0)
+                let dismissX = pillWidth - paddingRight - dismissW
+                let copyX = dismissX - 6 - copyW
+                recoveryCopyButton.frame = NSRect(x: copyX, y: btnY, width: copyW, height: btnH)
+                recoveryDismissButton.frame = NSRect(x: dismissX, y: btnY, width: dismissW, height: btnH)
+            }
         }
 
         if showProgress {
@@ -1124,8 +1185,39 @@ private final class _NonActivatingHUDPanel: NSPanel {
 
 /// Root view that limits mouse interaction strictly to the pill area, supports
 /// smooth non-activating dragging, hover cursor feedback, and double-click reset.
+private final class _NonActivatingHUDButton: NSButton {
+    init(title: String) {
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func configurePillStyle(accent: Bool) {
+        layer?.cornerRadius = 10
+        layer?.backgroundColor = accent
+            ? NSColor(calibratedRed: 0.24, green: 0.62, blue: 1.0, alpha: 0.28).cgColor
+            : NSColor.white.withAlphaComponent(0.12).cgColor
+        attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.white.withAlphaComponent(accent ? 0.96 : 0.78),
+            ]
+        )
+    }
+}
+
 private final class _HUDRootView: NSView {
     weak var pillContainer: NSView?
+    var actionButtons: [NSButton] = []
     var onHoverChanged: ((Bool) -> Void)?
     var onDragBegan: ((NSPoint) -> Void)?
     var onDragged: ((NSPoint) -> Void)?
@@ -1139,7 +1231,12 @@ private final class _HUDRootView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard let pill = pillContainer, pill.frame.contains(point) else { return nil }
+        let localPoint = superview != nil ? convert(point, from: superview) : point
+        guard let pill = pillContainer, pill.frame.contains(localPoint) else { return nil }
+        let pillPoint = convert(localPoint, to: pill)
+        for button in actionButtons where !button.isHidden && button.frame.contains(pillPoint) {
+            return button
+        }
         return self
     }
 

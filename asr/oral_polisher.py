@@ -826,10 +826,67 @@ class OralPolisher:
         self._prefix_cache_states: list[tuple[Any, Any]] | None = None
         self._prompt_suffix: str | None = None
         self._mode_prefix_caches: dict[str, tuple[list[tuple[Any, Any]], str]] = {}
+        self._last_activity_at: float | None = None
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None and self._tokenizer is not None
+
+    def idle_seconds(self) -> float | None:
+        if self._last_activity_at is None:
+            return None
+        return max(0.0, time.perf_counter() - self._last_activity_at)
+
+    def has_active_prefix_cache(self, config: AsrConfig) -> bool:
+        """Return True when the Prefix KV for the active polish/translation domain is already hot."""
+        if not self.is_loaded or not config.requires_post_processor_llm:
+            return True
+        if self._loader is not None or self._generator is not None:
+            return True
+        if config.translation_active:
+            target = config.effective_output_language()
+            domain = detect_translation_domain(config.session_context)
+            mode_key = self._translation_mode_key(target, domain)
+            return mode_key in self._mode_prefix_caches
+        return self._prefix_cache_states is not None
+
+    def warm_touch(self, config: AsrConfig) -> dict[str, Any]:
+        """Minimal 1-token forward pass to fault paged-out polisher/translator weights back into hot RAM."""
+        if not self.is_loaded or not config.requires_post_processor_llm:
+            return {"touched": False, "elapsed_ms": 0.0, "mode": "skipped"}
+        if self._loader is not None or self._generator is not None:
+            self._last_activity_at = time.perf_counter()
+            return {"touched": True, "elapsed_ms": 0.0, "mode": "stub"}
+
+        t0 = time.perf_counter()
+        try:
+            import mlx.core as mx
+
+            if config.translation_active:
+                target = config.effective_output_language()
+                domain = detect_translation_domain(config.session_context)
+                mode_key = self._translation_mode_key(target, domain)
+                entry = self._ensure_mode_prefix_cache(mode_key, target_language=target, domain=domain)
+            else:
+                mode_key = "polish"
+                entry = self._ensure_mode_prefix_cache("polish")
+
+            inner_backbone = getattr(self._model, "model", None)
+            if entry is not None and inner_backbone is not None:
+                prefix_states, _ = entry
+                cache = self._clone_prefix_cache(prefix_states)
+                tok_id = next(iter(self._eos_token_ids()), 1)
+                hidden = inner_backbone(mx.array([[tok_id]]), cache=cache)
+                mx.eval(hidden)
+            self._last_activity_at = time.perf_counter()
+            return {
+                "touched": True,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+                "mode": mode_key,
+            }
+        except Exception:
+            logger.debug("oral_polisher warm_touch skipped", exc_info=True)
+            return {"touched": False, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "mode": "error"}
 
     def unload(self) -> None:
         had_model = self._model is not None
@@ -840,6 +897,7 @@ class OralPolisher:
         self._prefix_cache_states = None
         self._prompt_suffix = None
         self._mode_prefix_caches.clear()
+        self._last_activity_at = None
         if had_model:
             try:
                 import mlx.core as mx
@@ -926,8 +984,10 @@ class OralPolisher:
         self._prefix_cache_states = None
         self._prompt_suffix = None
         self._mode_prefix_caches.clear()
+        self._last_activity_at = None
         if self._loader is None and self._generator is None:
             self._prepare_prefix_cache_and_warmup()
+        self._last_activity_at = time.perf_counter()
         logger.info(
             "oral_polisher loaded model=%s prefix_cached=%s load_ms=%.1f",
             model_id,
@@ -1185,6 +1245,7 @@ class OralPolisher:
             step_logits = _project_tail_logits(model, step_hidden)
             next_tok = int(mx.argmax(step_logits[0, -1, :]).item())
 
+        self._last_activity_at = time.perf_counter()
         return tok.decode(generated, skip_special_tokens=True)
 
     def _generate_copy_speculative(self, text: str, max_tokens: int, *, draft_k: int = 48) -> str:
@@ -1229,6 +1290,7 @@ class OralPolisher:
                 layer_cache.offset -= trim
         generated = list(accepted)
         if hit_eos or not generated or len(generated) >= max_tokens:
+            self._last_activity_at = time.perf_counter()
             return tok.decode(generated[:max_tokens], skip_special_tokens=True)
 
         bi_index: dict[tuple[int, int], list[int]] = {}
@@ -1279,6 +1341,7 @@ class OralPolisher:
             if hit_eos:
                 break
 
+        self._last_activity_at = time.perf_counter()
         return tok.decode(generated[:max_tokens], skip_special_tokens=True)
 
     def _generate(self, text: str, max_tokens: int) -> str:

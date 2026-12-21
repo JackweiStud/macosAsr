@@ -2,11 +2,126 @@ import ApplicationServices
 import Carbon
 import Cocoa
 
-/// Simulated keyboard input via AX atomic replacement + chunked CGEvent (TDD §4.3).
+/// Explicit outcome of a protected text injection / draft removal operation.
+/// Callers MUST NEVER convert `.blockedSecureInput`, `.targetConflict`, or `.writeUncertain`
+/// into blind HID backspaces or duplicate retyping.
+enum TextInjectionOutcome: Equatable {
+    case succeeded
+    case blockedSecureInput
+    case axUnsupported(reason: String)
+    case targetConflict(reason: String)
+    case writeUncertain(reason: String)
+    case cancelled
+}
+
+enum AXTextWriteResult: Equatable {
+    case succeeded
+    case unsupported
+    case failed
+}
+
+/// Identity handle bound per-utterance so mid-sentence focus changes never write or delete
+/// inside a different application or UI control.
+enum InjectionElementIdentity {
+    case axElement(AXUIElement)
+    case synthetic(String)
+
+    func matches(_ other: InjectionElementIdentity) -> Bool {
+        switch (self, other) {
+        case let (.axElement(lhs), .axElement(rhs)):
+            return CFEqual(lhs, rhs)
+        case let (.synthetic(lhs), .synthetic(rhs)):
+            return lhs == rhs
+        default:
+            return false
+        }
+    }
+}
+
+struct InjectionTargetToken {
+    let appPID: pid_t
+    let bundleIdentifier: String?
+    let element: InjectionElementIdentity?
+    let windowTitle: String?
+    let supportsVerifiedAX: Bool
+
+    func withVerifiedAX(_ supportsVerifiedAX: Bool) -> InjectionTargetToken {
+        InjectionTargetToken(
+            appPID: appPID,
+            bundleIdentifier: bundleIdentifier,
+            element: element,
+            windowTitle: windowTitle,
+            supportsVerifiedAX: supportsVerifiedAX
+        )
+    }
+
+    func matches(_ current: InjectionTargetToken) -> Bool {
+        guard appPID == current.appPID else { return false }
+        if let boundBundle = bundleIdentifier, let currentBundle = current.bundleIdentifier,
+           boundBundle != currentBundle
+        {
+            return false
+        }
+        if let boundElement = element {
+            guard let currentElement = current.element else { return false }
+            return boundElement.matches(currentElement)
+        }
+        if current.element != nil {
+            return false
+        }
+        if let boundTitle = windowTitle, let currentTitle = current.windowTitle,
+           !boundTitle.isEmpty, !currentTitle.isEmpty, boundTitle != currentTitle
+        {
+            return false
+        }
+        return true
+    }
+}
+
+enum TargetProbeResult {
+    case ready(InjectionTargetToken)
+    case blockedSecureInput
+    case unavailable(reason: String)
+}
+
+struct FocusedTargetSnapshot {
+    let token: InjectionTargetToken
+    let isSecure: Bool
+    let supportsAtomicAX: Bool
+}
+
+/// Controllable low-level AX + HID boundary so unit tests can deterministically exercise
+/// focus switches, selection changes, suffix mismatches, delayed/failing readbacks, and secure fields.
+protocol TextInjectionBackend: AnyObject {
+    var isAccessibilityTrusted: Bool { get }
+    func registerForAccessibilityPrompt()
+    func isSecureEventInputEnabled() -> Bool
+    func captureFocusedTarget() -> FocusedTargetSnapshot?
+    func readSelectedRange(for token: InjectionTargetToken) -> CFRange?
+    func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String?
+    func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool
+    func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult
+    func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool
+}
+
+/// Simulated keyboard input via verified AX atomic replacement + guarded UTF-16 chunked CGEvent.
 protocol TextInjecting: AnyObject {
     func backspace(count: Int, shouldContinue: () -> Bool) -> Bool
     func typeText(_ text: String, shouldContinue: () -> Bool) -> Bool
     func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: () -> Bool) -> Bool
+    func probeTarget() -> TargetProbeResult
+    func replaceSuffixChecked(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome
+    func removeDraftChecked(
+        removedSuffix: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome
 }
 
 extension TextInjecting {
@@ -16,29 +131,345 @@ extension TextInjecting {
         }
         return typeText(insertText, shouldContinue: shouldContinue)
     }
+
+    func probeTarget() -> TargetProbeResult {
+        .ready(
+            InjectionTargetToken(
+                appPID: 0,
+                bundleIdentifier: nil,
+                element: .synthetic("default-injector"),
+                windowTitle: nil,
+                supportsVerifiedAX: true
+            )
+        )
+    }
+
+    func replaceSuffixChecked(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome {
+        guard shouldContinue() else { return .cancelled }
+        let ok = replaceSuffix(removedSuffix: removedSuffix, insertText: insertText, shouldContinue: shouldContinue)
+        if ok { return .succeeded }
+        return shouldContinue() ? .targetConflict(reason: "legacy_replace_failed") : .cancelled
+    }
+
+    func removeDraftChecked(
+        removedSuffix: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome {
+        guard shouldContinue() else { return .cancelled }
+        guard !removedSuffix.isEmpty else { return .succeeded }
+        let ok = backspace(count: removedSuffix.count, shouldContinue: shouldContinue)
+        if ok { return .succeeded }
+        return shouldContinue() ? .targetConflict(reason: "legacy_delete_failed") : .cancelled
+    }
 }
 
 enum InjectionEventMarker {
     static let userData: Int64 = 0x4D415352494E4A
 }
 
-final class TextInjector: TextInjecting {
+/// Production macOS Accessibility + HID CGEvent backend.
+final class SystemTextInjectionBackend: TextInjectionBackend {
     private let backspaceKeyCode: CGKeyCode = 0x33 // kVK_Delete
     private let backspaceDelayMicros: useconds_t = 200
     private let bulkBackspaceDelayMicros: useconds_t = 600
     private let bulkBackspaceThreshold = 6
     private let chunkDelayMicros: useconds_t = 250
-    static let maxUnicodeChunkCodeUnits = 16
+
+    private static let blockedCredentialBundleIDs: Set<String> = [
+        "com.apple.keychainaccess",
+        "com.apple.Passwords",
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "org.keepassxc.keepassxc",
+        "com.dashlane.Dashlane",
+        "com.lastpass.LastPass",
+        "in.sinew.Enpass-Desktop",
+    ]
 
     var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
     }
 
-    /// 首次启动时调用一次，让系统把本 App 加入辅助功能列表（会弹系统对话框）。
     func registerForAccessibilityPrompt() {
         let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [key: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
+    }
+
+    func isSecureEventInputEnabled() -> Bool {
+        IsSecureEventInputEnabled()
+    }
+
+    func captureFocusedTarget() -> FocusedTargetSnapshot? {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let appPID = frontApp?.processIdentifier ?? 0
+        let bundleID = frontApp?.bundleIdentifier
+        let isBlockedCredentialApp = bundleID.map { Self.blockedCredentialBundleIDs.contains($0) } ?? false
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        let hasFocused = AXUIElementCopyAttributeValue(
+            systemWide,
+            kAXFocusedUIElementAttribute as CFString,
+            &focusedRef
+        ) == .success && focusedRef != nil
+
+        var elementIdentity: InjectionElementIdentity?
+        var isSecureElement = isBlockedCredentialApp
+        var supportsAtomicAX = false
+
+        if hasFocused, let focused = focusedRef {
+            let axElement = focused as! AXUIElement
+            elementIdentity = .axElement(axElement)
+            if isAXElementSecure(axElement) {
+                isSecureElement = true
+            } else if !isBlockedCredentialApp {
+                supportsAtomicAX = checkAtomicAXSupport(axElement)
+            }
+        }
+
+        let windowTitle: String? = {
+            guard appPID > 0 else { return nil }
+            let axApp = AXUIElementCreateApplication(appPID)
+            var windowObj: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowObj) == .success,
+                  let windowObj, CFGetTypeID(windowObj) == AXUIElementGetTypeID()
+            else { return nil }
+            let axWindow = windowObj as! AXUIElement
+            var titleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
+                  let title = titleRef as? String
+            else { return nil }
+            return title
+        }()
+
+        guard appPID > 0 || elementIdentity != nil else { return nil }
+        let token = InjectionTargetToken(
+            appPID: appPID,
+            bundleIdentifier: bundleID,
+            element: elementIdentity,
+            windowTitle: windowTitle,
+            supportsVerifiedAX: supportsAtomicAX && !isSecureElement
+        )
+        return FocusedTargetSnapshot(
+            token: token,
+            isSecure: isSecureElement,
+            supportsAtomicAX: supportsAtomicAX && !isSecureElement
+        )
+    }
+
+    func readSelectedRange(for token: InjectionTargetToken) -> CFRange? {
+        guard case let .axElement(element) = token.element else { return nil }
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let axVal = rangeRef,
+              CFGetTypeID(axVal) == AXValueGetTypeID()
+        else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(axVal as! AXValue, .cfRange, &range) else { return nil }
+        return range
+    }
+
+    func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String? {
+        guard case let .axElement(element) = token.element else { return nil }
+        guard caretLocation >= utf16Length, utf16Length >= 0 else { return nil }
+        if utf16Length == 0 { return "" }
+
+        // Prefer parameterized range lookup so large documents are never copied in full.
+        var queryRange = CFRange(location: caretLocation - utf16Length, length: utf16Length)
+        if let axRange = AXValueCreate(.cfRange, &queryRange) {
+            var sliceObj: CFTypeRef?
+            let err = AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXStringForRangeParameterizedAttribute as CFString,
+                axRange,
+                &sliceObj
+            )
+            if err == .success, let slice = sliceObj as? String {
+                return slice
+            }
+        }
+
+        var valueRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
+              let axText = valueRef as? NSString
+        else { return nil }
+        if axText.length > 65536 { return nil }
+        guard caretLocation <= axText.length else { return nil }
+        return axText.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+    }
+
+    func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool {
+        guard case let .axElement(element) = token.element else { return false }
+        var mutable = range
+        guard let axRange = AXValueCreate(.cfRange, &mutable) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
+    }
+
+    func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
+        guard case let .axElement(element) = token.element else { return .unsupported }
+        let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+        switch err {
+        case .success:
+            return .succeeded
+        case .attributeUnsupported, .actionUnsupported, .notImplemented, .illegalArgument:
+            return .unsupported
+        default:
+            return .failed
+        }
+    }
+
+    func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool {
+        guard count > 0 else { return shouldContinue() }
+        let source = CGEventSource(stateID: .hidSystemState)
+        let delayMicros = count > bulkBackspaceThreshold ? bulkBackspaceDelayMicros : backspaceDelayMicros
+        for idx in 0 ..< count {
+            guard shouldContinue() else { return false }
+            let down = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: true)
+            let up = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: false)
+            markInjected(down)
+            markInjected(up)
+            guard shouldContinue() else { return false }
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+            if idx + 1 < count {
+                usleep(delayMicros)
+            }
+        }
+        return shouldContinue()
+    }
+
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool {
+        guard !text.isEmpty else { return shouldContinue() }
+        let source = CGEventSource(stateID: .hidSystemState)
+        let chunks = TextInjector.chunkUTF16(text)
+        for (idx, chunk) in chunks.enumerated() {
+            guard shouldContinue() else { return false }
+            var utf16 = chunk
+            guard
+                let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
+            else { return false }
+            down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+            up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+            markInjected(down)
+            markInjected(up)
+            guard shouldContinue() else { return false }
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+            if idx + 1 < chunks.count {
+                usleep(chunkDelayMicros)
+            }
+        }
+        return shouldContinue()
+    }
+
+    // MARK: - Private AX inspection helpers
+
+    private func isAXElementSecure(_ element: AXUIElement) -> Bool {
+        var subroleRef: CFTypeRef?
+        let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+            ? (subroleRef as? String ?? "")
+            : ""
+        if subrole == (kAXSecureTextFieldSubrole as String) {
+            return true
+        }
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? (roleRef as? String ?? "")
+            : ""
+        let combined = "\(role) \(subrole)".lowercased()
+        return combined.contains("secure") || combined.contains("password")
+    }
+
+    private func checkAtomicAXSupport(_ element: AXUIElement) -> Bool {
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String
+        {
+            let allowed: Set<String> = [
+                kAXTextAreaRole as String,
+                kAXTextFieldRole as String,
+                kAXComboBoxRole as String,
+            ]
+            if !allowed.contains(role) {
+                return false
+            }
+        } else {
+            return false
+        }
+
+        var selectedTextSettable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedTextSettable) == .success,
+              selectedTextSettable.boolValue
+        else { return false }
+
+        var rangeSettable: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &rangeSettable) == .success,
+              rangeSettable.boolValue
+        else { return false }
+
+        // Confirm current selection range is actually readable (excludes Electron/WebView fakes).
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let axVal = rangeRef,
+              CFGetTypeID(axVal) == AXValueGetTypeID()
+        else { return false }
+
+        var probeRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(axVal as! AXValue, .cfRange, &probeRange) else { return false }
+
+        // Confirm text before caret is also readable via parameterized slice or bounded AXValue,
+        // so Electron/WebView controls that cannot verify suffixes stage drafts in HUD instead.
+        var zeroRange = CFRange(location: max(0, probeRange.location), length: 0)
+        if let axZero = AXValueCreate(.cfRange, &zeroRange) {
+            var sliceObj: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXStringForRangeParameterizedAttribute as CFString,
+                axZero,
+                &sliceObj
+            ) == .success, sliceObj is String {
+                return true
+            }
+        }
+        var valueRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
+           let axText = valueRef as? NSString,
+           axText.length <= 65536
+        {
+            return true
+        }
+        return false
+    }
+
+    private func markInjected(_ event: CGEvent?) {
+        event?.setIntegerValueField(.eventSourceUserData, value: InjectionEventMarker.userData)
+    }
+}
+
+final class TextInjector: TextInjecting {
+    private let backend: TextInjectionBackend
+    static let maxUnicodeChunkCodeUnits = 16
+
+    init(backend: TextInjectionBackend = SystemTextInjectionBackend()) {
+        self.backend = backend
+    }
+
+    var isAccessibilityTrusted: Bool {
+        backend.isAccessibilityTrusted
+    }
+
+    /// 首次启动时调用一次，让系统把本 App 加入辅助功能列表（会弹系统对话框）。
+    func registerForAccessibilityPrompt() {
+        backend.registerForAccessibilityPrompt()
     }
 
     /// Packs text into UTF-16 chunks (<= 16 code units) without ever splitting a Swift Character
@@ -75,188 +506,222 @@ final class TextInjector: TextInjecting {
         return chunks
     }
 
+    func probeTarget() -> TargetProbeResult {
+        if backend.isSecureEventInputEnabled() {
+            return .blockedSecureInput
+        }
+        guard let snapshot = backend.captureFocusedTarget() else {
+            return .unavailable(reason: "no_focused_target")
+        }
+        if snapshot.isSecure {
+            return .blockedSecureInput
+        }
+        return .ready(snapshot.token)
+    }
+
     func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: () -> Bool) -> Bool {
-        guard shouldContinue() else { return false }
+        replaceSuffixChecked(
+            removedSuffix: removedSuffix,
+            insertText: insertText,
+            target: nil,
+            shouldContinue: shouldContinue
+        ) == .succeeded
+    }
+
+    func replaceSuffixChecked(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome {
+        guard shouldContinue() else { return .cancelled }
+
+        // Security gate runs FIRST on every injection path (including pure inserts & empty no-ops).
+        if backend.isSecureEventInputEnabled() {
+            return .blockedSecureInput
+        }
+        guard let snapshot = backend.captureFocusedTarget() else {
+            return .targetConflict(reason: "no_focused_target")
+        }
+        if snapshot.isSecure {
+            return .blockedSecureInput
+        }
+        if let boundTarget = target, !boundTarget.matches(snapshot.token) {
+            return .targetConflict(reason: "focus_changed")
+        }
+
         if removedSuffix.isEmpty && insertText.isEmpty {
-            return true
+            return shouldContinue() ? .succeeded : .cancelled
         }
-        // Fast Path 1: Atomic verified Accessibility range replace (< 1 ms, zero flicker).
-        if tryAtomicAXReplace(removedSuffix: removedSuffix, insertText: insertText, shouldContinue: shouldContinue) {
-            return shouldContinue()
+
+        // Native verified AX path: strictly distinguish AX unsupported, target conflicts,
+        // and uncertain post-write readbacks.
+        let useVerifiedAX = snapshot.supportsAtomicAX && (target?.supportsVerifiedAX ?? true)
+        if useVerifiedAX {
+            return tryAtomicAXReplace(
+                removedSuffix: removedSuffix,
+                insertText: insertText,
+                token: snapshot.token,
+                shouldContinue: shouldContinue
+            )
         }
-        // Fast Path 2: Reliable HID backspace + chunked Unicode CGEvent injection.
-        guard backspace(count: removedSuffix.count, shouldContinue: shouldContinue) else {
-            return false
+
+        // If the utterance was originally bound to an AX-verified control and AX suddenly disappeared,
+        // treat as a conflict rather than blindly falling back to simulated keyboard events.
+        if let boundTarget = target, boundTarget.supportsVerifiedAX {
+            return .targetConflict(reason: "ax_capability_lost")
         }
-        return typeText(insertText, shouldContinue: shouldContinue)
+
+        // Non-AX target (Electron / WebView / Terminal):
+        // NEVER send blind backspaces when we cannot verify what characters sit before the caret!
+        if !removedSuffix.isEmpty {
+            return .axUnsupported(reason: "unverifiable_delete")
+        }
+
+        // Pure forward insert on a confirmed non-secure, stable bound target via UTF-16 chunked CGEvent.
+        guard shouldContinue() else { return .cancelled }
+        let ok = backend.postUnicodeText(insertText, shouldContinue: shouldContinue)
+        if ok {
+            return .succeeded
+        }
+        return shouldContinue() ? .writeUncertain(reason: "cgevent_type_interrupted") : .cancelled
+    }
+
+    func removeDraftChecked(
+        removedSuffix: String,
+        target: InjectionTargetToken?,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome {
+        guard shouldContinue() else { return .cancelled }
+        if backend.isSecureEventInputEnabled() {
+            return .blockedSecureInput
+        }
+        guard !removedSuffix.isEmpty else {
+            return .succeeded
+        }
+        // Filtered draft removal uses the exact same secure + target + suffix verification contract
+        // with empty insertText, guaranteeing we NEVER blind-delete user text.
+        return replaceSuffixChecked(
+            removedSuffix: removedSuffix,
+            insertText: "",
+            target: target,
+            shouldContinue: shouldContinue
+        )
     }
 
     func backspace(count: Int, shouldContinue: () -> Bool) -> Bool {
+        guard shouldContinue() else { return false }
+        if isSecureTargetActive() { return false }
         guard count > 0 else { return shouldContinue() }
-        let source = CGEventSource(stateID: .hidSystemState)
-        // Gently pace whole-sentence replacements (e.g. live Chinese -> translated English)
-        // so Electron/Chromium input queues never drop trailing delete events.
-        let delayMicros = count > bulkBackspaceThreshold ? bulkBackspaceDelayMicros : backspaceDelayMicros
-        for idx in 0 ..< count {
-            guard shouldContinue() else { return false }
-            let down = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: true)
-            let up = CGEvent(keyboardEventSource: source, virtualKey: backspaceKeyCode, keyDown: false)
-            markInjected(down)
-            markInjected(up)
-            guard shouldContinue() else { return false }
-            down?.post(tap: .cghidEventTap)
-            up?.post(tap: .cghidEventTap)
-            if idx + 1 < count {
-                usleep(delayMicros)
-            }
-        }
-        return shouldContinue()
+        return backend.postBackspace(count: count, shouldContinue: shouldContinue)
     }
 
     func typeText(_ text: String, shouldContinue: () -> Bool) -> Bool {
+        guard shouldContinue() else { return false }
+        if isSecureTargetActive() { return false }
         guard !text.isEmpty else { return shouldContinue() }
-        let source = CGEventSource(stateID: .hidSystemState)
-        let chunks = Self.chunkUTF16(text)
-        for (idx, chunk) in chunks.enumerated() {
-            guard shouldContinue() else { return false }
-            var utf16 = chunk
-            guard
-                let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
-                let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false)
-            else { return false }
-            down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-            up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
-            markInjected(down)
-            markInjected(up)
-            guard shouldContinue() else { return false }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            if idx + 1 < chunks.count {
-                usleep(chunkDelayMicros)
-            }
-        }
-        return shouldContinue()
+        return backend.postUnicodeText(text, shouldContinue: shouldContinue)
     }
 
-    // MARK: - Verified Atomic AX Fast Path
+    // MARK: - Verified Atomic AX Replacement (No Blind Fallbacks)
+
+    private func isSecureTargetActive() -> Bool {
+        if backend.isSecureEventInputEnabled() { return true }
+        if let snapshot = backend.captureFocusedTarget(), snapshot.isSecure { return true }
+        return false
+    }
 
     private func tryAtomicAXReplace(
         removedSuffix: String,
         insertText: String,
+        token: InjectionTargetToken,
         shouldContinue: () -> Bool
-    ) -> Bool {
-        // Never attempt AX mutation on password/secure fields or when huge documents would copy slowly.
-        if IsSecureEventInputEnabled() { return false }
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focused = focusedRef
-        else { return false }
-        let element = focused as! AXUIElement
-
-        if isSecureOrUnsupportedAXElement(element) { return false }
-
-        var selectedTextSettable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedTextSettable) == .success,
-              selectedTextSettable.boolValue
-        else { return false }
-
-        var rangeSettable: DarwinBoolean = false
-        if !removedSuffix.isEmpty {
-            guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &rangeSettable) == .success,
-                  rangeSettable.boolValue
-            else { return false }
+    ) -> TextInjectionOutcome {
+        guard let currentRange = backend.readSelectedRange(for: token) else {
+            return removedSuffix.isEmpty
+                ? .axUnsupported(reason: "selection_unreadable")
+                : .targetConflict(reason: "selection_unreadable")
         }
-
-        guard let currentRange = readSelectedRange(element), currentRange.length == 0 else {
-            return false
+        // Never overwrite an active non-empty selection (user selected text or editor autocomplete preview).
+        guard currentRange.length == 0 else {
+            return .targetConflict(reason: "non_empty_selection")
         }
 
         let removedUTF16Len = removedSuffix.utf16.count
-        guard currentRange.location >= removedUTF16Len else { return false }
-
-        // Require exact verification of the text directly before the caret when replacing characters.
-        var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
-              let axText = valueRef as? NSString
-        else { return false }
-        // Avoid copying huge multi-megabyte documents on every partial.
-        if axText.length > 65536 { return false }
-        guard currentRange.location <= axText.length else { return false }
-
-        if removedUTF16Len > 0 {
-            let checkRange = NSRange(location: currentRange.location - removedUTF16Len, length: removedUTF16Len)
-            let actualSuffix = axText.substring(with: checkRange)
-            guard actualSuffix == removedSuffix else { return false }
+        guard currentRange.location >= removedUTF16Len else {
+            return .targetConflict(reason: "caret_before_suffix")
         }
 
-        guard shouldContinue() else { return false }
-
         if removedUTF16Len > 0 {
-            var replaceRange = CFRange(location: currentRange.location - removedUTF16Len, length: removedUTF16Len)
-            guard let axRange = AXValueCreate(.cfRange, &replaceRange),
-                  AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
-            else { return false }
+            guard let actualSuffix = backend.readSuffixBeforeCaret(
+                for: token,
+                caretLocation: currentRange.location,
+                utf16Length: removedUTF16Len
+            ) else {
+                return .targetConflict(reason: "suffix_unreadable")
+            }
+            guard actualSuffix == removedSuffix else {
+                return .targetConflict(reason: "suffix_mismatch")
+            }
         }
 
-        guard AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, insertText as CFTypeRef) == .success else {
-            // Restore collapsed caret if write failed so fallback CGEvent behaves predictably.
+        guard shouldContinue() else { return .cancelled }
+
+        if removedUTF16Len > 0 {
+            let replaceRange = CFRange(location: currentRange.location - removedUTF16Len, length: removedUTF16Len)
+            guard backend.setSelectedRange(replaceRange, for: token) else {
+                return .targetConflict(reason: "select_range_failed")
+            }
+        }
+
+        // Attempt atomic AX text write.
+        switch backend.setSelectedText(insertText, for: token) {
+        case .succeeded:
+            break
+        case .unsupported:
             if removedUTF16Len > 0 {
-                var restore = currentRange
-                if let axRestore = AXValueCreate(.cfRange, &restore) {
-                    _ = AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRestore)
+                let restored = backend.setSelectedRange(currentRange, for: token)
+                if !restored {
+                    return .writeUncertain(reason: "ax_unsupported_caret_unrestored")
+                }
+                return .targetConflict(reason: "ax_unsupported_with_delete")
+            }
+            // Confirmed nothing was written and caret never moved.
+            return .axUnsupported(reason: "ax_set_selected_text_unsupported")
+        case .failed:
+            if removedUTF16Len > 0 {
+                let restored = backend.setSelectedRange(currentRange, for: token)
+                if !restored {
+                    // Selection may still cover `removedSuffix` — forbid any blind retry/backspace.
+                    return .writeUncertain(reason: "ax_write_failed_caret_unrestored")
                 }
             }
-            return false
+            return .targetConflict(reason: "ax_write_failed")
         }
 
-        // Verify post-write caret position actually updated (catches Electron/WebViews that fake AX success).
+        // CRITICAL INVARIANT: `setSelectedText` already returned `.succeeded`, so the editor buffer may
+        // already be mutated. If post-write readback fails or lags, NEVER retry or fall through to CGEvent!
         let expectedLocation = currentRange.location - removedUTF16Len + insertText.utf16.count
-        guard let afterRange = readSelectedRange(element),
-              afterRange.length == 0,
-              afterRange.location == expectedLocation
-        else { return false }
-
-        return true
-    }
-
-    private func isSecureOrUnsupportedAXElement(_ element: AXUIElement) -> Bool {
-        var subroleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success,
-           let subrole = subroleRef as? String,
-           subrole == (kAXSecureTextFieldSubrole as String)
+        if let afterRange = backend.readSelectedRange(for: token),
+           afterRange.length == 0,
+           afterRange.location == expectedLocation
         {
-            return true
-        }
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String
-        {
-            // Only use atomic AX write on standard native text fields/areas/combo boxes.
-            let allowed: Set<String> = [
-                kAXTextAreaRole as String,
-                kAXTextFieldRole as String,
-                kAXComboBoxRole as String,
-            ]
-            if !allowed.contains(role) {
-                return true
+            if insertText.isEmpty {
+                return .succeeded
             }
+            if let written = backend.readSuffixBeforeCaret(
+                for: token,
+                caretLocation: afterRange.location,
+                utf16Length: insertText.utf16.count
+            ) {
+                return written == insertText
+                    ? .succeeded
+                    : .writeUncertain(reason: "post_write_text_mismatch")
+            }
+            // Caret moved to the exact expected offset; treat as succeeded when suffix slice is unavailable.
+            return .succeeded
         }
-        return false
-    }
 
-    private func readSelectedRange(_ element: AXUIElement) -> CFRange? {
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let axVal = rangeRef,
-              CFGetTypeID(axVal) == AXValueGetTypeID()
-        else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(axVal as! AXValue, .cfRange, &range) else { return nil }
-        return range
-    }
-
-    private func markInjected(_ event: CGEvent?) {
-        event?.setIntegerValueField(.eventSourceUserData, value: InjectionEventMarker.userData)
+        return .writeUncertain(reason: "post_write_readback_uncertain")
     }
 }

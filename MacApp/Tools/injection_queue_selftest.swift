@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 private final class LockedValue<T> {
@@ -13,6 +14,164 @@ private final class LockedValue<T> {
         lock.lock()
         defer { lock.unlock() }
         return value
+    }
+}
+
+/// Deterministic fake AX + HID backend driving real `TextInjector` + `InjectionStateMachine`.
+private final class FakeTextInjectionBackend: TextInjectionBackend {
+    private let lock = NSLock()
+
+    var isAccessibilityTrusted: Bool = true
+    var secureEventInput: Bool = false
+    var focusedPID: pid_t = 100
+    var focusedBundleID: String? = "com.apple.Notes"
+    var focusedElementID: String? = "notes-editor-1"
+    var focusedWindowTitle: String? = "Untitled Note"
+    var focusedIsSecure: Bool = false
+    var focusedSupportsAtomicAX: Bool = true
+    var focusedAvailable: Bool = true
+
+    // Simulated editor buffer (UTF-16 offsets matching macOS AX semantics).
+    var buffer: String = ""
+    var selectedRange: CFRange = CFRange(location: 0, length: 0)
+
+    // Fault injection switches.
+    var nextSetSelectedTextResult: AXTextWriteResult = .succeeded
+    var failSetSelectedRange: Bool = false
+    var failCaretRestore: Bool = false
+    var failReadSelectedRangeAfterWrite: Bool = false
+    var staleSelectedRangeAfterWrite: Bool = false
+    var mismatchSuffixAfterWrite: Bool = false
+    var failReadSuffixBeforeCaret: Bool = false
+
+    // Observed operation counters.
+    var axWriteCount: Int = 0
+    var axRangeSetCount: Int = 0
+    var cgEventTypeCount: Int = 0
+    var cgEventBackspaceCount: Int = 0
+    var cgTypedStrings: [String] = []
+
+    private var didWriteAtLeastOnceInCurrentCall = false
+
+    func resetBuffer(_ text: String, caretAtEnd: Bool = true) {
+        lock.lock()
+        defer { lock.unlock() }
+        buffer = text
+        selectedRange = CFRange(location: caretAtEnd ? text.utf16.count : 0, length: 0)
+    }
+
+    func setSelection(location: Int, length: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        selectedRange = CFRange(location: location, length: length)
+    }
+
+    func registerForAccessibilityPrompt() {}
+
+    func isSecureEventInputEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return secureEventInput
+    }
+
+    func captureFocusedTarget() -> FocusedTargetSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard focusedAvailable else { return nil }
+        let elem = focusedElementID.map { InjectionElementIdentity.synthetic($0) }
+        let token = InjectionTargetToken(
+            appPID: focusedPID,
+            bundleIdentifier: focusedBundleID,
+            element: elem,
+            windowTitle: focusedWindowTitle,
+            supportsVerifiedAX: focusedSupportsAtomicAX && !focusedIsSecure
+        )
+        return FocusedTargetSnapshot(
+            token: token,
+            isSecure: focusedIsSecure,
+            supportsAtomicAX: focusedSupportsAtomicAX && !focusedIsSecure
+        )
+    }
+
+    func readSelectedRange(for token: InjectionTargetToken) -> CFRange? {
+        lock.lock()
+        defer { lock.unlock() }
+        if didWriteAtLeastOnceInCurrentCall {
+            didWriteAtLeastOnceInCurrentCall = false
+            if failReadSelectedRangeAfterWrite { return nil }
+            if staleSelectedRangeAfterWrite {
+                return CFRange(location: max(0, selectedRange.location - 1), length: 0)
+            }
+        }
+        return selectedRange
+    }
+
+    func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if failReadSuffixBeforeCaret { return nil }
+        if mismatchSuffixAfterWrite && axWriteCount > 0 && utf16Length > 0 {
+            return String(repeating: "?", count: max(1, utf16Length))
+        }
+        let ns = buffer as NSString
+        guard caretLocation >= utf16Length, caretLocation <= ns.length, utf16Length >= 0 else { return nil }
+        if utf16Length == 0 { return "" }
+        return ns.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+    }
+
+    func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        axRangeSetCount += 1
+        if failSetSelectedRange { return false }
+        if failCaretRestore && range.length == 0 { return false }
+        selectedRange = range
+        return true
+    }
+
+    func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
+        lock.lock()
+        defer { lock.unlock() }
+        let result = nextSetSelectedTextResult
+        if result != .succeeded {
+            return result
+        }
+        axWriteCount += 1
+        let ns = buffer as NSString
+        let loc = max(0, min(selectedRange.location, ns.length))
+        let len = max(0, min(selectedRange.length, ns.length - loc))
+        buffer = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: text)
+        selectedRange = CFRange(location: loc + text.utf16.count, length: 0)
+        didWriteAtLeastOnceInCurrentCall = true
+        return .succeeded
+    }
+
+    func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool {
+        guard count > 0 else { return shouldContinue() }
+        lock.lock()
+        defer { lock.unlock() }
+        cgEventBackspaceCount += count
+        for _ in 0 ..< count {
+            guard shouldContinue() else { return false }
+            if !buffer.isEmpty { buffer.removeLast() }
+            selectedRange = CFRange(location: buffer.utf16.count, length: 0)
+        }
+        return shouldContinue()
+    }
+
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool {
+        guard !text.isEmpty else { return shouldContinue() }
+        guard shouldContinue() else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        cgEventTypeCount += 1
+        cgTypedStrings.append(text)
+        let ns = buffer as NSString
+        let loc = max(0, min(selectedRange.location, ns.length))
+        let len = max(0, min(selectedRange.length, ns.length - loc))
+        buffer = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: text)
+        selectedRange = CFRange(location: loc + text.utf16.count, length: 0)
+        return shouldContinue()
     }
 }
 
@@ -35,7 +194,18 @@ struct InjectionQueueSelfTest {
         testChineseSentencesDoNotAddInterSentenceSpace()
         testUserInterruptAndSessionRestartResetInterSentenceSpace()
         testHUDStagedCrossLanguageFinalsUseZeroBackspacesAndSurviveInterrupt()
-        print("PASS: injection queue ordering, inter-sentence spacing, HUD-staged zero-backspace finals, UTF-16 chunking, and send-residual regression self-test (16 cases)")
+        testProtectedSecureInputBlocksAllPathsAndNeverCaches()
+        testProtectedAutocompleteAndSuffixMismatchZeroMisdeleteAndNextUtteranceWorks()
+        testProtectedNonEmptySelectionZeroOverwrite()
+        testProtectedMidUtteranceFocusSwitchZeroCrossAppWrite()
+        testProtectedPostWriteReadbackFailureZeroDuplicateRetry()
+        testProtectedAXWriteFailedWithCaretRestoreFailureIsUncertain()
+        testProtectedUnverifiableNonAXTargetStagesPartialsInHUDAndCommitsFinalOnce()
+        testProtectedAXUnsupportedDowngradesPartialToHUDAndCommitsFinalOnce()
+        testProtectedFilteredDeletesOnlyVerifiedOwnDraft()
+        testProtectedEmojiAndUTF16OffsetsVerifiedAtomicAX()
+        testUnconfirmedTextRecoveryStoreLifecycle()
+        print("PASS: injection queue ordering, inter-sentence spacing, HUD-staged zero-backspace finals, UTF-16 chunking, protected injection, recovery store, and send-residual regression self-test (27 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -371,5 +541,416 @@ struct InjectionQueueSelfTest {
             !injector.operations.contains(where: { $0.hasPrefix("backspace:") }),
             "HUD-staged cross-language mode must perform zero backspaces: \(injector.operations)"
         )
+    }
+
+    // MARK: - Task 2: Protected Injection & Manual Recovery Tests (Real TextInjector + Fake Backend)
+
+    private static func protectedFixture(_ session: String = "session-p")
+        -> (FakeTextInjectionBackend, TextInjector, InjectionStateMachine, UnconfirmedTextRecoveryStore)
+    {
+        let backend = FakeTextInjectionBackend()
+        let injector = TextInjector(backend: backend)
+        let state = InjectionStateMachine(injector: injector)
+        let store = UnconfirmedTextRecoveryStore(ttlSeconds: 60)
+        state.onProtectedOutcome = { _, utterance, outcome, _, text in
+            switch outcome {
+            case .blockedSecureInput, .succeeded, .cancelled:
+                break
+            case let .axUnsupported(reason), let .targetConflict(reason), let .writeUncertain(reason):
+                if !text.isEmpty {
+                    store.store(text: text, utterance: utterance, reason: reason)
+                }
+            }
+        }
+        state.onSessionStarted(session)
+        _ = state.pendingLen
+        return (backend, injector, state, store)
+    }
+
+    private static func testProtectedSecureInputBlocksAllPathsAndNeverCaches() {
+        let (backend, injector, state, store) = protectedFixture()
+        backend.resetBuffer("top-secret-prefix")
+        var outcomes: [(TextInjectionOutcome, String)] = []
+        let prevHandler = state.onProtectedOutcome
+        state.onProtectedOutcome = { gen, u, outcome, isFinal, text in
+            outcomes.append((outcome, text))
+            prevHandler?(gen, u, outcome, isFinal, text)
+        }
+
+        // Subcase A: OS Secure Event Input enabled (e.g., sudo / password prompt).
+        backend.secureEventInput = true
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("my-password-123", utterance: u1)
+        state.onFinal("my-password-123", utterance: u1)
+        state.onFiltered(utterance: u1)
+        _ = state.pendingLen
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "secure event input must produce zero writes/backspaces")
+        check(backend.buffer == "top-secret-prefix", "secure event input mutated buffer: \(backend.buffer)")
+        check(!store.hasRecoverableText, "secure input text was cached for recovery")
+        check(!injector.typeText("direct", shouldContinue: { true }), "direct typeText bypassed secure guard")
+        check(!injector.backspace(count: 2, shouldContinue: { true }), "direct backspace bypassed secure guard")
+        check(injector.replaceSuffixChecked(removedSuffix: "", insertText: "pure", target: nil, shouldContinue: { true }) == .blockedSecureInput,
+              "pure insert bypassed secure event input guard")
+        check(outcomes.allSatisfy { $0.0 == .blockedSecureInput && $0.1.isEmpty },
+              "secure outcome leaked non-empty recovery text")
+
+        // Subcase B: AX secure password field (even when IsSecureEventInputEnabled is false).
+        backend.secureEventInput = false
+        backend.focusedIsSecure = true
+        let u2 = utterance(2, at: 20, session: "session-p")
+        state.onPartial("bank-pin-9999", utterance: u2)
+        state.onFinal("bank-pin-9999", utterance: u2)
+        _ = state.pendingLen
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "AX secure field must produce zero writes/backspaces")
+        check(backend.buffer == "top-secret-prefix", "AX secure field mutated buffer")
+        check(!store.hasRecoverableText, "AX secure field text was cached for recovery")
+    }
+
+    private static func testProtectedAutocompleteAndSuffixMismatchZeroMisdeleteAndNextUtteranceWorks() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.resetBuffer("Prefix: ")
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("hello", utterance: u1)
+        _ = state.pendingLen
+        check(backend.buffer == "Prefix: hello" && backend.axWriteCount == 1,
+              "initial verified AX partial failed: \(backend.buffer)")
+
+        // Editor autocompletes or user edits suffix before caret so `"hello"` is no longer there.
+        backend.resetBuffer("Prefix: helloWorld()")
+
+        state.onPartial("help me", utterance: u1)
+        state.onFinal("help me please", utterance: u1)
+        _ = state.pendingLen
+
+        check(backend.axWriteCount == 1, "conflict triggered extra AX write: \(backend.axWriteCount)")
+        check(backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "conflict fell back to blind CGEvent operations")
+        check(backend.buffer == "Prefix: helloWorld()",
+              "conflict corrupted user/autocomplete text: \(backend.buffer)")
+        check(store.currentEntry()?.text == "help me please",
+              "complete final text was not stored for manual recovery")
+
+        // Next utterance u2 MUST still work normally!
+        let u2 = utterance(2, at: 20, session: "session-p")
+        state.onPartial(" next", utterance: u2)
+        state.onFinal(" next ok.", utterance: u2)
+        _ = state.pendingLen
+        check(backend.buffer == "Prefix: helloWorld() next ok.",
+              "next utterance failed after previous conflict: \(backend.buffer)")
+    }
+
+    private static func testProtectedNonEmptySelectionZeroOverwrite() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.resetBuffer("important paragraph")
+        backend.setSelection(location: 0, length: 9) // "important" selected
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("replace", utterance: u1)
+        state.onFinal("replace all", utterance: u1)
+        _ = state.pendingLen
+
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "non-empty selection caused write/backspace")
+        check(backend.buffer == "important paragraph",
+              "non-empty selection was overwritten: \(backend.buffer)")
+        check(store.currentEntry()?.text == "replace all", "recovery did not save blocked final")
+    }
+
+    private static func testProtectedMidUtteranceFocusSwitchZeroCrossAppWrite() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.focusedPID = 100
+        backend.focusedBundleID = "com.apple.Notes"
+        backend.focusedElementID = "notes-field"
+        backend.resetBuffer("笔记：")
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("你好", utterance: u1)
+        _ = state.pendingLen
+        check(backend.buffer == "笔记：你好" && backend.axWriteCount == 1, "initial partial in App A failed")
+
+        // User switches focus to App B mid-sentence.
+        backend.focusedPID = 200
+        backend.focusedBundleID = "com.tinyspeck.slackmacgap"
+        backend.focusedElementID = "slack-composer"
+        backend.resetBuffer("Slack draft")
+
+        state.onPartial("你好世界", utterance: u1)
+        state.onFinal("你好世界。", utterance: u1)
+        _ = state.pendingLen
+
+        check(backend.axWriteCount == 1 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "focus switch wrote into newly focused app")
+        check(backend.buffer == "Slack draft", "focus switch corrupted App B text: \(backend.buffer)")
+        check(store.currentEntry()?.text == "你好世界。", "focus switch did not cache final for recovery")
+
+        // Next utterance binds App B and injects normally.
+        let u2 = utterance(2, at: 20, session: "session-p")
+        state.onFinal("新消息", utterance: u2)
+        _ = state.pendingLen
+        check(backend.buffer == "Slack draft新消息", "new utterance in App B failed: \(backend.buffer)")
+    }
+
+    private static func testProtectedPostWriteReadbackFailureZeroDuplicateRetry() {
+        // Subcase 1: readSelectedRange returns nil after setSelectedText succeeded.
+        do {
+            let (backend, _, state, store) = protectedFixture("session-u1")
+            backend.resetBuffer("")
+            backend.failReadSelectedRangeAfterWrite = true
+
+            let u1 = utterance(1, at: 10, session: "session-u1")
+            state.onPartial("第一句", utterance: u1)
+            state.onPartial("第一句话", utterance: u1)
+            state.onFinal("第一句话。", utterance: u1)
+            _ = state.pendingLen
+
+            check(backend.axWriteCount == 1, "uncertain readback retried AX write: \(backend.axWriteCount)")
+            check(backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+                  "uncertain readback fell back to CGEvent causing duplicates")
+            check(backend.buffer == "第一句", "uncertain readback duplicated or altered buffer: \(backend.buffer)")
+            check(store.currentEntry()?.text == "第一句话。", "uncertain write did not cache final for recovery")
+        }
+
+        // Subcase 2: post-write caret offset lags behind expected offset.
+        do {
+            let (backend, _, state, _) = protectedFixture("session-u2")
+            backend.resetBuffer("")
+            backend.staleSelectedRangeAfterWrite = true
+
+            let u1 = utterance(1, at: 10, session: "session-u2")
+            state.onFinal("Hello", utterance: u1)
+            _ = state.pendingLen
+
+            check(backend.axWriteCount == 1 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+                  "lagged readback triggered duplicate write")
+            check(backend.buffer == "Hello", "lagged readback duplicated text: \(backend.buffer)")
+        }
+
+        // Subcase 3: post-write text readback mismatches written text.
+        do {
+            let (backend, _, state, _) = protectedFixture("session-u3")
+            backend.resetBuffer("")
+            backend.mismatchSuffixAfterWrite = true
+
+            let u1 = utterance(1, at: 10, session: "session-u3")
+            state.onFinal("Verify", utterance: u1)
+            _ = state.pendingLen
+
+            check(backend.axWriteCount == 1 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+                  "post-write text mismatch triggered duplicate write")
+            check(backend.buffer == "Verify", "post-write text mismatch duplicated text: \(backend.buffer)")
+        }
+    }
+
+    private static func testProtectedAXWriteFailedWithCaretRestoreFailureIsUncertain() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.resetBuffer("")
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("abc", utterance: u1)
+        _ = state.pendingLen
+        check(backend.buffer == "abc" && backend.axWriteCount == 1, "setup partial failed")
+
+        backend.nextSetSelectedTextResult = .failed
+        backend.failCaretRestore = true
+        var sawUncertain = false
+        let prev = state.onProtectedOutcome
+        state.onProtectedOutcome = { gen, u, outcome, isFinal, text in
+            if case .writeUncertain = outcome { sawUncertain = true }
+            prev?(gen, u, outcome, isFinal, text)
+        }
+
+        state.onFinal("abd", utterance: u1)
+        _ = state.pendingLen
+
+        check(sawUncertain, "failed write with unrestored caret must report .writeUncertain")
+        check(backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "unrestored caret fell back to CGEvent")
+        check(store.currentEntry()?.text == "abd", "failed write did not cache final for recovery")
+    }
+
+    private static func testProtectedUnverifiableNonAXTargetStagesPartialsInHUDAndCommitsFinalOnce() {
+        let (backend, injector, state, _) = protectedFixture()
+        backend.focusedBundleID = "com.microsoft.VSCode"
+        backend.focusedElementID = "webview-editor"
+        backend.focusedSupportsAtomicAX = false
+        backend.resetBuffer("Start: ")
+
+        var hudDrafts: [String?] = []
+        state.onUnverifiableDraftPreview = { hudDrafts.append($0) }
+
+        // u1: live partials staged in HUD, then filtered -> ZERO writes and ZERO backspaces!
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("你好", utterance: u1)
+        state.onPartial("你好世界", utterance: u1)
+        state.onFiltered(utterance: u1)
+        _ = state.pendingLen
+
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0,
+              "non-AX filtered utterance must send zero writes/backspaces")
+        check(backend.buffer == "Start: ", "non-AX filtered utterance modified buffer: \(backend.buffer)")
+        check(hudDrafts == ["你好", "你好世界", nil], "unexpected HUD draft sequence for filtered u1: \(hudDrafts)")
+
+        // u2: partials staged in HUD, final committed ONCE forward via CGEvent!
+        hudDrafts.removeAll()
+        let u2 = utterance(2, at: 20, session: "session-p")
+        state.onPartial("Hello", utterance: u2)
+        state.onPartial("Hello world", utterance: u2)
+        state.onFinal("Hello world.", utterance: u2)
+        _ = state.pendingLen
+
+        check(hudDrafts == ["Hello", "Hello world", nil], "unexpected HUD draft sequence for u2: \(hudDrafts)")
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 1 && backend.cgEventBackspaceCount == 0,
+              "non-AX final must commit once forward with zero backspaces")
+        check(backend.buffer == "Start: Hello world.", "unexpected non-AX committed text: \(backend.buffer)")
+
+        // u3: consecutive Latin sentence adds inter-sentence space with zero backspaces.
+        let u3 = utterance(3, at: 30, session: "session-p")
+        state.onFinal("Second sentence.", utterance: u3)
+        _ = state.pendingLen
+        check(backend.cgEventTypeCount == 2 && backend.cgEventBackspaceCount == 0,
+              "second non-AX final count mismatch")
+        check(backend.buffer == "Start: Hello world. Second sentence.",
+              "non-AX inter-sentence spacing mismatch: \(backend.buffer)")
+
+        // Direct delete attempt on non-AX target MUST refuse blind backspaces!
+        let nonAXToken = InjectionTargetToken(
+            appPID: backend.focusedPID,
+            bundleIdentifier: backend.focusedBundleID,
+            element: .synthetic("webview-editor"),
+            windowTitle: backend.focusedWindowTitle,
+            supportsVerifiedAX: false
+        )
+        let delOutcome = injector.replaceSuffixChecked(
+            removedSuffix: "sentence.",
+            insertText: "line.",
+            target: nonAXToken,
+            shouldContinue: { true }
+        )
+        check(delOutcome == .axUnsupported(reason: "unverifiable_delete"),
+              "expected .axUnsupported(unverifiable_delete), got \(delOutcome)")
+        check(backend.cgEventBackspaceCount == 0 && backend.cgEventTypeCount == 2,
+              "direct delete on non-AX target sent blind HID events")
+    }
+
+    private static func testProtectedAXUnsupportedDowngradesPartialToHUDAndCommitsFinalOnce() {
+        let (backend, _, state, _) = protectedFixture()
+        backend.focusedSupportsAtomicAX = true
+        backend.nextSetSelectedTextResult = .unsupported
+        backend.resetBuffer("")
+
+        var hudDrafts: [String?] = []
+        state.onUnverifiableDraftPreview = { hudDrafts.append($0) }
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("draft", utterance: u1)
+        state.onPartial("draft two", utterance: u1)
+        state.onFinal("final text.", utterance: u1)
+        _ = state.pendingLen
+
+        check(hudDrafts == ["draft", "draft two", nil], "AX-unsupported partial did not downgrade to HUD: \(hudDrafts)")
+        check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 1 && backend.cgEventBackspaceCount == 0,
+              "AX-unsupported fallback should commit final once via CGEvent with zero backspaces")
+        check(backend.buffer == "final text.", "AX-unsupported final buffer mismatch: \(backend.buffer)")
+    }
+
+    private static func testProtectedFilteredDeletesOnlyVerifiedOwnDraft() {
+        // Subcase A: normal AX target deletes ONLY its own verified draft.
+        do {
+            let (backend, _, state, _) = protectedFixture("session-f1")
+            backend.resetBuffer("Keep ")
+            let u1 = utterance(1, at: 10, session: "session-f1")
+            state.onPartial("noise", utterance: u1)
+            _ = state.pendingLen
+            check(backend.buffer == "Keep noise", "setup failed")
+            state.onFiltered(utterance: u1)
+            _ = state.pendingLen
+            check(backend.buffer == "Keep ", "normal filtered did not remove exact own draft: \(backend.buffer)")
+            check(backend.cgEventBackspaceCount == 0, "normal AX filtered used HID backspaces")
+        }
+
+        // Subcase B: user edited text before filtered arrived -> ZERO deletions!
+        do {
+            let (backend, _, state, _) = protectedFixture("session-f2")
+            backend.resetBuffer("Keep ")
+            let u1 = utterance(1, at: 10, session: "session-f2")
+            state.onPartial("noise", utterance: u1)
+            _ = state.pendingLen
+            backend.resetBuffer("Keep noise!")
+            state.onFiltered(utterance: u1)
+            _ = state.pendingLen
+            check(backend.buffer == "Keep noise!", "filtered deleted user-modified text: \(backend.buffer)")
+            check(backend.cgEventBackspaceCount == 0, "filtered fell back to blind backspaces")
+        }
+
+        // Subcase C: focus moved to another app before filtered arrived -> ZERO deletions!
+        do {
+            let (backend, _, state, _) = protectedFixture("session-f3")
+            backend.focusedPID = 100
+            backend.resetBuffer("Keep ")
+            let u1 = utterance(1, at: 10, session: "session-f3")
+            state.onPartial("noise", utterance: u1)
+            _ = state.pendingLen
+            backend.focusedPID = 200
+            backend.resetBuffer("OtherApp")
+            state.onFiltered(utterance: u1)
+            _ = state.pendingLen
+            check(backend.buffer == "OtherApp", "filtered deleted text in another app: \(backend.buffer)")
+            check(backend.cgEventBackspaceCount == 0, "filtered sent blind backspaces to another app")
+        }
+    }
+
+    private static func testProtectedEmojiAndUTF16OffsetsVerifiedAtomicAX() {
+        let (backend, _, state, _) = protectedFixture()
+        backend.resetBuffer("日记 🚀 ")
+
+        let u1 = utterance(1, at: 10, session: "session-p")
+        state.onPartial("今天很好🎉", utterance: u1)
+        state.onFinal("今天很棒🎉！", utterance: u1)
+        _ = state.pendingLen
+
+        check(backend.buffer == "日记 🚀 今天很棒🎉！",
+              "UTF-16 emoji atomic replacement mismatch: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == 0 && backend.cgEventTypeCount == 0,
+              "verified AX emoji replacement unexpectedly used CGEvent")
+    }
+
+    private static func testUnconfirmedTextRecoveryStoreLifecycle() {
+        var now = Date(timeIntervalSince1970: 1_000)
+        let store = UnconfirmedTextRecoveryStore(ttlSeconds: 60, nowProvider: { now })
+        var clipboardWrites: [String] = []
+        var changeEvents: [Bool] = []
+        store.onChange = { changeEvents.append($0) }
+
+        let u1 = utterance(1, at: 10, session: "s1")
+        let u2 = utterance(2, at: 20, session: "s1")
+        store.store(text: "first sentence", utterance: u1, reason: "focus_changed")
+        check(clipboardWrites.isEmpty, "store must NOT touch clipboard automatically")
+        check(store.hasRecoverableText && store.currentEntry()?.text == "first sentence", "entry not cached")
+
+        // Only the latest entry is retained.
+        store.store(text: "second sentence", utterance: u2, reason: "post_write_readback_uncertain")
+        check(store.currentEntry()?.text == "second sentence", "store did not keep latest entry only")
+
+        // Explicit copy writes clipboard ONCE and clears memory immediately.
+        let copied = store.copyToClipboard { clipboardWrites.append($0) }
+        check(copied && clipboardWrites == ["second sentence"], "explicit copy did not write expected text")
+        check(!store.hasRecoverableText, "store did not clear after explicit copy")
+        check(!store.copyToClipboard { clipboardWrites.append($0) }, "second copy should be no-op")
+
+        // Dismiss / quit clears memory without touching clipboard.
+        store.store(text: "dismiss me", utterance: u2, reason: "focus_changed")
+        store.clear(reason: "app_terminate")
+        check(!store.hasRecoverableText && clipboardWrites.count == 1, "clear touched clipboard or left entry")
+
+        // Expiry invalidates entry automatically without touching clipboard.
+        store.store(text: "expiring text", utterance: u2, reason: "focus_changed")
+        now = now.addingTimeInterval(61)
+        check(!store.hasRecoverableText, "expired entry still reported recoverable")
+        check(!store.copyToClipboard { clipboardWrites.append($0) }, "expired entry copied to clipboard")
+        check(clipboardWrites.count == 1, "expired copy touched clipboard")
+        check(changeEvents.first == true && changeEvents.last == false, "onChange notifications inconsistent")
     }
 }

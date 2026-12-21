@@ -6,6 +6,7 @@ struct DaemonEvent {
     let raw: [String: Any]
     var text: String? { raw["text"] as? String }
     var translationActive: Bool? { raw["translation_active"] as? Bool }
+    var emittedAt: Double? { raw["emitted_at"] as? Double }
     var message: String? { raw["message"] as? String }
     var code: String? { raw["code"] as? String }
     var modelLoaded: Bool? { raw["model_loaded"] as? Bool }

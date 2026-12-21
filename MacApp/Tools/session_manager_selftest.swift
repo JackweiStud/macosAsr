@@ -85,6 +85,7 @@ struct SessionManagerSelfTest {
         case "stale-completions": testStaleCompletions()
         case "stop-while-starting": testStopWhileStarting()
         case "repeated-warmup-failure": testRepeatedWarmUpFailure()
+        case "latency-tracker": testLatencyTracker()
         default: fatalError("unknown scenario")
         }
         print("PASS: production Manager/Controller integration — \(CommandLine.arguments[1])")
@@ -224,5 +225,93 @@ struct SessionManagerSelfTest {
         pump(until: { f.manager.state == .ready }, "stop during startup did not settle ready")
         check(f.client.commands("session_start").count == 1, "stop during startup caused unintended restart")
         f.checkThreading()
+    }
+
+    private static func testLatencyTracker() {
+        let tracker = DictationLatencyTracker()
+
+        // 1. Session 1 (generation 1): deduplication, normal final-only short utterance, translation HUD vs write,
+        //    cancelled utterance, write_failed utterance, and filtered no-result utterance.
+        tracker.startSession(generation: 1, sessionID: "sid-1")
+
+        // u=1: normal dictation with 2 partials + final -> deduplicated to 1 utterance & 1 firstWrite!
+        let u1 = DictationUtterance(sessionID: "sid-1", utteranceID: 1, startedAt: 100.0)
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u1, kind: "partial",
+            translationActive: false, daemonEmittedAt: 100.20, nowUnix: 100.21, nowUptime: 500.21
+        )
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u1, kind: "partial",
+            translationActive: false, daemonEmittedAt: 100.40, nowUnix: 100.41, nowUptime: 500.41
+        )
+        tracker.recordFirstWriteSucceeded(sessionGeneration: 1, utterance: u1, kind: "partial", writeUptime: 500.22)
+        tracker.recordFirstWriteSucceeded(sessionGeneration: 1, utterance: u1, kind: "final", writeUptime: 500.80)
+
+        // u=2: short utterance with final only (no partial) -> noPartialCount += 1, firstWrites += 1.
+        let u2 = DictationUtterance(sessionID: "sid-1", utteranceID: 2, startedAt: 105.0)
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u2, kind: "final",
+            translationActive: false, daemonEmittedAt: 105.30, nowUnix: 105.31, nowUptime: 505.31
+        )
+        tracker.recordFirstWriteSucceeded(sessionGeneration: 1, utterance: u2, kind: "final", writeUptime: 505.33)
+
+        // u=3: translation mode -> HUD draft and final translated write counted separately!
+        let u3 = DictationUtterance(sessionID: "sid-1", utteranceID: 3, startedAt: 110.0)
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u3, kind: "partial",
+            translationActive: true, daemonEmittedAt: 110.25, nowUnix: 110.26, nowUptime: 510.26
+        )
+        tracker.recordHUDDraftDispatched(sessionGeneration: 1, utterance: u3, nowUptime: 510.27)
+        tracker.recordHUDDraftDispatched(sessionGeneration: 1, utterance: u3, nowUptime: 510.50) // deduped
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u3, kind: "final",
+            translationActive: true, daemonEmittedAt: 111.10, nowUnix: 111.11, nowUptime: 511.11
+        )
+        tracker.recordFirstWriteSucceeded(sessionGeneration: 1, utterance: u3, kind: "final", writeUptime: 511.13)
+
+        // u=4: write_failed utterance.
+        let u4 = DictationUtterance(sessionID: "sid-1", utteranceID: 4, startedAt: 115.0)
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u4, kind: "final",
+            translationActive: false, daemonEmittedAt: 115.20, nowUnix: 115.21, nowUptime: 515.21
+        )
+        tracker.recordWriteFailed(sessionGeneration: 1, utterance: u4)
+
+        // u=5: filtered without any output -> noResultCount += 1.
+        let u5 = DictationUtterance(sessionID: "sid-1", utteranceID: 5, startedAt: 120.0)
+        tracker.recordFiltered(sessionGeneration: 1, utterance: u5)
+
+        // u=6: interrupted before write -> cancelledCount += 1.
+        let u6 = DictationUtterance(sessionID: "sid-1", utteranceID: 6, startedAt: 125.0)
+        tracker.recordReceived(
+            sessionGeneration: 1, utterance: u6, kind: "partial",
+            translationActive: false, daemonEmittedAt: 125.10, nowUnix: 125.11, nowUptime: 525.11
+        )
+        tracker.recordUserInterrupted(sessionID: "sid-1")
+
+        // Stale generation 0 event must be ignored completely.
+        tracker.recordReceived(
+            sessionGeneration: 0, utterance: u1, kind: "final",
+            translationActive: false, daemonEmittedAt: 100.5, nowUnix: 100.5, nowUptime: 500.5
+        )
+
+        guard let s1 = tracker.finishSession(sessionID: "sid-1") else {
+            fatalError("expected summary for sid-1")
+        }
+        check(s1.utterances == 6, "expected 6 utterances, got \(s1.utterances)")
+        check(s1.firstWrites == 3, "expected 3 firstWrites, got \(s1.firstWrites)")
+        check(s1.hudDrafts == 1, "expected 1 hudDraft, got \(s1.hudDrafts)")
+        check(s1.noPartialCount == 2, "expected 2 noPartialCount (u2 + u4), got \(s1.noPartialCount)")
+        check(s1.cancelledCount == 1, "expected 1 cancelledCount (u6), got \(s1.cancelledCount)")
+        check(s1.writeFailedCount == 1, "expected 1 writeFailedCount (u4), got \(s1.writeFailedCount)")
+        check(s1.noResultCount == 1, "expected 1 noResultCount (u5), got \(s1.noResultCount)")
+
+        // 2. Empty session with same ID on a new generation -> noResultCount == 1, independent of gen 1.
+        tracker.startSession(generation: 2, sessionID: "sid-1")
+        guard let s2 = tracker.finishSession(sessionID: "sid-1") else {
+            fatalError("expected summary for empty sid-1 gen 2")
+        }
+        check(s2.utterances == 0 && s2.noResultCount == 1 && s2.firstWrites == 0,
+              "empty session summary mismatch: \(s2)")
     }
 }

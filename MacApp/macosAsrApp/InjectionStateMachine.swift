@@ -6,7 +6,146 @@ struct DictationUtterance: Equatable {
     let startedAt: TimeInterval
 }
 
-/// Prefix-diff injection, scoped to the sentence and listening session that produced it.
+/// Ephemeral in-memory buffer holding at most ONE most-recent unconfirmed normal-dictation sentence
+/// for manual copy recovery. Never writes to disk, never logs content, never caches secure-field text,
+/// and touches the system clipboard ONLY when the user explicitly requests copy.
+final class UnconfirmedTextRecoveryStore {
+    struct Entry: Equatable {
+        let text: String
+        let utterance: DictationUtterance
+        let reason: String
+        let createdAt: Date
+        let expiresAt: Date
+    }
+
+    private let lock = NSLock()
+    private let ttlSeconds: TimeInterval
+    private let nowProvider: () -> Date
+    private var entry: Entry?
+    private var expiryWorkItem: DispatchWorkItem?
+    var onChange: ((Bool) -> Void)?
+
+    init(ttlSeconds: TimeInterval = 60.0, nowProvider: @escaping () -> Date = { Date() }) {
+        self.ttlSeconds = max(1.0, ttlSeconds)
+        self.nowProvider = nowProvider
+    }
+
+    var hasRecoverableText: Bool {
+        currentEntry() != nil
+    }
+
+    func currentEntry() -> Entry? {
+        lock.lock()
+        guard let existing = entry else {
+            lock.unlock()
+            return nil
+        }
+        if nowProvider() >= existing.expiresAt {
+            entry = nil
+            expiryWorkItem?.cancel()
+            expiryWorkItem = nil
+            let listener = onChange
+            lock.unlock()
+            AppLogger.log("recovery_text_cleared reason=expired")
+            listener?(false)
+            return nil
+        }
+        lock.unlock()
+        return existing
+    }
+
+    func store(text: String, utterance: DictationUtterance, reason: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let now = nowProvider()
+        let next = Entry(
+            text: trimmed,
+            utterance: utterance,
+            reason: reason,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(ttlSeconds)
+        )
+
+        lock.lock()
+        entry = next
+        expiryWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.clearIfExpired()
+        }
+        expiryWorkItem = work
+        let delay = ttlSeconds
+        let listener = onChange
+        lock.unlock()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        AppLogger.log("recovery_text_cached u=\(utterance.utteranceID) len=\(trimmed.count) reason=\(reason)")
+        listener?(true)
+    }
+
+    /// Copies the cached sentence to the clipboard ONLY on explicit user action, then clears memory.
+    @discardableResult
+    func copyToClipboard(using writeClipboard: (String) -> Void) -> Bool {
+        lock.lock()
+        guard let existing = entry else {
+            lock.unlock()
+            return false
+        }
+        if nowProvider() >= existing.expiresAt {
+            entry = nil
+            expiryWorkItem?.cancel()
+            expiryWorkItem = nil
+            let listener = onChange
+            lock.unlock()
+            listener?(false)
+            return false
+        }
+        let text = existing.text
+        let uid = existing.utterance.utteranceID
+        entry = nil
+        expiryWorkItem?.cancel()
+        expiryWorkItem = nil
+        let listener = onChange
+        lock.unlock()
+
+        writeClipboard(text)
+        AppLogger.log("recovery_text_copied u=\(uid) len=\(text.count)")
+        listener?(false)
+        return true
+    }
+
+    func clear(reason: String) {
+        lock.lock()
+        let hadEntry = entry != nil
+        entry = nil
+        expiryWorkItem?.cancel()
+        expiryWorkItem = nil
+        let listener = onChange
+        lock.unlock()
+
+        if hadEntry {
+            AppLogger.log("recovery_text_cleared reason=\(reason)")
+            listener?(false)
+        }
+    }
+
+    func clearIfExpired() {
+        lock.lock()
+        guard let existing = entry, nowProvider() >= existing.expiresAt else {
+            lock.unlock()
+            return
+        }
+        entry = nil
+        expiryWorkItem?.cancel()
+        expiryWorkItem = nil
+        let listener = onChange
+        lock.unlock()
+
+        AppLogger.log("recovery_text_cleared reason=expired")
+        listener?(false)
+    }
+}
+
+/// Prefix-diff injection, scoped to the sentence, listening session, and bound target control.
 final class InjectionStateMachine {
     private let injector: TextInjecting
     private let injectionQueue = DispatchQueue(label: "com.macosasr.injection")
@@ -19,17 +158,45 @@ final class InjectionStateMachine {
     private var discardedThroughID = 0
     private var lastUserInputAt: TimeInterval = 0
 
-    // Only injectionQueue accesses pending text and committed boundary state. Cancellation never waits for that queue.
+    // Only injectionQueue accesses pending text, per-utterance target binding, and conflict locks.
+    // Cancellation never waits for that queue.
     private var pendingText = ""
     private var pendingUtterance: DictationUtterance?
+    private var boundUtterance: DictationUtterance?
+    private var boundTarget: InjectionTargetToken?
+    private var stagedInHUDUtterance: DictationUtterance?
+    private var blockedConflictUtterance: DictationUtterance?
+    private var blockedConflictReason: String?
+    private var blockedSecureUtterance: DictationUtterance?
+    private var firstWriteRecordedUtterance: DictationUtterance?
     private var lastCommittedChar: Character?
     private var lastCommittedToken: UInt64?
+
+    /// Invoked when an unverifiable target (e.g., Electron/WebView without AX text verification)
+    /// stages live partials in the HUD instead of typing tentative text that cannot be safely deleted.
+    var onUnverifiableDraftPreview: ((String?) -> Void)?
+
+    /// Invoked when a non-AX partial is staged into the HUD so latency tracking records `hud_drafts`.
+    var onUnverifiableDraftDispatched: ((UInt64, DictationUtterance) -> Void)?
+
+    /// Invoked once per `(sessionGeneration, sessionID, utteranceID)` on the first successful non-empty write.
+    var onFirstWriteSucceeded: ((UInt64, DictationUtterance, String, TimeInterval) -> Void)?
+
+    /// Invoked when an injection encounters a conflict, uncertain write, or secure-input block.
+    /// `(sessionGeneration, utterance, outcome, isFinal, textForRecovery)`
+    var onProtectedOutcome: ((UInt64, DictationUtterance, TextInjectionOutcome, Bool, String) -> Void)?
 
     var pendingLen: Int {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             return pendingText.count
         }
         return injectionQueue.sync { pendingText.count }
+    }
+
+    var currentSessionGeneration: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return sessionGeneration
     }
 
     init(injector: TextInjecting) {
@@ -53,14 +220,15 @@ final class InjectionStateMachine {
             self.stateLock.unlock()
             guard current else { return }
             self.clearPending()
+            self.clearUtteranceBinding()
             self.clearLastCommitted()
         }
     }
 
     func onPartial(_ text: String, utterance: DictationUtterance) {
-        guard let token = captureToken(for: utterance) else { return }
+        guard let (token, sessGen) = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
-            self.applyPartial(text, utterance: utterance, token: token)
+            self.applyPartial(text, utterance: utterance, token: token, sessionGeneration: sessGen)
         }
     }
 
@@ -68,32 +236,85 @@ final class InjectionStateMachine {
     /// so user-input interrupts still invalidate it by utterance ID as well as timestamp.
     func noteObservedUtterance(_ utterance: DictationUtterance) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        guard sessionID == utterance.sessionID, utterance.utteranceID > 0 else { return }
-        latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
+        let active = (sessionID == utterance.sessionID && utterance.utteranceID > 0)
+        if active {
+            latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
+        }
+        let token = generation
+        stateLock.unlock()
+        guard active else { return }
+        // Bind the target early on the injection queue so a focus switch or secure field before `final` is caught.
+        runOnInjectionQueue {
+            guard self.isCurrent(utterance, token: token) else { return }
+            if self.boundUtterance != utterance {
+                let probe = self.prepareBindingIfNeeded(for: utterance)
+                if case .blockedSecureInput = probe {
+                    self.blockedSecureUtterance = utterance
+                    AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
+                }
+            }
+        }
     }
 
     func onFinal(_ text: String, utterance: DictationUtterance) {
-        guard let token = captureToken(for: utterance) else { return }
+        guard let (token, sessGen) = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
-            guard let committed = self.applyText(text, utterance: utterance, token: token) else { return }
+            let wasHUDStaged = (self.stagedInHUDUtterance == utterance)
+            if wasHUDStaged {
+                self.stagedInHUDUtterance = nil
+                self.onUnverifiableDraftPreview?(nil)
+            }
+            guard let committed = self.applyText(
+                text,
+                utterance: utterance,
+                token: token,
+                sessionGeneration: sessGen,
+                isFinal: true
+            ) else { return }
             if let last = committed.last {
                 self.lastCommittedChar = last
                 self.lastCommittedToken = token
             }
             self.clearPending()
+            self.clearUtteranceBinding(for: utterance)
             AppLogger.log("final u=\(utterance.utteranceID) len=\(text.count)")
         }
     }
 
     func onFiltered(utterance: DictationUtterance) {
-        guard let token = captureToken(for: utterance) else { return }
+        guard let (token, sessGen) = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
-            guard self.isCurrent(utterance, token: token), self.pendingUtterance == utterance else { return }
-            _ = self.injector.backspace(count: self.pendingText.count) {
+            guard self.isCurrent(utterance, token: token) else { return }
+            if self.stagedInHUDUtterance == utterance {
+                self.stagedInHUDUtterance = nil
+                self.onUnverifiableDraftPreview?(nil)
+                self.clearPending()
+                self.clearUtteranceBinding(for: utterance)
+                return
+            }
+            guard self.pendingUtterance == utterance else {
+                self.clearUtteranceBinding(for: utterance)
+                return
+            }
+            // Never attempt draft deletion if this utterance already conflicted or hit secure input.
+            if self.blockedConflictUtterance == utterance || self.blockedSecureUtterance == utterance {
+                self.clearPending()
+                self.clearUtteranceBinding(for: utterance)
+                return
+            }
+            let toRemove = self.pendingText
+            let target = (self.boundUtterance == utterance) ? self.boundTarget : nil
+            let outcome = self.injector.removeDraftChecked(removedSuffix: toRemove, target: target) {
                 self.isCurrent(utterance, token: token)
             }
+            if outcome != .succeeded && outcome != .cancelled {
+                AppLogger.log("filtered_delete_skipped u=\(utterance.utteranceID) outcome=\(outcome)", level: "WARN")
+                if outcome == .blockedSecureInput {
+                    self.onProtectedOutcome?(sessGen, utterance, outcome, false, "")
+                }
+            }
             self.clearPending()
+            self.clearUtteranceBinding(for: utterance)
         }
     }
 
@@ -118,7 +339,12 @@ final class InjectionStateMachine {
             self.generation &+= 1
             self.sessionID = nil
             self.stateLock.unlock()
+            if self.stagedInHUDUtterance != nil {
+                self.stagedInHUDUtterance = nil
+                self.onUnverifiableDraftPreview?(nil)
+            }
             self.clearPending()
+            self.clearUtteranceBinding()
             self.clearLastCommitted()
         }
     }
@@ -152,7 +378,7 @@ final class InjectionStateMachine {
         injectionQueue.async(execute: work)
     }
 
-    private func captureToken(for utterance: DictationUtterance) -> UInt64? {
+    private func captureToken(for utterance: DictationUtterance) -> (UInt64, UInt64)? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard sessionID == utterance.sessionID,
@@ -161,7 +387,7 @@ final class InjectionStateMachine {
         else { return nil }
         latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
         guard utterance.utteranceID > discardedThroughID, utterance.startedAt > lastUserInputAt else { return nil }
-        return generation
+        return (generation, sessionGeneration)
     }
 
     private func isCurrent(_ utterance: DictationUtterance, token: UInt64) -> Bool {
@@ -171,29 +397,176 @@ final class InjectionStateMachine {
             && utterance.utteranceID > discardedThroughID && utterance.startedAt > lastUserInputAt
     }
 
-    private func applyPartial(_ text: String, utterance: DictationUtterance, token: UInt64) {
-        _ = applyText(text, utterance: utterance, token: token)
+    private func applyPartial(_ text: String, utterance: DictationUtterance, token: UInt64, sessionGeneration: UInt64) {
+        guard isCurrent(utterance, token: token) else { return }
+        if blockedSecureUtterance == utterance || blockedConflictUtterance == utterance {
+            return
+        }
+        if boundUtterance != utterance {
+            let probe = prepareBindingIfNeeded(for: utterance)
+            if case .blockedSecureInput = probe {
+                blockedSecureUtterance = utterance
+                clearPending()
+                AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
+                onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, false, "")
+                return
+            }
+        }
+        // Unverifiable non-AX target (Electron / WebView / Terminal):
+        // Preview live partials in the HUD and commit cleanly once on `final` with zero blind backspaces.
+        if let target = boundTarget, boundUtterance == utterance, !target.supportsVerifiedAX {
+            stagedInHUDUtterance = utterance
+            onUnverifiableDraftPreview?(text)
+            onUnverifiableDraftDispatched?(sessionGeneration, utterance)
+            return
+        }
+        if stagedInHUDUtterance != nil {
+            stagedInHUDUtterance = nil
+            onUnverifiableDraftPreview?(nil)
+        }
+        _ = applyText(text, utterance: utterance, token: token, sessionGeneration: sessionGeneration, isFinal: false)
     }
 
     @discardableResult
-    private func applyText(_ text: String, utterance: DictationUtterance, token: UInt64) -> String? {
+    private func applyText(
+        _ text: String,
+        utterance: DictationUtterance,
+        token: UInt64,
+        sessionGeneration: UInt64,
+        isFinal: Bool
+    ) -> String? {
         guard isCurrent(utterance, token: token) else { return nil }
-        if pendingUtterance != utterance { clearPending() }
-        let prevChar = (lastCommittedToken == token) ? lastCommittedChar : nil
-        let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
-        let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
-        let shouldContinue = { self.isCurrent(utterance, token: token) }
-        guard injector.replaceSuffix(
-            removedSuffix: removedSuffix,
-            insertText: suffix,
-            shouldContinue: shouldContinue
-        ) else {
+        if blockedSecureUtterance == utterance {
             clearPending()
             return nil
         }
-        pendingText = decorated
-        pendingUtterance = utterance
-        return decorated
+        if blockedConflictUtterance == utterance {
+            // Utterance already conflicted or had an uncertain write: NEVER write/duplicate into editor!
+            // If `final` arrives with complete normal text, update the in-memory recovery store.
+            if isFinal && !text.isEmpty {
+                let reason = blockedConflictReason ?? "target_conflict"
+                onProtectedOutcome?(sessionGeneration, utterance, .targetConflict(reason: reason), true, text)
+                clearUtteranceBinding(for: utterance)
+            }
+            clearPending()
+            return nil
+        }
+
+        if pendingUtterance != utterance { clearPending() }
+        if boundUtterance != utterance {
+            let probe = prepareBindingIfNeeded(for: utterance)
+            if case .blockedSecureInput = probe {
+                blockedSecureUtterance = utterance
+                clearPending()
+                AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
+                onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, isFinal, "")
+                return nil
+            }
+        }
+
+        let prevChar = (lastCommittedToken == token) ? lastCommittedChar : nil
+        let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
+        let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
+        let target = (boundUtterance == utterance) ? boundTarget : nil
+        let shouldContinue = { self.isCurrent(utterance, token: token) }
+        var outcome = injector.replaceSuffixChecked(
+            removedSuffix: removedSuffix,
+            insertText: suffix,
+            target: target,
+            shouldContinue: shouldContinue
+        )
+
+        // Confirmed-unwritten AX unsupported fallback:
+        // - During partial with no prior writes: downgrade target to HUD-staged mode (zero editor writes, zero blind deletes).
+        // - During final with pure forward insert (`removedSuffix.isEmpty`): allow single clean CGEvent commit on stable non-secure target.
+        if case .axUnsupported = outcome, removedSuffix.isEmpty {
+            if let existing = target {
+                boundTarget = existing.withVerifiedAX(false)
+            }
+            if !isFinal {
+                stagedInHUDUtterance = utterance
+                onUnverifiableDraftPreview?(text)
+                onUnverifiableDraftDispatched?(sessionGeneration, utterance)
+                return nil
+            }
+            let downgradedTarget = (boundUtterance == utterance) ? boundTarget : nil
+            outcome = injector.replaceSuffixChecked(
+                removedSuffix: "",
+                insertText: suffix,
+                target: downgradedTarget,
+                shouldContinue: shouldContinue
+            )
+        }
+
+        switch outcome {
+        case .succeeded:
+            pendingText = decorated
+            pendingUtterance = utterance
+            if !decorated.isEmpty && firstWriteRecordedUtterance != utterance {
+                firstWriteRecordedUtterance = utterance
+                let kind = isFinal ? "final" : "partial"
+                onFirstWriteSucceeded?(sessionGeneration, utterance, kind, ProcessInfo.processInfo.systemUptime)
+            }
+            return decorated
+
+        case .cancelled:
+            clearPending()
+            return nil
+
+        case .blockedSecureInput:
+            blockedSecureUtterance = utterance
+            clearPending()
+            AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
+            // Never pass text for recovery on secure input!
+            onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, isFinal, "")
+            return nil
+
+        case let .axUnsupported(reason):
+            blockedConflictUtterance = utterance
+            blockedConflictReason = reason
+            clearPending()
+            AppLogger.log("injection_ax_unsupported u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
+            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
+            if isFinal {
+                clearUtteranceBinding(for: utterance)
+            }
+            return nil
+
+        case let .targetConflict(reason):
+            blockedConflictUtterance = utterance
+            blockedConflictReason = reason
+            clearPending()
+            AppLogger.log("injection_target_conflict u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
+            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
+            if isFinal {
+                clearUtteranceBinding(for: utterance)
+            }
+            return nil
+
+        case let .writeUncertain(reason):
+            blockedConflictUtterance = utterance
+            blockedConflictReason = reason
+            clearPending()
+            AppLogger.log("injection_write_uncertain u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
+            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
+            if isFinal {
+                clearUtteranceBinding(for: utterance)
+            }
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func prepareBindingIfNeeded(for utterance: DictationUtterance) -> TargetProbeResult {
+        let probe = injector.probeTarget()
+        boundUtterance = utterance
+        switch probe {
+        case let .ready(token):
+            boundTarget = token
+        case .blockedSecureInput, .unavailable:
+            boundTarget = nil
+        }
+        return probe
     }
 
     private func applyUserInputInterrupted(
@@ -209,6 +582,17 @@ final class InjectionStateMachine {
         {
             clearPending()
         }
+        if let staged = stagedInHUDUtterance, staged.sessionID == sessionID,
+           staged.utteranceID <= utteranceID || staged.startedAt <= cutoff
+        {
+            stagedInHUDUtterance = nil
+            onUnverifiableDraftPreview?(nil)
+        }
+        if let bound = boundUtterance, bound.sessionID == sessionID,
+           bound.utteranceID <= utteranceID || bound.startedAt <= cutoff
+        {
+            clearUtteranceBinding()
+        }
         if let committedToken = lastCommittedToken, committedToken < epoch {
             clearLastCommitted()
         }
@@ -218,6 +602,32 @@ final class InjectionStateMachine {
     private func clearPending() {
         pendingText = ""
         pendingUtterance = nil
+    }
+
+    private func clearUtteranceBinding(for utterance: DictationUtterance? = nil) {
+        if let utterance {
+            if boundUtterance == utterance {
+                boundUtterance = nil
+                boundTarget = nil
+            }
+            if stagedInHUDUtterance == utterance {
+                stagedInHUDUtterance = nil
+            }
+            if blockedConflictUtterance == utterance {
+                blockedConflictUtterance = nil
+                blockedConflictReason = nil
+            }
+            if blockedSecureUtterance == utterance {
+                blockedSecureUtterance = nil
+            }
+        } else {
+            boundUtterance = nil
+            boundTarget = nil
+            stagedInHUDUtterance = nil
+            blockedConflictUtterance = nil
+            blockedConflictReason = nil
+            blockedSecureUtterance = nil
+        }
     }
 
     private func clearLastCommitted() {

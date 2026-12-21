@@ -78,6 +78,90 @@ def supports_native_streaming(model: Any) -> bool:
     return _unwrap_qwen3_model(model) is not None
 
 
+def has_cached_prompt_kv(
+    model: Any,
+    language: str | None,
+    system_prompt: str | None,
+) -> bool:
+    """Return True when Layer 1 Decoder KV for ``(language, system_prompt)`` is already cached."""
+    inner = _unwrap_qwen3_model(model)
+    if inner is None:
+        return False
+    model_key = id(inner)
+    norm_sys = system_prompt or ""
+    sub_key = (language, norm_sys)
+    entry_key = (model_key, language, norm_sys)
+    model_cache = _PROMPT_KV_CACHE.get(model_key)
+    if isinstance(model_cache, dict):
+        cached = model_cache.get(sub_key)
+        return cached is not None and cached.key == entry_key
+    if isinstance(model_cache, _PromptKVEntry):
+        return model_cache.key == entry_key
+    return False
+
+
+def warm_up_session_for_streaming(
+    model: Any,
+    config: AsrConfig,
+    *,
+    warm_encoder: bool = False,
+    touch_decoder_if_cached: bool = False,
+    encoder_frames: int = 20,
+) -> dict[str, Any]:
+    """On-demand, single-shot session warmup on the MLX worker thread.
+
+    1. Pre-builds Layer 1 static system-prompt KV (covering hotwords + fresh window/cursor
+       context) during the natural pre-speech / first-450ms window so the first partial hits
+       the cache instead of paying prefill latency on its critical path.
+    2. When recovering from idle (``warm_encoder=True``), touches AudioEncoder with a minimal
+       mel slice (default 20 frames ≈ 0.2s) and touches Decoder weights even on a prompt-KV hit
+       so macOS-paged/compressed model weights and Metal buffers fault back into hot unified
+       memory before real speech triggers the first partial.
+    """
+    inner = _unwrap_qwen3_model(model)
+    if inner is None:
+        return {"prompt_kv": "unsupported", "encoder": False, "decoder_touch": False, "elapsed_ms": 0.0}
+
+    import mlx.core as mx
+
+    t0 = time.perf_counter()
+    was_cached = has_cached_prompt_kv(inner, config.language, config.system_prompt or None)
+    prompt_entry = _get_or_build_prompt_kv(inner, config.language, config.system_prompt or None)
+    if prompt_entry is None:
+        prompt_status = "unavailable"
+    elif was_cached:
+        prompt_status = "hit"
+    else:
+        prompt_status = "built"
+
+    encoder_ran = False
+    decoder_touched = False
+    if warm_encoder:
+        frames = max(16, int(encoder_frames))
+        fe = getattr(inner, "_feature_extractor", None)
+        n_mels = int(getattr(fe, "feature_size", 128) or 128)
+        mel = mx.zeros((1, n_mels, frames), dtype=mx.float32)
+        feat = inner.get_audio_features(mel, None)
+        mx.eval(feat)
+        encoder_ran = True
+        if touch_decoder_if_cached and was_cached and prompt_entry is not None:
+            # Prompt KV was already cached, so building it did not run the Decoder layers;
+            # run a minimal 1-pass suffix forward to page cold Decoder weights back in.
+            touch_embeds = prompt_entry.suffix_embeds[None, :1, :]
+            cache = _clone_kv_cache(inner, prompt_entry.prefix_kv_states)
+            hidden = inner.model(inputs_embeds=touch_embeds, cache=cache)
+            mx.eval(hidden)
+            decoder_touched = True
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "prompt_kv": prompt_status,
+        "encoder": encoder_ran,
+        "decoder_touch": decoder_touched,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def _project_asr_logits(inner: Any, hidden: Any) -> Any:
     lm_head = getattr(inner, "lm_head", None)
     if lm_head is not None:
@@ -441,7 +525,7 @@ class Qwen3StreamingSession:
         self._frozen_kv_states = None
         self._step_count = 0
 
-    def reset(self) -> None:
+    def reset(self, *, clear_gpu_cache: bool = True) -> None:
         had_cache = bool(self._cached_blocks) or self._frozen_kv_states is not None
         self._cached_blocks.clear()
         self._committed_token_ids.clear()
@@ -453,7 +537,7 @@ class Qwen3StreamingSession:
         self._step_count = 0
         if self._inc_mel is not None:
             self._inc_mel.reset()
-        if had_cache:
+        if clear_gpu_cache and had_cache:
             try:
                 import mlx.core as mx
                 mx.clear_cache()

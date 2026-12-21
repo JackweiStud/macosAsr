@@ -8,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var startStopMenuItem: NSMenuItem?
     private var recalibrateMenuItem: NSMenuItem?
+    private var copyRecoveryMenuItem: NSMenuItem?
+    private var dismissRecoveryMenuItem: NSMenuItem?
     private var statusMenuItem: NSMenuItem?
     private var outputLanguageMenuItems: [NSMenuItem] = []
     private var preDictationApp: NSRunningApplication?
@@ -16,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let audioMuter = SystemAudioMuter()
     private var didWarnInputMonitoring = false
     private var lastThresholdSummary: String?
+    private var recoveryNoticeRestoreWork: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
@@ -59,6 +62,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveDictation.onDraftPreviewChanged = { text in
             FloatingHUDController.shared.updateDraftPreview(text)
         }
+        liveDictation.onRecoveryNotice = { [weak self] message, canCopy in
+            self?.presentRecoveryNotice(message: message, canCopy: canCopy)
+        }
+        liveDictation.recoveryStore.onChange = { [weak self] hasText in
+            DispatchQueue.main.async {
+                self?.syncRecoveryMenuItems(hasRecoverableText: hasText)
+            }
+        }
+        FloatingHUDController.shared.onCopyRecovery = { [weak self] in
+            self?.copyUnconfirmedSentence()
+        }
+        FloatingHUDController.shared.onDismissRecovery = { [weak self] in
+            self?.dismissUnconfirmedSentence()
+        }
         ConfigManager.shared.onLanguageConfigChanged = { [weak self] in
             self?.refreshOutputLanguageIndicators()
         }
@@ -71,6 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        // 退出时立即清空内存中的未确认找回文本，绝不落盘或残留。
+        liveDictation.recoveryStore.clear(reason: "app_terminate")
         // 无论何时 ⌘Q 退出，优先还原由本 App 接管的系统静音状态，防止遗留静音。
         audioMuter.restoreIfNeeded()
         hotkeyMonitor.stop()
@@ -152,6 +171,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recalibrate.isEnabled = false
         menu.addItem(recalibrate)
         recalibrateMenuItem = recalibrate
+
+        let copyRecovery = NSMenuItem(
+            title: "Copy Unconfirmed Sentence",
+            action: #selector(copyUnconfirmedSentence),
+            keyEquivalent: ""
+        )
+        copyRecovery.isHidden = true
+        menu.addItem(copyRecovery)
+        copyRecoveryMenuItem = copyRecovery
+
+        let dismissRecovery = NSMenuItem(
+            title: "Dismiss Unconfirmed Sentence",
+            action: #selector(dismissUnconfirmedSentence),
+            keyEquivalent: ""
+        )
+        dismissRecovery.isHidden = true
+        menu.addItem(dismissRecovery)
+        dismissRecoveryMenuItem = dismissRecovery
 
         let outputMenuRoot = NSMenuItem(title: "Output Language", action: nil, keyEquivalent: "")
         let outputSubmenu = NSMenu()
@@ -267,7 +304,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recalibrateMenuItem?.isEnabled = true
             }
             if updateHUD && !DaemonManager.shared.isRecalibratingNoise {
-                FloatingHUDController.shared.update(.hidden)
+                if liveDictation.recoveryStore.hasRecoverableText {
+                    FloatingHUDController.shared.update(.recoveryNotice(message: "Write paused · Copy text", canCopy: true), autoHideAfter: 12.0)
+                } else {
+                    FloatingHUDController.shared.update(.hidden)
+                }
             }
         case .starting:
             button.title = "⏳ ASR"
@@ -357,6 +398,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func recalibrateNoise() {
         DaemonManager.shared.recalibrateNoise()
+    }
+
+    private func presentRecoveryNotice(message: String, canCopy: Bool) {
+        recoveryNoticeRestoreWork?.cancel()
+        recoveryNoticeRestoreWork = nil
+        syncRecoveryMenuItems(hasRecoverableText: liveDictation.recoveryStore.hasRecoverableText)
+        let delay: TimeInterval = canCopy ? 12.0 : 2.5
+        FloatingHUDController.shared.update(.recoveryNotice(message: message, canCopy: canCopy))
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.recoveryNoticeRestoreWork = nil
+            if DaemonManager.shared.state == .listening {
+                FloatingHUDController.shared.update(.listening(speaking: false))
+            } else if DaemonManager.shared.state == .ready {
+                FloatingHUDController.shared.update(.hidden)
+            }
+        }
+        recoveryNoticeRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func syncRecoveryMenuItems(hasRecoverableText: Bool) {
+        copyRecoveryMenuItem?.isHidden = !hasRecoverableText
+        dismissRecoveryMenuItem?.isHidden = !hasRecoverableText
+        if !hasRecoverableText && DaemonManager.shared.state == .ready {
+            recoveryNoticeRestoreWork?.cancel()
+            recoveryNoticeRestoreWork = nil
+            FloatingHUDController.shared.update(.hidden)
+        }
+    }
+
+    @objc private func copyUnconfirmedSentence() {
+        recoveryNoticeRestoreWork?.cancel()
+        recoveryNoticeRestoreWork = nil
+        let copied = liveDictation.recoveryStore.copyToClipboard { text in
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+        }
+        syncRecoveryMenuItems(hasRecoverableText: false)
+        if copied {
+            if DaemonManager.shared.state == .listening {
+                FloatingHUDController.shared.update(.listening(speaking: false))
+            } else {
+                FloatingHUDController.shared.update(.recoveryNotice(message: "Copied to clipboard", canCopy: false), autoHideAfter: 1.5)
+            }
+        }
+    }
+
+    @objc private func dismissUnconfirmedSentence() {
+        recoveryNoticeRestoreWork?.cancel()
+        recoveryNoticeRestoreWork = nil
+        liveDictation.recoveryStore.clear(reason: "user_dismiss")
+        syncRecoveryMenuItems(hasRecoverableText: false)
+        if DaemonManager.shared.state == .listening {
+            FloatingHUDController.shared.update(.listening(speaking: false))
+        } else {
+            FloatingHUDController.shared.update(.hidden)
+        }
     }
 
     @objc private func selectOutputLanguageFromMenu(_ sender: NSMenuItem) {
