@@ -172,6 +172,11 @@ final class DaemonManager {
         client.send(cmd: "discard_utterance", extra: ["session_id": sessionID, "before": timestamp])
     }
 
+    func defaultInputChanged() {
+        guard clientConnected, !isShuttingDown else { return }
+        client.send(cmd: "config_update", extra: ["input_device_changed": true])
+    }
+
     /// 空闲状态下触发一次 3 秒环境噪音重校准（无需重启 daemon）。
     func recalibrateNoise() {
         precondition(Thread.isMainThread)
@@ -290,7 +295,7 @@ final class DaemonManager {
             onNoiseCalibrationEvent?(.failed(msg))
         case "error":
             let message = event.message ?? "ASR daemon error"
-            if event.code == "mic_open_failed" {
+            if event.code == "mic_open_failed" || event.code == "session_busy" {
                 sessionLifecycle.microphoneOpenFailed(message)
             } else if event.code == "session_active" || event.code == "not_ready" {
                 if isRecalibratingNoise {

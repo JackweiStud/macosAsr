@@ -202,10 +202,13 @@ struct InjectionQueueSelfTest {
         testProtectedAXWriteFailedWithCaretRestoreFailureIsUncertain()
         testProtectedUnverifiableNonAXTargetStagesPartialsInHUDAndCommitsFinalOnce()
         testProtectedAXUnsupportedDowngradesPartialToHUDAndCommitsFinalOnce()
+        testLateAXAvailabilityOnlyPromotesSameEditor()
+        testUnverifiedSelectionCannotBeOverwritten()
+        testMenuStopKeepsTailAndExternalClickCancels()
         testProtectedFilteredDeletesOnlyVerifiedOwnDraft()
         testProtectedEmojiAndUTF16OffsetsVerifiedAtomicAX()
         testUnconfirmedTextRecoveryStoreLifecycle()
-        print("PASS: injection queue ordering, inter-sentence spacing, HUD-staged zero-backspace finals, UTF-16 chunking, protected injection, recovery store, and send-residual regression self-test (27 cases)")
+        print("PASS: injection queue ordering, menu stop, late AX, HUD-staged zero-backspace finals, UTF-16 chunking, protected injection, recovery store, and send-residual regression self-test (30 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -854,6 +857,74 @@ struct InjectionQueueSelfTest {
         check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 1 && backend.cgEventBackspaceCount == 0,
               "AX-unsupported fallback should commit final once via CGEvent with zero backspaces")
         check(backend.buffer == "final text.", "AX-unsupported final buffer mismatch: \(backend.buffer)")
+    }
+
+    private static func testLateAXAvailabilityOnlyPromotesSameEditor() {
+        for variant in ["same", "different", "secure", "unavailable"] {
+            let (backend, _, state, store) = protectedFixture()
+            backend.focusedSupportsAtomicAX = false
+            backend.focusedAvailable = variant != "unavailable"
+            backend.resetBuffer("Before ")
+            let u = utterance(1, session: "session-p")
+            state.onPartial("pre", utterance: u)
+            _ = state.pendingLen
+            check(backend.buffer == "Before ", "unverified first partial reached the field")
+            backend.focusedSupportsAtomicAX = true
+            backend.focusedAvailable = true
+            if variant == "different" { backend.focusedElementID = "other" }
+            if variant == "secure" { backend.focusedIsSecure = true }
+            state.onPartial("preview", utterance: u)
+            _ = state.pendingLen
+            check(backend.buffer == (variant == "same" ? "Before preview" : "Before "),
+                  "late AX promotion violated target identity")
+            state.onFinal("pretty.", utterance: u)
+            _ = state.pendingLen
+            check(backend.buffer == (variant == "same" ? "Before pretty." : "Before "),
+                  "late AX final wrote to wrong field or duplicated a draft")
+            check(backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0, "late AX used HID")
+            if variant == "secure" || variant == "unavailable" {
+                check(!store.hasRecoverableText, "secure or unidentified draft was cached")
+            }
+        }
+    }
+
+    private static func testUnverifiedSelectionCannotBeOverwritten() {
+        let (backend, _, state, _) = protectedFixture()
+        backend.focusedSupportsAtomicAX = false
+        backend.resetBuffer("Keep this")
+        backend.setSelection(location: 0, length: 4)
+        state.onFinal("new", utterance: utterance(1, session: "session-p"))
+        _ = state.pendingLen
+        check(backend.buffer == "Keep this" && backend.cgEventTypeCount == 0, "HID overwrote a selection")
+    }
+
+    private static func testMenuStopKeepsTailAndExternalClickCancels() {
+        let menu = StatusMenuInputGuard()
+        menu.updateButton(CGRect(x: -100, y: 0, width: 95, height: 24))
+        let (injector, state) = fixture()
+        let u = utterance(1)
+        state.onPartial("tail", utterance: u)
+        _ = state.pendingLen
+        func click(_ point: CGPoint, _ pid: Int64) {
+            if !menu.isMenuInput(mouse: point, targetPID: pid) { _ = state.onUserInputInterrupted(at: 11) }
+        }
+        click(CGPoint(x: -24, y: 10), 0)
+        menu.updateMenu(tracking: true)
+        menu.updateHighlight(true)
+        click(CGPoint(x: -60, y: 64), 0)
+        check(menu.isMenuInput(mouse: nil, targetPID: Int64(getpid())), "keyboard menu navigation discarded speech")
+        check(!menu.isMenuInput(mouse: .zero, targetPID: Int64(getpid()) + 1), "external click was ignored")
+        menu.updateMenu(tracking: false)
+        menu.updateHighlight(false)
+        check(!menu.isMenuInput(mouse: nil, targetPID: 0), "a closed menu suppressed editor keystrokes")
+        state.onFinal("tail words", utterance: u)
+        state.onSessionStopped()
+        check(state.pendingLen == 0 && injector.text == "tail words", "menu stop lost the last words")
+        state.onSessionStarted("session-a")
+        click(CGPoint(x: -60, y: 64), 0)
+        state.onFinal("stale", utterance: u)
+        _ = state.pendingLen
+        check(injector.text == "tail words", "outside click did not cancel stale final")
     }
 
     private static func testProtectedFilteredDeletesOnlyVerifiedOwnDraft() {

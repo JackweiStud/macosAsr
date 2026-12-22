@@ -816,9 +816,11 @@ class OralPolisher:
         *,
         loader: Callable[[str], tuple[Any, Any]] | None = None,
         generator: Callable[..., str] | None = None,
+        resolve_model: Callable[[str], str | None] | None = None,
     ) -> None:
         self._loader = loader
         self._generator = generator
+        self._resolve_model = resolve_model
         self._model_id: str | None = None
         self._model: Any = None
         self._tokenizer: Any = None
@@ -967,10 +969,17 @@ class OralPolisher:
             if self._loader is not None:
                 model, tokenizer = self._loader(model_id)
             else:
-                from mlx_lm import load as load_lm
-                from asr.model_download import resolve_or_download_model
+                if self._resolve_model is not None:
+                    resolved = self._resolve_model(model_id)
+                    if not resolved:
+                        # Deferred I/O is not a permanent MLX load failure.
+                        return False
+                else:
+                    from asr.model_download import resolve_or_download_model
 
-                resolved = self._resolve_local_cache(model_id) or resolve_or_download_model(model_id)
+                    resolved = self._resolve_local_cache(model_id) or resolve_or_download_model(model_id)
+                from mlx_lm import load as load_lm
+
                 model, tokenizer = load_lm(resolved)
         except Exception:
             self._load_failed_for = model_id

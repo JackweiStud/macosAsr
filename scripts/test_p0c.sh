@@ -49,6 +49,7 @@ swiftc -Onone \
   MacApp/macosAsrApp/AppLogger.swift \
   MacApp/macosAsrApp/TextInjector.swift \
   MacApp/macosAsrApp/InjectionStateMachine.swift \
+  MacApp/macosAsrApp/GlobalHotkeyMonitor.swift \
   MacApp/Tools/RecordingInjector.swift \
   MacApp/Tools/injection_queue_selftest.swift \
   -o /tmp/macosAsr_injection_queue_selftest

@@ -34,6 +34,13 @@
     - `asr/streaming_decoder.py` + `asr/oral_polisher.py` + `asr/partial_engine.py` + `asr_daemon/session.py` + `LiveDictationController.swift`：统一以 `utterance_started_at` 为起点补充 daemon 发出（`emitted_at`）、Swift 收到、首次写入成功 / HUD 草稿分离三段耗时与会话级无草稿/取消/写入失败/无结果汇总；上线按需单次会话预热（Prompt KV + 30s+ 空闲恢复时触摸 `AudioEncoder` 与 `OralPolisher` 权重页，真实语音到达立即让路）、会话内保留 MLX Metal 缓冲池、以及两段式可打断静音推测预跑（`0.32s` 仅先跑极速 ASR，顺稿/翻译推迟至距断句阈值 `0.75s` 内，且队列积压指标入日志）
     - `TextInjector.swift` + `InjectionStateMachine.swift` + `FloatingHUDController.swift` + `AppDelegate.swift`：注入结果细分为成功 / 安全输入阻断 / 不支持 AX / 目标冲突 / 写入不确定 / 已取消，逐句绑定焦点控件并在安全输入/密码框/密码管理器拦截全部路径且零缓存；AX 写入后回读异常绝不重试或回退 `CGEvent`，不可校验的非 AX 控件实时草稿改走 HUD 预览并仅单次前向落字，过滤回滚严格校验目标与后缀；新增 `UnconfirmedTextRecoveryStore` 内存单条找回缓冲（60s 过期 / 取消 / 退出清零，仅用户显式点击 HUD `Copy` 或菜单项时写剪贴板）
 
+13. **听写中断、过载和末句保护**
+    - 默认 20 ms 音频块保留约 60 秒的有界缓冲。积压达到 2 秒时减少草稿、推测预跑和可选模型顺稿，回落到 0.4 秒内恢复。保留断句、长句分窗、定稿与翻译。顺稿模型下载移出推理线程，翻译校验失败时禁止写入原文。
+    - 通过 `audio_catchup`、`audio_loss`、`mic_reconnect`、`session_abandoned` 和 `session_flush_failed` 定位异常。麦克风无回调或连续 4 秒全零时尝试重开，显式指定的设备不跟随系统默认输入切换。单次持续静音不会循环重开。会话所属连接断开后关麦，推理线程清理完毕前拒绝接收新会话。
+    - 菜单停止和 ⌥Z 共用末句排空流程。后台最多等待 30 秒，客户端等待启停确认的上限为 35 秒。超时取消排队重启，提示检查末句。对尚未写入且身份可确认的同一控件，在后续草稿上复查一次 AX 能力，仍不可验证时保留 HUD 预览。
+    - 2026-12-22 新版实机抽测，1 次中文听写共 3 句，均先在 HUD 预览、定稿后写入。首个草稿耗时 655–845 ms，写入操作耗时 2.4–4.7 ms，最大积压 398 ms。停止后 112 ms 关麦，334 ms 恢复就绪。未记录写入失败、取消或无结果。
+    - 回归覆盖模拟音频积压、丢帧、设备切换、推理期间断连、迟到结果、菜单操作与安全输入。实测末句在停止前已写入，尚未实机验证说完立即停止、耳机切换和全天使用表现。
+
 ## Next actions（后续候选）
 
 1. **【先遗留】固定音频样本最小评测基线**（详见 [p2-1-asr-evaluation-loop.md](../fix/p2-1-asr-evaluation-loop.md)）：

@@ -1,8 +1,46 @@
 import ApplicationServices
 import Cocoa
 
+/// The event tap runs off-main. Publish only geometry and menu tracking state from AppKit.
+final class StatusMenuInputGuard {
+    private let lock = NSLock()
+    private var button: CGRect = .null
+    private var tracking = false
+    private var highlighted = false
+
+    func updateButton(_ rect: CGRect) {
+        lock.lock()
+        defer { lock.unlock() }
+        button = rect
+    }
+
+    func updateMenu(tracking: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.tracking = tracking
+        highlighted = false
+    }
+
+    func updateHighlight(_ value: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        highlighted = tracking && value
+    }
+
+    func isMenuInput(mouse: CGPoint?, targetPID: Int64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let mouse, button.contains(mouse) { return true }
+        guard tracking else { return false }
+        // Session taps can run before Quartz assigns the destination PID.
+        if targetPID > 0 { return targetPID == Int64(getpid()) }
+        return mouse == nil || highlighted
+    }
+}
+
 /// Global ⌥Z toggle for Start/Stop live dictation (session-level event tap).
 final class GlobalHotkeyMonitor {
+    let statusMenu = StatusMenuInputGuard()
     var onTrigger: (() -> Void)?
     var onUserInput: (() -> Void)?
     var shouldIgnoreMouseEvent: ((CGPoint) -> Bool)?
@@ -135,13 +173,17 @@ final class GlobalHotkeyMonitor {
         }
 
         if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
-            if shouldIgnoreMouseEvent?(event.location) == true {
+            if statusMenu.isMenuInput(mouse: event.location, targetPID: event.getIntegerValueField(.eventTargetUnixProcessID))
+                || shouldIgnoreMouseEvent?(event.location) == true {
                 return false
             }
             onUserInput?()
             return false
         }
         if type == .keyDown {
+            if statusMenu.isMenuInput(mouse: nil, targetPID: event.getIntegerValueField(.eventTargetUnixProcessID)) {
+                return false
+            }
             // Invalidate injection tokens immediately, before the key reaches the target app.
             onUserInput?()
         }

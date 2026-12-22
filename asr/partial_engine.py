@@ -10,7 +10,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Deque, Optional, Protocol
+from pathlib import Path
+from typing import Any, Deque, Optional, Protocol
 
 import numpy as np
 
@@ -29,7 +30,7 @@ from asr.asr_core import (
 )
 from asr.config import AsrConfig
 from asr.endpointing import EndpointDecision, compute_end_silence_threshold
-from asr.oral_polisher import OralPolisher, PolishResult, detect_translation_domain
+from asr.oral_polisher import OralPolisher, PolishResult, clean_oral_rules, detect_translation_domain
 from asr.streaming_decoder import (
     Qwen3StreamingSession,
     has_cached_prompt_kv,
@@ -102,6 +103,7 @@ class _UtteranceState:
     speculative_final: _SpeculativeFinal | None = None
     prompt_echo_count: int = 0
     suppress_system_prompt: bool = False
+    audio_incomplete: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -113,6 +115,7 @@ class _DiscardUtterance:
 class _FlushUtterance:
     before: float
     done: threading.Event
+    abandon: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -127,7 +130,7 @@ class _RecalibrateNoise:
 
 
 class PartialEngine:
-    """Mic always on; VAD/ASR runs only when listening=True.
+    """Capture for calibration or an active session. VAD/ASR run on the worker.
 
     MLX inference must stay on the worker thread that loads the model
     (see RuntimeError: There is no Stream(gpu, 1) in current thread).
@@ -141,7 +144,18 @@ class PartialEngine:
         self._model = None
         self._config = config
         self._callback = callback
-        self._audio_queue: queue.Queue[AudioBlock] = queue.Queue(maxsize=1024)
+        # One minute of mono 16 kHz float32 is ~3.8 MB. Keep a bounded reserve
+        # beyond the stop deadline, while shedding optional work much earlier.
+        capacity = max(1, round(60 / max(0.005, config.input_block_seconds)))
+        self._audio_queue: queue.Queue[AudioBlock] = queue.Queue(maxsize=capacity)
+        self._catching_up = False
+        self._dropped_blocks = 0
+        self._input_overflows = 0
+        self._gap_pending = False
+        self._gap_in_run = False
+        self._loss_reported = False
+        self._flush_pending: threading.Event | None = None
+        self._flush_timeout_seconds = 30.0
         self._control_queue: queue.Queue[
             tuple[str, threading.Event]
             | _DiscardUtterance
@@ -149,7 +163,10 @@ class PartialEngine:
             | _ConfigurePolisher
             | _RecalibrateNoise
         ] = queue.Queue()
-        self._polisher = OralPolisher()
+        self._polisher = OralPolisher(resolve_model=self._resolve_polisher_model)
+        self._download_thread: threading.Thread | None = None
+        self._download_retry_at = 0.0
+        self._downloaded_polisher: tuple[str, str] | None = None
         # AudioBlock timestamps use perf_counter; IPC timestamps use UNIX seconds.
         self._clock_offset: Callable[[], float] = lambda: time.time() - time.perf_counter()
         self._discard_before = float("-inf")
@@ -181,12 +198,16 @@ class PartialEngine:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._lock = threading.Lock()
-        self._stream_lock = threading.Lock()
+        self._stream_lock = threading.RLock()
+        self._stream_token: object | None = None
+        self._route_changed = threading.Event()
+        self._silent_seconds = 0.0
+        self._recovering_since: float | None = None
+        self._last_signal_at = 0.0
         self._mic_open_attempts = 3
         self._mic_open_retry_seconds = 0.4
         self._listen_started_at = 0.0
         self._last_audio_at = 0.0
-        self._max_listen_rms = 0.0
         self._mic_silent_warned = False
         # 会话级延迟观测与按需预热状态（均使用单调时钟，绝不阻塞开麦或每句重复预热）。
         self._session_seq = 0
@@ -267,8 +288,10 @@ class PartialEngine:
                 self._last_audio_at = now
                 self._last_level_emit_at = now
                 self._level_peak_rms = 0.0
-                self._max_listen_rms = 0.0
                 self._mic_silent_warned = False
+                self._silent_seconds = 0.0
+                self._recovering_since = None
+                self._last_signal_at = 0.0
                 self._session_seq += 1
                 self._session_utterance_count = 0
                 self._pending_session_warmup_seq = None
@@ -286,17 +309,25 @@ class PartialEngine:
         with self._lock:
             return self._listening
 
-    def flush_on_stop(self) -> None:
+    def flush_on_stop(self) -> bool:
         """Force-finalize the active utterance (PTT key-up) on the MLX worker thread."""
         done = threading.Event()
         with self._lock:
             before = self._listen_stopped_at
         if before is None:
             before = time.perf_counter()
+        # Stop capture before waiting on a slow model. Keep all queued blocks
+        # through the timestamp barrier and never reset live MLX state here.
+        self._close_mic_stream()
+        if self._stop_event.is_set():
+            return False
+        self._flush_pending = done
         self._control_queue.put(_FlushUtterance(before=before, done=done))
         self._wake_event.set()
-        if not done.wait(timeout=30.0):
-            logger.warning("flush_on_stop timed out waiting for worker")
+        if not done.wait(timeout=self._flush_timeout_seconds):
+            logger.error("flush_on_stop timed out waiting for worker")
+            return False
+        return not self._stop_event.is_set()
 
     def discard_utterance(self, before: float) -> None:
         """Queue an input reset without stopping the microphone or touching MLX here."""
@@ -315,6 +346,42 @@ class PartialEngine:
         self._control_queue.put(_ConfigurePolisher(enabled=cfg.requires_post_processor_llm, target_language=target))
         self._wake_event.set()
 
+    def _resolve_polisher_model(self, model_id: str) -> str | None:
+        """Never run network I/O or wait on a partially populated snapshot on the MLX worker."""
+        download_thread = self._download_thread
+        if download_thread is not None and download_thread.is_alive():
+            return None
+        if Path(model_id).is_dir():
+            return model_id
+        if self._downloaded_polisher is not None and self._downloaded_polisher[0] == model_id:
+            return self._downloaded_polisher[1]
+        if time.monotonic() < self._download_retry_at:
+            return None
+        cached = OralPolisher._resolve_local_cache(model_id)
+        if cached:
+            return cached
+
+        def download() -> None:
+            try:
+                from asr.model_download import resolve_or_download_model
+
+                directory = resolve_or_download_model(model_id)
+                if not Path(directory).is_dir():
+                    raise FileNotFoundError("post-processor download did not return a local directory")
+                self._downloaded_polisher = (model_id, directory)
+            except Exception:
+                self._download_retry_at = time.monotonic() + 60.0
+                logger.exception("post-processor download failed")
+                return
+            # Resolve against *current* preferences. No model or GPU work here.
+            self._download_thread = None
+            if not self._stop_event.is_set() and self._config.requires_post_processor_llm:
+                self.sync_post_processor()
+
+        self._download_thread = threading.Thread(target=download, name="polisher-download", daemon=True)
+        self._download_thread.start()
+        return None
+
     def request_session_warmup(self) -> None:
         """Schedule a non-blocking, coalesced one-shot warmup on the MLX worker thread.
 
@@ -332,7 +399,7 @@ class PartialEngine:
     def request_recalibrate_noise(self) -> bool:
         """Queue an on-demand background noise recalibration when idle."""
         with self._lock:
-            if self._listening or self._recalibrating:
+            if self._listening or self._recalibrating or self._flush_in_progress():
                 return False
             self._recalibrating = True
         self._control_queue.put(_RecalibrateNoise())
@@ -340,12 +407,34 @@ class PartialEngine:
         return True
 
     def start_recording(self) -> None:
+        if self._stop_event.is_set() or self._recalibrating or self._flush_in_progress():
+            raise RuntimeError("Microphone unavailable while the previous session is draining or restarting")
         self._clear_audio_state()
         self._open_mic_stream()
 
     def stop_recording(self) -> None:
         self._close_mic_stream()
-        self._clear_audio_state(clear_gpu_cache=True)
+        if not self._flush_in_progress() and not self._stop_event.is_set():
+            self._clear_audio_state(clear_gpu_cache=True)
+
+    def _flush_in_progress(self) -> bool:
+        return self._flush_pending is not None and not self._flush_pending.is_set()
+
+    def abandon_recording(self) -> None:
+        """Release an orphaned mic immediately. Reset MLX only after in-flight inference."""
+        self._close_mic_stream()
+        if self._thread is None or not self._thread.is_alive():
+            self._clear_audio_state()
+            return
+        self._flush_pending = threading.Event()
+        self._control_queue.put(_FlushUtterance(time.perf_counter(), self._flush_pending, abandon=True))
+        self._wake_event.set()
+
+    def input_device_changed(self) -> None:
+        """Coalesce CoreAudio route notifications. Never switch an explicit device."""
+        if self._config.device is None:
+            self._route_changed.set()
+            self._wake_event.set()
 
     def start_background_mic(self) -> None:
         require_runtime_dependencies()
@@ -375,7 +464,12 @@ class PartialEngine:
         with self._stream_lock:
             if self._stream is not None:
                 return
+            if self._route_changed.is_set():
+                self._route_changed.clear()
+                self._refresh_audio_devices()
+            self._start_input_stream()
 
+    def _start_input_stream(self) -> None:
         last_error: Exception | None = None
         attempts = max(1, self._mic_open_attempts)
         for attempt in range(1, attempts + 1):
@@ -383,12 +477,12 @@ class PartialEngine:
             try:
                 stream = self._create_input_stream()
                 stream.start()  # type: ignore[union-attr]
-                with self._stream_lock:
-                    self._stream = stream
+                self._stream = stream
                 blocksize = max(160, int(self._config.sample_rate * self._config.input_block_seconds))
                 logger.info("mic stream opened blocksize=%s attempt=%s", blocksize, attempt)
                 return
             except Exception as exc:
+                self._stream_token = None
                 last_error = exc
                 logger.warning("mic open failed attempt=%s/%s: %s", attempt, attempts, exc)
                 if stream is not None:
@@ -407,19 +501,27 @@ class PartialEngine:
         cfg = self._config
         block_seconds = cfg.input_block_seconds
         blocksize = max(160, int(cfg.sample_rate * block_seconds))
+        token = self._stream_token = object()
 
-        def callback(indata, frames, time_info, status):  # pragma: no cover
-            if status:
-                logger.warning("audio status: %s", status)
+        def callback(indata, frames, time_info, status):
+            if token is not self._stream_token:
+                return
+            self._last_audio_at = time.perf_counter()
+            if getattr(status, "input_overflow", False):
+                self._input_overflows += 1
+                self._gap_pending = True
             block = AudioBlock(
                 samples=indata[:, 0].astype(np.float32, copy=True),
-                captured_at=time.perf_counter(),
+                captured_at=self._last_audio_at,
+                gap_before=self._gap_pending,
             )
             try:
                 self._audio_queue.put_nowait(block)
-                self._wake_event.set()
+                self._gap_pending = False
             except queue.Full:
-                pass
+                self._dropped_blocks += 1
+                self._gap_pending = True
+            self._wake_event.set()
 
         input_kwargs: dict = {
             "samplerate": cfg.sample_rate,
@@ -452,14 +554,18 @@ class PartialEngine:
         with self._stream_lock:
             stream = self._stream
             self._stream = None
-        if stream is None:
-            return
-        try:
-            stream.stop()  # type: ignore[attr-defined]
-            stream.close()  # type: ignore[attr-defined]
-            logger.info("mic stream closed")
-        except Exception as exc:  # pragma: no cover
-            logger.warning("close mic stream: %s", exc)
+            self._stream_token = None
+            if stream is None:
+                return
+            try:
+                stream.stop()  # type: ignore[attr-defined]
+            except Exception as exc:
+                logger.warning("stop mic stream: %s", exc)
+            try:
+                stream.close()  # type: ignore[attr-defined]
+                logger.info("mic stream closed")
+            except Exception as exc:
+                logger.warning("close mic stream: %s", exc)
 
     @staticmethod
     def _reset_streaming_session(session: Any, *, clear_gpu_cache: bool) -> None:
@@ -471,6 +577,9 @@ class PartialEngine:
             session.reset()
 
     def _clear_audio_state(self, *, clear_gpu_cache: bool = False) -> None:
+        self._catching_up = False
+        self._dropped_blocks = self._input_overflows = 0
+        self._gap_pending = self._gap_in_run = self._loss_reported = False
         with self._lock:
             old_utterance = self._utterance
             self._utterance = None
@@ -538,8 +647,8 @@ class PartialEngine:
             self._vad = create_speech_detector(cfg)
             self._set_load_status("calibrating")
             self._calibrate_noise(cfg)
-            self._set_load_status("ready")
             self._close_mic_stream()
+            self._set_load_status("ready")
             while not self._stop_event.is_set():
                 self._drain_control_queue()
                 self._drain_audio_blocks()
@@ -551,7 +660,8 @@ class PartialEngine:
                     continue
                 # A discard may have arrived while draining a long audio backlog.
                 self._drain_control_queue()
-                self._maybe_run_pending_session_warmup()
+                if not self._catching_up:
+                    self._maybe_run_pending_session_warmup()
                 self._process_active_utterance(max(0.05, cfg.vad_end_silence_seconds))
                 if (
                     self._audio_queue.empty()
@@ -562,6 +672,11 @@ class PartialEngine:
                     self._wake_event.clear()
         except Exception as exc:
             logger.exception("worker loop failed")
+            self._stop_event.set()
+            self.set_listening(False)
+            self._close_mic_stream()
+            if self._flush_pending is not None:
+                self._flush_pending.set()
             self._callback.on_error(str(exc))
         finally:
             self._polisher.unload()
@@ -577,6 +692,10 @@ class PartialEngine:
                 continue
             if isinstance(cmd, _ConfigurePolisher):
                 if cmd.enabled:
+                    # Lazy loading on the next eligible final is preferable to
+                    # scheduling a model warm-up ahead of queued speech or stop.
+                    if self._flush_in_progress() or self._audio_queue.qsize() * self._config.input_block_seconds >= 2.0:
+                        continue
                     eager_download = os.environ.get("MACOSASR_EAGER_POLISHER_DOWNLOAD") == "1"
                     preload_fn = (
                         getattr(self._polisher, "preload_or_download", None)
@@ -599,7 +718,12 @@ class PartialEngine:
                 self._run_recalibrate_noise()
                 continue
             if isinstance(cmd, _FlushUtterance) or (isinstance(cmd, tuple) and cmd[0] == "flush"):
+                if isinstance(cmd, _FlushUtterance) and cmd.abandon:
+                    self._clear_audio_state(clear_gpu_cache=True)
+                    cmd.done.set()
+                    continue
                 before, done = (cmd.before, cmd.done) if isinstance(cmd, _FlushUtterance) else (time.perf_counter(), cmd[1])
+                self._check_audio_pressure()
                 # set_listening(False) happens before this command is queued.
                 # Consume audio already captured at stop, including backlog left
                 # behind by bounded window processing, before the semantic final.
@@ -616,7 +740,13 @@ class PartialEngine:
                     self._voiced_run_seconds = 0.0
                     self._voiced_run_started_at = None
                 if utterance is not None:
+                    # If stop followed the last dropped block, there was no
+                    # subsequent accepted block on which to carry a gap marker.
+                    utterance.audio_incomplete |= self._gap_pending
                     self._finalize_utterance(utterance, force_short=True, reason="flush")
+                if self._dropped_blocks or self._input_overflows:
+                    logger.warning("audio_loss dropped_blocks=%d input_overflows=%d",
+                                   self._dropped_blocks, self._input_overflows)
                 done.set()
 
     def _discard_utterance_before(self, before: float) -> None:
@@ -958,24 +1088,57 @@ class PartialEngine:
             cap = cfg.noise_max_threshold if cfg.noise_max_threshold > 0 else raw
             self._active_threshold = min(raw, cap)
 
+    def _check_audio_pressure(self) -> None:
+        """Worker only. Preserve ordered VAD, checkpoints and final decoding."""
+        depth = self._audio_queue.qsize() + len(self._pending_audio_blocks)
+        seconds = depth * self._config.input_block_seconds
+        if not self._catching_up and seconds >= 2.0:
+            self._catching_up = True
+            logger.warning("audio_catchup active=True buffered_s=%.2f", seconds)
+        elif self._catching_up and seconds <= 0.4:
+            self._catching_up = False
+            logger.info("audio_catchup active=False buffered_s=%.2f", seconds)
+        if (self._input_overflows or self._dropped_blocks) and not self._loss_reported:
+            self._loss_reported = True
+            self._callback.on_warning("Audio gap detected. Check the last sentence.", "audio_loss")
+
     def _maybe_warn_silent_mic(self) -> None:
-        if not self.is_listening() or self._mic_silent_warned:
+        if not self.is_listening() or self._stop_event.is_set():
             return
         now = time.perf_counter()
-        if self._listen_started_at <= 0 or now - self._listen_started_at < 3.0:
+        changed = self._route_changed.is_set()
+        no_audio = now - self._last_audio_at >= 2.0 and now - self._listen_started_at >= 3.0
+        # Exact digital silence is distinct from low-level room noise. Count
+        # consecutive samples, including after a healthy start to the session.
+        silent = self._silent_seconds >= 4.0 and self._audio_queue.empty()
+        if self._recovering_since is not None and not changed:
+            if self._last_signal_at >= self._recovering_since:
+                self._recovering_since = None
+                self._mic_silent_warned = False
+                self._callback.on_warning("Microphone signal restored.", "mic_recovered")
+            elif no_audio and now - self._recovering_since >= 3.0:
+                raise RuntimeError("No microphone data after reconnect. Check the input device and restart dictation.")
+            # A muted input may continue sending zeros. Do not reopen it in a loop.
             return
-        no_audio = now - self._last_audio_at >= 2.0
-        silent = self._max_listen_rms < 1e-4
-        if not (no_audio or silent):
+        if not changed and (self._mic_silent_warned or not (no_audio or silent)):
             return
         self._mic_silent_warned = True
-        message = (
-            "microphone producing no signal "
-            f"max_rms={self._max_listen_rms:.6f} "
-            f"audio_age={now - self._last_audio_at:.1f}s"
-        )
-        logger.warning(message)
-        self._callback.on_warning(message, "mic_silent")
+        reason = "route" if changed else ("no_callback" if no_audio else "zero_samples")
+        logger.warning("mic_reconnect reason=%s audio_age=%.1fs", reason, now - self._last_audio_at)
+        self._callback.on_warning("Reconnecting microphone. Check for missed words.",
+                                  "mic_switching" if changed else "mic_silent")
+        with self._stream_lock:
+            if self._stream is None or not self.is_listening() or self._stop_event.is_set():
+                return
+            self._close_mic_stream()
+            if self._config.device is None:
+                self._route_changed.set()
+            self._silent_seconds = 0.0
+            self._recovering_since = self._last_audio_at = time.perf_counter()
+            # Do not call start_recording(): already buffered speech belongs to this session.
+            self._open_mic_stream()
+            if not self.is_listening() or self._stop_event.is_set():
+                self._close_mic_stream()
 
     def _drain_audio_blocks(self, *, listening_override: bool | None = None, before: float | None = None) -> bool:
         """Accept one bounded window; return True at an explicit stop barrier.
@@ -989,6 +1152,7 @@ class PartialEngine:
         listening = self.is_listening() if listening_override is None else listening_override
         if not listening:
             return False
+        self._check_audio_pressure()
         start_speech_threshold = max(cfg.input_block_seconds, cfg.vad_start_speech_seconds)
 
         while True:
@@ -1012,7 +1176,8 @@ class PartialEngine:
                     samples=block.samples[frame_samples:],
                     captured_at=block.captured_at + frame_samples / float(cfg.sample_rate),
                 ))
-                block = AudioBlock(samples=block.samples[:frame_samples], captured_at=block.captured_at)
+                block = AudioBlock(samples=block.samples[:frame_samples], captured_at=block.captured_at,
+                                   gap_before=block.gap_before)
             if block.captured_at <= self._discard_before:
                 continue
             if before is not None and block.captured_at > before:
@@ -1034,10 +1199,17 @@ class PartialEngine:
                     rms_threshold=self._active_threshold,
                 ).is_speech
                 self._pre_roll.append(block)
-                self._last_audio_at = time.perf_counter()
-                if block_rms > self._max_listen_rms:
-                    self._max_listen_rms = block_rms
+                if block_rms == 0:
+                    self._silent_seconds += len(block.samples) / float(cfg.sample_rate)
+                else:
+                    self._silent_seconds = 0.0
+                    self._last_signal_at = block.captured_at
                 utterance = self._utterance
+                if block.gap_before:
+                    if utterance is not None:
+                        utterance.audio_incomplete = True
+                    else:
+                        self._gap_in_run = True
                 speaking_now = bool(
                     (utterance is not None and utterance.silence_run_seconds < 0.25)
                     or is_speech
@@ -1062,11 +1234,14 @@ class PartialEngine:
                                 audio_seconds=self._audio_seconds(list(self._pre_roll)),
                                 voiced_seconds=self._voiced_run_seconds,
                                 session_utterance_index=self._session_utterance_count,
+                                audio_incomplete=self._gap_in_run,
                             )
+                            self._gap_in_run = False
                             self._voiced_run_seconds = 0.0
                             self._voiced_run_started_at = None
                             logger.debug("utterance started")
                     else:
+                        self._gap_in_run = False
                         self._voiced_run_seconds = 0.0
                         self._voiced_run_started_at = None
                         # Slowly relax an inflated startup noise floor downward
@@ -1193,7 +1368,7 @@ class PartialEngine:
         # audio twice when an utterance ends on a partial refresh tick.
         if utterance.silence_run_seconds >= end_decision.threshold_seconds - 1e-9:
             self._release_utterance()
-            if max(utterance.audio_seconds, utterance_seconds) < cfg.vad_min_utterance_seconds:
+            if not utterance.audio_incomplete and max(utterance.audio_seconds, utterance_seconds) < cfg.vad_min_utterance_seconds:
                 if utterance.streaming_session is not None:
                     utterance.streaming_session.reset()
                 return
@@ -1205,6 +1380,9 @@ class PartialEngine:
                 self._seal_native_streaming_window(utterance)
             else:
                 self._checkpoint_utterance(utterance)
+            return
+
+        if self._catching_up or utterance.audio_incomplete:
             return
 
         if self._use_native_streaming():
@@ -1488,6 +1666,8 @@ class PartialEngine:
         )
 
     def _emit_partial(self, utterance: _UtteranceState, text: str) -> None:
+        if utterance.audio_incomplete:
+            return
         logger.debug("partial u=%s len=%s", utterance.utterance_id, len(text))
         self._callback.on_partial(
             utterance.utterance_id, text, self._utterance_timestamp(utterance)
@@ -1632,6 +1812,7 @@ class PartialEngine:
         # resumed speaking during Stage 1, and wait if we are still in a long thinking pause.
         run_stage2 = (
             not is_echo
+            and not self._catching_up
             and cfg.requires_post_processor_llm
             and polish_result is None
             and self._ready_for_speculative_polish(utterance, end_decision)
@@ -1639,7 +1820,8 @@ class PartialEngine:
         if run_stage2:
             if not self._audio_queue.empty():
                 self._drain_audio_blocks()
-                if utterance.last_voice_at != voice_snapshot or utterance.silence_run_seconds <= 0.0:
+                if (self._catching_up or utterance.audio_incomplete
+                        or utterance.last_voice_at != voice_snapshot or utterance.silence_run_seconds <= 0.0):
                     # User resumed speaking mid-prefetch: abort Stage 2 so live ASR is never blocked!
                     utterance.speculative_final = None
                     return
@@ -1685,6 +1867,11 @@ class PartialEngine:
         assert self._model is not None
         window_seconds = self._audio_seconds(utterance.blocks)
         utterance_seconds = max(utterance.audio_seconds, window_seconds)
+        if utterance.audio_incomplete:
+            logger.warning("filtered u=%s reason=audio_loss", utterance.utterance_id)
+            self._callback.on_filtered(utterance.utterance_id, "", "audio_loss", self._utterance_timestamp(utterance))
+            self._reset_streaming_session(utterance.streaming_session, clear_gpu_cache=not self.is_listening())
+            return
         if not force_short and utterance_seconds < cfg.vad_min_utterance_seconds:
             return
 
@@ -1725,7 +1912,6 @@ class PartialEngine:
         utterance.speculative_final = None
 
         polish_suffix = ""
-        raw_final_text = ""
         if spec_asr_hit:
             assert spec is not None
             cached_blocks = spec.cached_blocks
@@ -1738,28 +1924,6 @@ class PartialEngine:
                 hypothesis = ""
             else:
                 hypothesis = spec.hypothesis
-            raw_final_text = utterance.transcript.finish(hypothesis)
-            final_text = raw_final_text
-            if spec.polish_result is not None and final_text and not should_drop_final_text(final_text, cfg):
-                final_text = spec.polish_result.text
-                polish_suffix = (
-                    f" polish={spec.polish_result.mode}"
-                    f"({spec.polish_result.reason},{spec.polish_result.elapsed_ms:.0f}ms)"
-                )
-            elif final_text and not should_drop_final_text(final_text, cfg) and cfg.requires_post_processor_llm:
-                # Stage 1 ASR hit, only run Stage 2 polish/translation (0ms ASR recompute!).
-                if cfg.translation_active or len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
-                    on_polishing = getattr(self._callback, "on_polishing", None)
-                    if callable(on_polishing):
-                        on_polishing(utterance.utterance_id)
-                process_fn = getattr(self._polisher, "process_final", None)
-                polish_res = (
-                    process_fn(final_text, cfg)
-                    if callable(process_fn)
-                    else self._polisher.polish(final_text, cfg)
-                )
-                final_text = polish_res.text
-                polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
         else:
             if final_blocks and utterance.window_has_voice:
                 if native_streaming:
@@ -1801,21 +1965,30 @@ class PartialEngine:
                         if utterance.streaming_session is not None:
                             utterance.streaming_session.reset()
                         return
-            raw_final_text = utterance.transcript.finish(hypothesis)
-            final_text = raw_final_text
-            if final_text and not should_drop_final_text(final_text, cfg) and cfg.requires_post_processor_llm:
-                if cfg.translation_active or len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
-                    on_polishing = getattr(self._callback, "on_polishing", None)
-                    if callable(on_polishing):
-                        on_polishing(utterance.utterance_id)
-                process_fn = getattr(self._polisher, "process_final", None)
-                polish_res = (
-                    process_fn(final_text, cfg)
-                    if callable(process_fn)
-                    else self._polisher.polish(final_text, cfg)
-                )
-                final_text = polish_res.text
-                polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
+        # Both cache hits and ordinary finals use the same output-language gate.
+        raw_final_text = utterance.transcript.finish(hypothesis)
+        final_text = raw_final_text
+        translation_failed = False
+        if final_text and not should_drop_final_text(final_text, cfg) and cfg.requires_post_processor_llm:
+            polish_res = spec.polish_result if spec_asr_hit and spec is not None else None
+            if polish_res is None:
+                # A long final decode can itself have accumulated new speech.
+                if self._audio_queue.qsize() * cfg.input_block_seconds >= 2.0:
+                    self._check_audio_pressure()
+                if self._catching_up and not cfg.translation_active:
+                    polish_res = PolishResult(clean_oral_rules(final_text) or final_text, "rules_only", "backlog", 0.0)
+                else:
+                    if cfg.translation_active or len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
+                        on_polishing = getattr(self._callback, "on_polishing", None)
+                        if callable(on_polishing):
+                            on_polishing(utterance.utterance_id)
+                    process_fn = getattr(self._polisher, "process_final", None)
+                    polish_res = (process_fn if callable(process_fn) else self._polisher.polish)(final_text, cfg)
+            if cfg.translation_active:
+                target_mode = f"translate_{cfg.effective_output_language()}"
+                translation_failed = polish_res.mode not in (target_mode, target_mode + "_tech")
+            final_text = "" if translation_failed else polish_res.text
+            polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
         final_ms = (time.perf_counter() - final_start) * 1000.0
         uid = utterance.utterance_id
         utterance_started_at = self._utterance_timestamp(utterance)
@@ -1880,7 +2053,10 @@ class PartialEngine:
             queue_suffix,
         )
 
-        if final_text and should_drop_final_text(final_text, cfg):
+        if translation_failed:
+            self._callback.on_filtered(uid, "", "translation_failed", utterance_started_at)
+            self._callback.on_warning("Translation unavailable. No source text inserted.", "translation_failed")
+        elif final_text and should_drop_final_text(final_text, cfg):
             reason = "filler_or_short"
             logger.debug("filtered u=%s reason=%s", uid, reason)
             self._callback.on_filtered(uid, final_text, reason, utterance_started_at)

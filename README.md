@@ -236,7 +236,11 @@ Without this, the menu still works; **⌥Z** only works globally after authoriza
 
 While dictating, the menu bar shows **`🟢 Dictating…`** (or **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`** when cross-language output translation is active) alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` / `Translating…` status; in cross-language mode, smoothly expands upward into a 2-line vertical line-by-line rolling draft preview so the target input box receives only clean final translations with zero backspaces; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
 
-After startup calibration, the microphone is closed while idle; the macOS recording indicator should only appear during calibration or active dictation. If you type or click while dictating, the app discards the current uncommitted ASR pending text and only appends afterward, so it does not backspace over what you just entered.
+**Stopping and editing.** Press ⌥Z or choose **Stop Live Dictation** to close the microphone and finish the last sentence from buffered audio. Wait for Ready before editing. Typing or clicking in the editor cancels pending writes for the current sentence. If stopping times out, check the last sentence.
+
+**Live text.** For same-language dictation, the app updates drafts in fields where it can verify the caret and text. If the same field exposes these capabilities late, the next draft triggers one more check. Other fields use the floating preview and receive one final insertion. If translation fails, the app warns you and leaves the source text out of the target field.
+
+**Microphone and backlog.** After startup calibration the mic stays closed while idle. The app attempts to reconnect when the default input changes, callbacks stop, or the mic keeps sending all-zero samples. Check for missed words during the switch. Disconnecting the client that started dictation releases the mic. When processing falls behind, the app pauses optional draft updates and model-based polishing while preserving final recognition and translation. If audio frames are lost, repeat the affected sentence when prompted.
 
 ### 8. (Optional) Desktop shortcut
 

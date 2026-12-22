@@ -82,6 +82,7 @@ struct SessionManagerSelfTest {
         case "quick-restart": testQuickRestart()
         case "resumed-session": testResumedSession()
         case "microphone-retry": testMicrophoneRetry()
+        case "capture-failures": testCaptureFailures()
         case "stale-completions": testStaleCompletions()
         case "stop-while-starting": testStopWhileStarting()
         case "repeated-warmup-failure": testRepeatedWarmUpFailure()
@@ -89,6 +90,29 @@ struct SessionManagerSelfTest {
         default: fatalError("unknown scenario")
         }
         print("PASS: production Manager/Controller integration — \(CommandLine.arguments[1])")
+    }
+
+    private static func testCaptureFailures() {
+        let f = ManagerFixture(); f.warmUp(); f.start("A")
+        var notices: [String] = []
+        f.controller.onRecoveryNotice = { message, canCopy in
+            check(!canCopy, "capture failure exposed a stale copy action")
+            notices.append(message)
+        }
+        f.manager.defaultInputChanged()
+        check(f.client.commands("config_update").last?.extra["input_device_changed"] as? Bool == true,
+              "default mic change was not sent to the daemon")
+        for code in ["mic_switching", "mic_recovered", "audio_loss", "translation_failed"] {
+            f.client.emit("warning", raw: ["code": code])
+        }
+        check(notices.count == 4 && f.controller.isActive, "recoverable warning stopped or hid dictation")
+        f.controller.stop()
+        f.client.emit("error", raw: ["code": "flush_timeout", "session_id": "A", "message": "missing tail"])
+        if case .error = f.manager.state {} else { fatalError("timeout falsely acknowledged a normal stop") }
+        f.text("final", "old", session: "A")
+        _ = f.injection.pendingLen
+        check(notices.count == 5 && f.injector.text.isEmpty && !f.manager.desiredListening,
+              "flush timeout was invisible or allowed a late write")
     }
 
     private static func testAcknowledgement() {

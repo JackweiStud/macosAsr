@@ -1,6 +1,6 @@
 import Cocoa
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private let injector = TextInjector()
     private lazy var stateMachine = InjectionStateMachine(injector: injector)
@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkeyMonitor = GlobalHotkeyMonitor()
     /// 1B 可选能力：听写期间临时静音系统外放，结束/异常/退出时精准恢复。
     private let audioMuter = SystemAudioMuter()
+    private let inputMonitor = DefaultInputMonitor()
     private var didWarnInputMonitoring = false
     private var lastThresholdSummary: String?
     private var recoveryNoticeRestoreWork: DispatchWorkItem?
@@ -27,6 +28,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             injector.registerForAccessibilityPrompt()
         }
         setupHotkeyMonitor()
+        inputMonitor.start {
+            DaemonManager.shared.defaultInputChanged()
+        }
 
         NotificationCenter.default.addObserver(
             self,
@@ -92,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         liveDictation.recoveryStore.clear(reason: "app_terminate")
         // 无论何时 ⌘Q 退出，优先还原由本 App 接管的系统静音状态，防止遗留静音。
         audioMuter.restoreIfNeeded()
+        inputMonitor.stop()
         hotkeyMonitor.stop()
         NotificationCenter.default.removeObserver(self)
         DaemonManager.shared.shutdown()
@@ -234,9 +239,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for item in menu.items where item.action != nil && item !== quitItem {
             item.target = self
         }
+        menu.delegate = self
         statusItem?.menu = menu
+        if let window = statusItem?.button?.window {
+            for name in [NSWindow.didMoveNotification, NSWindow.didResizeNotification, NSWindow.didChangeScreenNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(updateStatusButtonRect),
+                                                       name: name, object: window)
+            }
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(updateStatusButtonRect),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
         applyDaemonState(.idle)
+    }
+
+    @objc private func updateStatusButtonRect() {
+        guard let button = statusItem?.button, let window = button.window, let primary = NSScreen.screens.first else {
+            hotkeyMonitor.statusMenu.updateButton(.null)
+            return
+        }
+        let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+        hotkeyMonitor.statusMenu.updateButton(HUDMultiScreenLayout.quartzHitRect(
+            forAppKitPillFrame: frame, primaryScreenHeight: primary.frame.maxY, expand: 0
+        ))
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        hotkeyMonitor.statusMenu.updateMenu(tracking: true)
+    }
+
+    func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+        hotkeyMonitor.statusMenu.updateHighlight(item != nil)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        hotkeyMonitor.statusMenu.updateMenu(tracking: false)
     }
 
     // MARK: - 菜单栏四态显示
@@ -268,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func applyDaemonState(_ state: DaemonState, updateHUD: Bool = true) {
         syncSystemAudioMute(for: state)
         guard let button = statusItem?.button else { return }
+        defer { updateStatusButtonRect() }
         resetStatusBarButtonStyle()
 
         switch state {
@@ -303,7 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 startStopMenuItem?.isEnabled = true
                 recalibrateMenuItem?.isEnabled = true
             }
-            if updateHUD && !DaemonManager.shared.isRecalibratingNoise {
+            if updateHUD && !DaemonManager.shared.isRecalibratingNoise && recoveryNoticeRestoreWork == nil {
                 if liveDictation.recoveryStore.hasRecoverableText {
                     FloatingHUDController.shared.update(.recoveryNotice(message: "Write paused · Copy text", canCopy: true), autoHideAfter: 12.0)
                 } else {
@@ -413,6 +451,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 FloatingHUDController.shared.update(.listening(speaking: false))
             } else if DaemonManager.shared.state == .ready {
                 FloatingHUDController.shared.update(.hidden)
+            } else if case .error = DaemonManager.shared.state {
+                FloatingHUDController.shared.update(.hidden)
             }
         }
         recoveryNoticeRestoreWork = work
@@ -487,14 +527,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - 菜单动作
 
     @objc private func toggleLiveDictation() {
-        guard requireAccessibility() else { return }
-
         switch DaemonManager.shared.state {
         case .listening where DaemonManager.shared.desiredListening,
              .starting where DaemonManager.shared.desiredListening,
              .stopping where DaemonManager.shared.desiredListening:
             liveDictation.stop()
         case .ready, .starting, .stopping:
+            guard requireAccessibility() else { return }
             preDictationApp = NSWorkspace.shared.frontmostApplication
             let sessionContext = ConfigManager.shared.screenContextEnabled
                 ? ScreenContextReader.capture(from: preDictationApp)

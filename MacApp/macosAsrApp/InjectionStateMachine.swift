@@ -164,6 +164,7 @@ final class InjectionStateMachine {
     private var pendingUtterance: DictationUtterance?
     private var boundUtterance: DictationUtterance?
     private var boundTarget: InjectionTargetToken?
+    private var canRecheckAX = false
     private var stagedInHUDUtterance: DictationUtterance?
     private var blockedConflictUtterance: DictationUtterance?
     private var blockedConflictReason: String?
@@ -412,6 +413,23 @@ final class InjectionStateMachine {
                 return
             }
         }
+        // A newly focused web editor can expose its AX text interface a little
+        // later. Recheck only once, before any write, for the very same element.
+        if stagedInHUDUtterance == utterance, canRecheckAX, let original = boundTarget {
+            canRecheckAX = false
+            switch injector.probeTarget() {
+            case let .ready(current) where original.matches(current) && current.supportsVerifiedAX:
+                boundTarget = current
+                AppLogger.log("injection_ax_ready u=\(utterance.utteranceID)")
+            case .blockedSecureInput:
+                blockedSecureUtterance = utterance
+                stagedInHUDUtterance = nil
+                onUnverifiableDraftPreview?(nil)
+                onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, false, "")
+                return
+            default: break
+            }
+        }
         // Unverifiable non-AX target (Electron / WebView / Terminal):
         // Preview live partials in the HUD and commit cleanly once on `final` with zero blind backspaces.
         if let target = boundTarget, boundUtterance == utterance, !target.supportsVerifiedAX {
@@ -464,10 +482,18 @@ final class InjectionStateMachine {
             }
         }
 
+        // A later successful probe cannot establish where this utterance began.
+        // Do not inject or retain text from an unidentified (possibly secure) field.
+        guard let target = boundTarget else {
+            if isFinal {
+                onProtectedOutcome?(sessionGeneration, utterance, .targetConflict(reason: "no_initial_target"), true, "")
+                clearUtteranceBinding(for: utterance)
+            }
+            return nil
+        }
         let prevChar = (lastCommittedToken == token) ? lastCommittedChar : nil
         let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
         let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
-        let target = (boundUtterance == utterance) ? boundTarget : nil
         let shouldContinue = { self.isCurrent(utterance, token: token) }
         var outcome = injector.replaceSuffixChecked(
             removedSuffix: removedSuffix,
@@ -479,10 +505,8 @@ final class InjectionStateMachine {
         // Confirmed-unwritten AX unsupported fallback:
         // - During partial with no prior writes: downgrade target to HUD-staged mode (zero editor writes, zero blind deletes).
         // - During final with pure forward insert (`removedSuffix.isEmpty`): allow single clean CGEvent commit on stable non-secure target.
-        if case .axUnsupported = outcome, removedSuffix.isEmpty {
-            if let existing = target {
-                boundTarget = existing.withVerifiedAX(false)
-            }
+        if case .axUnsupported = outcome, removedSuffix.isEmpty, pendingText.isEmpty {
+            boundTarget = target.withVerifiedAX(false)
             if !isFinal {
                 stagedInHUDUtterance = utterance
                 onUnverifiableDraftPreview?(text)
@@ -560,9 +584,11 @@ final class InjectionStateMachine {
     private func prepareBindingIfNeeded(for utterance: DictationUtterance) -> TargetProbeResult {
         let probe = injector.probeTarget()
         boundUtterance = utterance
+        canRecheckAX = false
         switch probe {
         case let .ready(token):
             boundTarget = token
+            canRecheckAX = !token.supportsVerifiedAX && token.element != nil
         case .blockedSecureInput, .unavailable:
             boundTarget = nil
         }

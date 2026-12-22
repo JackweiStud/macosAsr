@@ -1,6 +1,7 @@
 import Foundation
 
 private final class LifecycleFixture {
+    var acknowledgementTimeout: TimeInterval = 35
     let injector = RecordingInjector()
     lazy var injection = InjectionStateMachine(injector: injector)
     var commands: [SessionLifecycle.Command] = []
@@ -19,7 +20,7 @@ private final class LifecycleFixture {
             },
             cancelInjection: { [unowned self] in
                 if let sessionID = injection.onUserInputInterrupted() { injection.onSessionStopped(sessionID) }
-            })
+            }, acknowledgementTimeout: acknowledgementTimeout)
         value.onChange = { [unowned self] in callbackOffMain = callbackOffMain || !Thread.isMainThread }
         value.onFailure = { [unowned self] message in failures.append(message) }
         return value
@@ -65,7 +66,39 @@ struct SessionLifecycleSelfTest {
         testRecoveryBeforeOldCancelledInjectionDrains()
         testResumedSessionDiscardsPreReconnectResults()
         testStaleCommandFailureCannotInvokeTransportCleanup()
-        print("PASS: production session lifecycle regression self-test (13 cases)")
+        testMissingStopAckCancelsRestart()
+        testStopAckCancelsDeadlineBeforeInjectionFinishes()
+        print("PASS: production session lifecycle regression self-test (15 cases)")
+    }
+
+    private static func testMissingStopAckCancelsRestart() {
+        let f = LifecycleFixture()
+        f.acknowledgementTimeout = 0.02
+        f.start()
+        f.lifecycle.setDesiredListening(false)
+        f.lifecycle.setDesiredListening(true)
+        pump(until: { !f.failures.isEmpty }, "lost stop acknowledgement left the app waiting")
+        f.lifecycle.sessionStopped("a")
+        f.injection.onFinal("late", utterance: f.utterance())
+        _ = f.injection.pendingLen
+        check(f.failures.count == 1 && !f.lifecycle.desiredListening, "missing ack did not cancel restart")
+        check(f.commands == [.start, .stop] && f.injector.text.isEmpty, "late result escaped failed session")
+    }
+
+    private static func testStopAckCancelsDeadlineBeforeInjectionFinishes() {
+        var finish: (() -> Void)?
+        let lifecycle = SessionLifecycle(
+            sendCommand: { _, callback in callback(.success(())) }, beginInjection: { _, _ in },
+            finishInjection: { _, done in finish = done }, cancelInjection: {}, acknowledgementTimeout: 0.01
+        )
+        lifecycle.setDesiredListening(true)
+        _ = lifecycle.sessionStarted("a")
+        lifecycle.setDesiredListening(false)
+        lifecycle.sessionStopped("a")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.04))
+        check(lifecycle.phase == .stopping("a"), "stop ack timed out during editor drain")
+        finish?()
+        check(lifecycle.phase == .ready, "editor drain did not complete")
     }
 
     private static func testQuickStopStart(socketReplyFirst: Bool) {

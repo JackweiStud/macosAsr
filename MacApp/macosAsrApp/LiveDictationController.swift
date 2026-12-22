@@ -304,6 +304,7 @@ final class LiveDictationController {
 
     /// Non-blocking recovery notice for the HUD (`(message, canCopy)`).
     var onRecoveryNotice: ((String, Bool) -> Void)?
+    private var sessionOpened = false
 
     init(
         stateMachine: InjectionStateMachine,
@@ -382,6 +383,8 @@ final class LiveDictationController {
         }
 
         DaemonManager.shared.onInjectionSessionStarted = { [weak self, weak stateMachine] sessionID, resumedCutoff in
+            self?.sessionOpened = true
+            self?.onStartFailure = nil
             self?.clearDraftPreview()
             stateMachine?.onSessionStarted(sessionID, discardBefore: resumedCutoff ?? 0)
             if let gen = stateMachine?.currentSessionGeneration {
@@ -389,6 +392,7 @@ final class LiveDictationController {
             }
         }
         DaemonManager.shared.finishInjectionSession = { [weak self, weak stateMachine] sessionID, completion in
+            self?.sessionOpened = false
             self?.clearDraftPreview()
             guard let stateMachine else {
                 self?.latencyTracker.finishSession(sessionID: sessionID)
@@ -416,6 +420,10 @@ final class LiveDictationController {
             AppLogger.log("live_dictation_failed \(message)", level: "ERROR")
             let onFailure = self.onStartFailure
             self.onStartFailure = nil
+            if self.sessionOpened {
+                self.sessionOpened = false
+                self.onRecoveryNotice?("Dictation interrupted · Check last sentence", false)
+            }
             onFailure?(message)
         }
         DaemonManager.shared.eventHandler = { [weak self] event in
@@ -505,12 +513,22 @@ final class LiveDictationController {
             }
         case "filtered":
             clearDraftPreview()
+            if event.raw["reason"] as? String == "audio_loss" {
+                onRecoveryNotice?("Audio gap · Please repeat the sentence", false)
+            }
             if let utterance = event.utterance {
                 latencyTracker.recordFiltered(sessionGeneration: sessGen, utterance: utterance)
                 stateMachine.onFiltered(utterance: utterance)
             }
         case "warning":
             AppLogger.log("daemon_warning \(event.message ?? "?")", level: "WARN")
+            switch event.code {
+            case "mic_silent", "mic_switching": onRecoveryNotice?("Reconnecting mic · Check last words", false)
+            case "mic_recovered": onRecoveryNotice?("Mic signal restored", false)
+            case "audio_loss": onRecoveryNotice?("Audio gap · Please repeat the sentence", false)
+            case "translation_failed": onRecoveryNotice?("Translation failed · Nothing inserted", false)
+            default: break
+            }
         case "error":
             AppLogger.log("daemon_error \(event.message ?? "?")", level: "ERROR")
         default:

@@ -236,7 +236,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         }
 
         let windowTitle: String? = {
-            guard appPID > 0 else { return nil }
+            // Element identity takes precedence in matches(). Avoid two extra
+            // cross-process AX calls on every live update when it is known.
+            guard elementIdentity == nil, appPID > 0 else { return nil }
             let axApp = AXUIElementCreateApplication(appPID)
             var windowObj: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowObj) == .success,
@@ -400,7 +402,12 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                 kAXComboBoxRole as String,
             ]
             if !allowed.contains(role) {
-                return false
+                // Some custom editors expose an editable group instead of a
+                // standard text role. Require an affirmative editable flag AND
+                // exactly the same settable attributes and readbacks below.
+                var editable: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editable) == .success,
+                      editable as? Bool == true else { return false }
             }
         } else {
             return false
@@ -424,26 +431,28 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         else { return false }
 
         var probeRange = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(axVal as! AXValue, .cfRange, &probeRange) else { return false }
+        guard AXValueGetValue(axVal as! AXValue, .cfRange, &probeRange),
+              probeRange.location >= 0, probeRange.length == 0 else { return false }
 
         // Confirm text before caret is also readable via parameterized slice or bounded AXValue,
         // so Electron/WebView controls that cannot verify suffixes stage drafts in HUD instead.
-        var zeroRange = CFRange(location: max(0, probeRange.location), length: 0)
-        if let axZero = AXValueCreate(.cfRange, &zeroRange) {
+        let probeLength = min(2, probeRange.location)
+        var sliceRange = CFRange(location: probeRange.location - probeLength, length: probeLength)
+        if let axRange = AXValueCreate(.cfRange, &sliceRange) {
             var sliceObj: CFTypeRef?
             if AXUIElementCopyParameterizedAttributeValue(
                 element,
                 kAXStringForRangeParameterizedAttribute as CFString,
-                axZero,
+                axRange,
                 &sliceObj
-            ) == .success, sliceObj is String {
+            ) == .success, let slice = sliceObj as? String, slice.utf16.count == probeLength {
                 return true
             }
         }
         var valueRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
            let axText = valueRef as? NSString,
-           axText.length <= 65536
+           axText.length <= 65536, probeRange.location <= axText.length
         {
             return true
         }
@@ -578,6 +587,10 @@ final class TextInjector: TextInjecting {
             return .axUnsupported(reason: "unverifiable_delete")
         }
 
+        if let range = backend.readSelectedRange(for: snapshot.token), range.length != 0 {
+            return .targetConflict(reason: "non_empty_selection")
+        }
+
         // Pure forward insert on a confirmed non-secure, stable bound target via UTF-16 chunked CGEvent.
         guard shouldContinue() else { return .cancelled }
         let ok = backend.postUnicodeText(insertText, shouldContinue: shouldContinue)
@@ -672,6 +685,17 @@ final class TextInjector: TextInjecting {
             guard backend.setSelectedRange(replaceRange, for: token) else {
                 return .targetConflict(reason: "select_range_failed")
             }
+            guard let selected = backend.readSelectedRange(for: token) else {
+                let restored = backend.setSelectedRange(currentRange, for: token)
+                return restored ? .targetConflict(reason: "selection_unreadable")
+                    : .writeUncertain(reason: "selection_unreadable_caret_unrestored")
+            }
+            guard selected.location == replaceRange.location, selected.length == replaceRange.length
+            else { return .targetConflict(reason: "selection_not_confirmed") }
+            guard shouldContinue(), !backend.isSecureEventInputEnabled() else {
+                _ = backend.setSelectedRange(currentRange, for: token)
+                return shouldContinue() ? .blockedSecureInput : .cancelled
+            }
         }
 
         // Attempt atomic AX text write.
@@ -718,8 +742,7 @@ final class TextInjector: TextInjecting {
                     ? .succeeded
                     : .writeUncertain(reason: "post_write_text_mismatch")
             }
-            // Caret moved to the exact expected offset; treat as succeeded when suffix slice is unavailable.
-            return .succeeded
+            return .writeUncertain(reason: "post_write_text_unreadable")
         }
 
         return .writeUncertain(reason: "post_write_readback_uncertain")

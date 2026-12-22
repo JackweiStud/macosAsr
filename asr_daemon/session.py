@@ -109,17 +109,33 @@ class SessionController(EventCallback):
         )
         return self._session_id
 
-    def stop_session(self) -> None:
+    def stop_session(self, *, abandon: bool = False) -> None:
         if self._session_id is None:
             return
 
         sid = self._session_id
         self._engine.set_listening(False)
-        self._engine.flush_on_stop()
-        self._engine.stop_recording()
-        self._session_window_context = ""
-        self._reset_previous_final_context()
-        self._session_id = None
+        try:
+            if abandon:
+                self._session_id = None
+                self._engine.abandon_recording()
+                logger.warning("session_abandoned id=%s owner disconnected", sid)
+                return
+            complete = self._engine.flush_on_stop() is not False
+        finally:
+            self._session_id = None
+            self._session_window_context = ""
+            self._pending_source_final = None
+            self._reset_previous_final_context()
+            if not abandon:
+                self._engine.stop_recording()
+        if not complete:
+            logger.error("session_flush_failed id=%s", sid)
+            self._emit({
+                "protocol": 1, "type": "error", "code": "flush_timeout", "session_id": sid,
+                "message": "Dictation stopped without confirming the last sentence. Check the text before continuing.",
+            })
+            return
         self._emit(
             {
                 "protocol": 1,
@@ -155,7 +171,8 @@ class SessionController(EventCallback):
         )
 
     def on_source_final(self, utterance_id: int, text: str) -> None:
-        self._pending_source_final = (utterance_id, text)
+        if self._session_id is not None:
+            self._pending_source_final = (utterance_id, text)
 
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
         if self._session_id is None:

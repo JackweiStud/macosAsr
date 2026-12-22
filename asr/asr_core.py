@@ -45,6 +45,7 @@ FILLER_WORDS = {
 class AudioBlock:
     samples: np.ndarray
     captured_at: float
+    gap_before: bool = False
 
 
 def require_runtime_dependencies() -> None:

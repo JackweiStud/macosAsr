@@ -1,6 +1,42 @@
 import CoreAudio
 import Foundation
 
+/// CoreAudio observes the real default route even when PortAudio's device list is stale.
+final class DefaultInputMonitor {
+    private var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    private let system = AudioObjectID(kAudioObjectSystemObject)
+    private var listener: AudioObjectPropertyListenerBlock?
+    private var pending: DispatchWorkItem?
+
+    func start(onChange: @escaping () -> Void) {
+        guard listener == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.listener != nil else { return }
+            self.pending?.cancel()
+            // USB and Bluetooth can publish several intermediate routes during a switch.
+            let work = DispatchWorkItem(block: onChange)
+            self.pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+        }
+        if AudioObjectAddPropertyListenerBlock(system, &address, .main, block) == noErr {
+            listener = block
+        } else {
+            AppLogger.log("default_input_listener_unavailable", level: "WARN")
+        }
+    }
+
+    func stop() {
+        pending?.cancel()
+        guard let listener else { return }
+        AudioObjectRemovePropertyListenerBlock(system, &address, .main, listener)
+        self.listener = nil
+    }
+}
+
 /// 抽象系统默认音频输出设备的静音控制边界，便于生产走 CoreAudio、自测注入可控假实现。
 protocol SystemAudioOutputControlling: AnyObject {
     func defaultOutputDeviceID() -> AudioDeviceID?

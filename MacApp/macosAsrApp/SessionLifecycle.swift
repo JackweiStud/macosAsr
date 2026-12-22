@@ -17,6 +17,8 @@ final class SessionLifecycle {
     private let beginInjection: (String, TimeInterval?) -> Void
     private let finishInjection: (String, @escaping () -> Void) -> Void
     private let cancelInjection: () -> Void
+    private let acknowledgementTimeout: TimeInterval
+    private var acknowledgementDeadline: DispatchWorkItem?
     private var epoch: UInt64 = 0
     private var finishingSessionID: String?
     private var retiredSessionIDs: [String] = []
@@ -30,11 +32,13 @@ final class SessionLifecycle {
     init(sendCommand: @escaping CommandSender,
          beginInjection: @escaping (String, TimeInterval?) -> Void,
          finishInjection: @escaping (String, @escaping () -> Void) -> Void,
-         cancelInjection: @escaping () -> Void) {
+         cancelInjection: @escaping () -> Void,
+         acknowledgementTimeout: TimeInterval = 35) {
         self.sendCommand = sendCommand
         self.beginInjection = beginInjection
         self.finishInjection = finishInjection
         self.cancelInjection = cancelInjection
+        self.acknowledgementTimeout = acknowledgementTimeout
     }
 
     func setDesiredListening(_ desired: Bool) {
@@ -53,6 +57,7 @@ final class SessionLifecycle {
         guard !sessionID.isEmpty, (resumedAt != nil || !retiredSessionIDs.contains(sessionID)), phase == .starting else { return false }
         if let resumedAt, (!resumedAt.isFinite || resumedAt <= 0) { return false }
         if resumedAt != nil { retiredSessionIDs.removeAll { $0 == sessionID } }
+        acknowledgementDeadline?.cancel()
         beginInjection(sessionID, resumedAt)
         phase = .listening(sessionID)
         reconcile()
@@ -72,6 +77,7 @@ final class SessionLifecycle {
             return
         }
         guard finishingSessionID == nil else { return }
+        acknowledgementDeadline?.cancel()
         phase = .stopping(sessionID)
         finishingSessionID = sessionID
         let currentEpoch = epoch
@@ -131,6 +137,7 @@ final class SessionLifecycle {
     }
 
     private func invalidatePendingWork() {
+        acknowledgementDeadline?.cancel()
         switch phase {
         case .listening(let sessionID), .stopping(let sessionID): retire(sessionID)
         default: break
@@ -163,6 +170,19 @@ final class SessionLifecycle {
     private func send(_ command: Command) {
         epoch &+= 1
         let commandEpoch = epoch
+        // The daemon allows 30 s for a final. Bound even a hung socket or a
+        // stalled mic driver, but never time out the editor after the stop ack.
+        acknowledgementDeadline?.cancel()
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.epoch == commandEpoch else { return }
+            let message = command == .stop
+                ? "No stop acknowledgement. Check the last sentence."
+                : "No start acknowledgement from the dictation service."
+            self.onCommandFailure?(message)
+            if self.epoch == commandEpoch { self.daemonFailed(message) }
+        }
+        acknowledgementDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + acknowledgementTimeout, execute: deadline)
         sendCommand(command) { [weak self] result in
             Self.onMain {
                 guard let self, self.epoch == commandEpoch else { return }

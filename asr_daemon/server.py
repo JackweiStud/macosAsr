@@ -98,6 +98,8 @@ class DaemonServer:
         self._session: SessionController | None = None
         self._clients: list[socket.socket] = []
         self._clients_lock = threading.Lock()
+        self._session_lock = threading.Lock()
+        self._session_owner: socket.socket | None = None
         self._running = False
         self._server_sock: socket.socket | None = None
 
@@ -148,8 +150,10 @@ class DaemonServer:
 
     def stop(self) -> None:
         self._running = False
-        if self._session is not None:
-            self._session.stop_session()
+        with self._session_lock:
+            if self._session is not None:
+                self._session.stop_session()
+            self._session_owner = None
         if self._engine is not None:
             self._engine.stop()
         if self._server_sock:
@@ -175,13 +179,22 @@ class DaemonServer:
         data = line.encode("utf-8")
         with self._clients_lock:
             dead: list[socket.socket] = []
+            if self._session_owner is None and "session_id" in event:
+                return
             for conn in self._clients:
+                if self._session_owner is not None and conn is not self._session_owner:
+                    continue
                 try:
                     conn.sendall(data)
                 except OSError:
                     dead.append(conn)
             for conn in dead:
                 self._clients.remove(conn)
+                # Wake the reader so its finally block releases an orphaned mic.
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _handle_client(self, conn: socket.socket) -> None:
         with self._clients_lock:
@@ -189,8 +202,14 @@ class DaemonServer:
         logger.debug("client connected")
         buffer = ""
         try:
+            # A stalled client must not indefinitely block audio processing or
+            # mic release in sendall. Idle connections are still long-lived.
+            conn.settimeout(2.0)
             while self._running:
-                chunk = conn.recv(4096)
+                try:
+                    chunk = conn.recv(4096)
+                except TimeoutError:
+                    continue
                 if not chunk:
                     break
                 buffer += chunk.decode("utf-8", errors="replace")
@@ -205,7 +224,7 @@ class DaemonServer:
                         self._send(conn, {"protocol": 1, "type": "error", "message": f"invalid json: {exc}"})
                         continue
                     try:
-                        events = self._dispatch(msg)
+                        events = self._dispatch_client(conn, msg)
                     except Exception as exc:
                         logger.exception("dispatch failed")
                         self._send(
@@ -226,6 +245,13 @@ class DaemonServer:
             with self._clients_lock:
                 if conn in self._clients:
                     self._clients.remove(conn)
+            with self._session_lock:
+                if self._session_owner is conn:
+                    try:
+                        if self._session is not None:
+                            self._session.stop_session(abandon=True)
+                    finally:
+                        self._session_owner = None
             try:
                 conn.close()
             except OSError:
@@ -234,13 +260,36 @@ class DaemonServer:
     def _send(self, conn: socket.socket, event: dict) -> None:
         line = json.dumps(event, ensure_ascii=False) + "\n"
         try:
-            conn.sendall(line.encode("utf-8"))
+            with self._clients_lock:
+                conn.sendall(line.encode("utf-8"))
         except OSError as exc:
             logger.warning("send failed: %s", exc)
+            conn.shutdown(socket.SHUT_RDWR)
+
+    def _dispatch_client(self, conn: socket.socket, msg: dict) -> list[dict]:
+        cmd = msg.get("cmd")
+        if cmd in ("ping", "get_status"):
+            return self._dispatch(msg)
+        # Serialize ownership changes, never hold the broadcast lock while waiting for MLX.
+        with self._session_lock:
+            if self._session_owner is not None and self._session_owner is not conn:
+                return [{"protocol": 1, "type": "error", "code": "session_busy",
+                         "message": "Another client is dictating."}]
+            if not self._running:
+                return []
+            if cmd == "session_start":
+                self._session_owner = conn
+            try:
+                return self._dispatch(msg)
+            finally:
+                if self._session is None or self._session.session_id is None:
+                    self._session_owner = None
 
     def _apply_config_update(self, msg: dict) -> None:
         """热更新断句等待、live 刷新、自定义热词、顺稿开关与输出语言；立即写回内存中的 AsrConfig。"""
         post_processor_changed = False
+        if msg.get("input_device_changed") is True and self._engine is not None:
+            self._engine.input_device_changed()
         if "partial_interval_seconds" in msg:
             try:
                 self._config.partial_interval_seconds = max(0.05, float(msg["partial_interval_seconds"]))
