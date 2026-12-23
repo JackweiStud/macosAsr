@@ -155,6 +155,7 @@ final class InjectionStateMachine {
     private var generation: UInt64 = 0
     private var sessionGeneration: UInt64 = 0
     private var latestUtteranceID = 0
+    private var settledThroughID = 0
     private var discardedThroughID = 0
     private var lastUserInputAt: TimeInterval = 0
 
@@ -164,10 +165,10 @@ final class InjectionStateMachine {
     private var pendingUtterance: DictationUtterance?
     private var boundUtterance: DictationUtterance?
     private var boundTarget: InjectionTargetToken?
+    private var compatibility = TextInputCompatibility()
     private var canRecheckAX = false
     private var stagedInHUDUtterance: DictationUtterance?
-    private var blockedConflictUtterance: DictationUtterance?
-    private var blockedConflictReason: String?
+    private var blockedWrite: (utterance: DictationUtterance, outcome: TextInjectionOutcome)?
     private var blockedSecureUtterance: DictationUtterance?
     private var firstWriteRecordedUtterance: DictationUtterance?
     private var lastCommittedChar: Character?
@@ -212,6 +213,7 @@ final class InjectionStateMachine {
         let epoch = generation
         self.sessionID = sessionID
         latestUtteranceID = 0
+        settledThroughID = 0
         discardedThroughID = 0
         lastUserInputAt = discardBefore
         stateLock.unlock()
@@ -235,30 +237,16 @@ final class InjectionStateMachine {
 
     /// Tracks an utterance whose live partial is staged outside the target text box (e.g., cross-language HUD preview)
     /// so user-input interrupts still invalidate it by utterance ID as well as timestamp.
-    func noteObservedUtterance(_ utterance: DictationUtterance) {
-        stateLock.lock()
-        let active = (sessionID == utterance.sessionID && utterance.utteranceID > 0)
-        if active {
-            latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
-        }
-        let token = generation
-        stateLock.unlock()
-        guard active else { return }
-        // Bind the target early on the injection queue so a focus switch or secure field before `final` is caught.
+    func noteObservedUtterance(_ utterance: DictationUtterance, preview: String? = nil) {
+        guard let (token, sessGen) = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
-            guard self.isCurrent(utterance, token: token) else { return }
-            if self.boundUtterance != utterance {
-                let probe = self.prepareBindingIfNeeded(for: utterance)
-                if case .blockedSecureInput = probe {
-                    self.blockedSecureUtterance = utterance
-                    AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
-                }
-            }
+            self.applyPartial(preview ?? "", utterance: utterance, token: token,
+                              sessionGeneration: sessGen, previewOnly: true)
         }
     }
 
     func onFinal(_ text: String, utterance: DictationUtterance) {
-        guard let (token, sessGen) = captureToken(for: utterance) else { return }
+        guard let (token, sessGen) = captureToken(for: utterance, settles: true) else { return }
         runOnInjectionQueue {
             let wasHUDStaged = (self.stagedInHUDUtterance == utterance)
             if wasHUDStaged {
@@ -283,7 +271,7 @@ final class InjectionStateMachine {
     }
 
     func onFiltered(utterance: DictationUtterance) {
-        guard let (token, sessGen) = captureToken(for: utterance) else { return }
+        guard let (token, sessGen) = captureToken(for: utterance, settles: true) else { return }
         runOnInjectionQueue {
             guard self.isCurrent(utterance, token: token) else { return }
             if self.stagedInHUDUtterance == utterance {
@@ -298,7 +286,7 @@ final class InjectionStateMachine {
                 return
             }
             // Never attempt draft deletion if this utterance already conflicted or hit secure input.
-            if self.blockedConflictUtterance == utterance || self.blockedSecureUtterance == utterance {
+            if self.blockedWrite?.utterance == utterance || self.blockedSecureUtterance == utterance {
                 self.clearPending()
                 self.clearUtteranceBinding(for: utterance)
                 return
@@ -309,6 +297,9 @@ final class InjectionStateMachine {
                 self.isCurrent(utterance, token: token)
             }
             if outcome != .succeeded && outcome != .cancelled {
+                if case let .writeUncertain(reason) = outcome, reason.hasPrefix("post_write_"), let target {
+                    self.compatibility.deferLiveWrites(for: target)
+                }
                 AppLogger.log("filtered_delete_skipped u=\(utterance.utteranceID) outcome=\(outcome)", level: "WARN")
                 if outcome == .blockedSecureInput {
                     self.onProtectedOutcome?(sessGen, utterance, outcome, false, "")
@@ -379,15 +370,18 @@ final class InjectionStateMachine {
         injectionQueue.async(execute: work)
     }
 
-    private func captureToken(for utterance: DictationUtterance) -> (UInt64, UInt64)? {
+    private func captureToken(for utterance: DictationUtterance, settles: Bool = false) -> (UInt64, UInt64)? {
         stateLock.lock()
         defer { stateLock.unlock() }
         guard sessionID == utterance.sessionID,
-              utterance.utteranceID > 0,
+              utterance.utteranceID > settledThroughID,
               utterance.startedAt.isFinite, utterance.startedAt > 0
         else { return nil }
         latestUtteranceID = max(latestUtteranceID, utterance.utteranceID)
         guard utterance.utteranceID > discardedThroughID, utterance.startedAt > lastUserInputAt else { return nil }
+        // Daemon IDs increase monotonically. Only reject newly arriving events,
+        // never invalidate earlier partials still draining on the injection queue.
+        if settles { settledThroughID = utterance.utteranceID }
         return (generation, sessionGeneration)
     }
 
@@ -398,9 +392,10 @@ final class InjectionStateMachine {
             && utterance.utteranceID > discardedThroughID && utterance.startedAt > lastUserInputAt
     }
 
-    private func applyPartial(_ text: String, utterance: DictationUtterance, token: UInt64, sessionGeneration: UInt64) {
+    private func applyPartial(_ text: String, utterance: DictationUtterance, token: UInt64,
+                              sessionGeneration: UInt64, previewOnly: Bool = false) {
         guard isCurrent(utterance, token: token) else { return }
-        if blockedSecureUtterance == utterance || blockedConflictUtterance == utterance {
+        if blockedSecureUtterance == utterance || blockedWrite?.utterance == utterance {
             return
         }
         if boundUtterance != utterance {
@@ -415,10 +410,16 @@ final class InjectionStateMachine {
         }
         // A newly focused web editor can expose its AX text interface a little
         // later. Recheck only once, before any write, for the very same element.
-        if stagedInHUDUtterance == utterance, canRecheckAX, let original = boundTarget {
+        if stagedInHUDUtterance == utterance, let original = boundTarget {
+            let mayPromote = canRecheckAX && !previewOnly
             canRecheckAX = false
             switch injector.probeTarget() {
-            case let .ready(current) where original.matches(current) && current.supportsVerifiedAX:
+            case let .ready(current) where !original.matches(current):
+                blockedWrite = (utterance, .targetConflict(reason: "focus_changed"))
+                stagedInHUDUtterance = nil
+                onUnverifiableDraftPreview?(nil)
+                return
+            case let .ready(current) where mayPromote && current.supportsVerifiedAX:
                 boundTarget = current
                 AppLogger.log("injection_ax_ready u=\(utterance.utteranceID)")
             case .blockedSecureInput:
@@ -427,13 +428,18 @@ final class InjectionStateMachine {
                 onUnverifiableDraftPreview?(nil)
                 onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, false, "")
                 return
+            case .unavailable:
+                onUnverifiableDraftPreview?(nil)
+                return
             default: break
             }
         }
         // Unverifiable non-AX target (Electron / WebView / Terminal):
         // Preview live partials in the HUD and commit cleanly once on `final` with zero blind backspaces.
-        if let target = boundTarget, boundUtterance == utterance, !target.supportsVerifiedAX {
+        guard isCurrent(utterance, token: token), let target = boundTarget else { return }
+        if previewOnly || !target.supportsVerifiedAX {
             stagedInHUDUtterance = utterance
+            guard !text.isEmpty else { return }
             onUnverifiableDraftPreview?(text)
             onUnverifiableDraftDispatched?(sessionGeneration, utterance)
             return
@@ -458,12 +464,15 @@ final class InjectionStateMachine {
             clearPending()
             return nil
         }
-        if blockedConflictUtterance == utterance {
+        if let blocked = blockedWrite, blocked.utterance == utterance {
             // Utterance already conflicted or had an uncertain write: NEVER write/duplicate into editor!
             // If `final` arrives with complete normal text, update the in-memory recovery store.
             if isFinal && !text.isEmpty {
-                let reason = blockedConflictReason ?? "target_conflict"
-                onProtectedOutcome?(sessionGeneration, utterance, .targetConflict(reason: reason), true, text)
+                if case .blockedSecureInput = injector.probeTarget() {
+                    onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, true, "")
+                } else if isCurrent(utterance, token: token) {
+                    onProtectedOutcome?(sessionGeneration, utterance, blocked.outcome, true, text)
+                }
                 clearUtteranceBinding(for: utterance)
             }
             clearPending()
@@ -506,6 +515,8 @@ final class InjectionStateMachine {
         // - During partial with no prior writes: downgrade target to HUD-staged mode (zero editor writes, zero blind deletes).
         // - During final with pure forward insert (`removedSuffix.isEmpty`): allow single clean CGEvent commit on stable non-secure target.
         if case .axUnsupported = outcome, removedSuffix.isEmpty, pendingText.isEmpty {
+            compatibility.deferLiveWrites(for: target)
+            canRecheckAX = false
             boundTarget = target.withVerifiedAX(false)
             if !isFinal {
                 stagedInHUDUtterance = utterance
@@ -546,38 +557,20 @@ final class InjectionStateMachine {
             return nil
 
         case let .axUnsupported(reason):
-            blockedConflictUtterance = utterance
-            blockedConflictReason = reason
-            clearPending()
+            compatibility.deferLiveWrites(for: target)
             AppLogger.log("injection_ax_unsupported u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
-            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
-            if isFinal {
-                clearUtteranceBinding(for: utterance)
-            }
-            return nil
-
         case let .targetConflict(reason):
-            blockedConflictUtterance = utterance
-            blockedConflictReason = reason
-            clearPending()
             AppLogger.log("injection_target_conflict u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
-            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
-            if isFinal {
-                clearUtteranceBinding(for: utterance)
-            }
-            return nil
-
         case let .writeUncertain(reason):
-            blockedConflictUtterance = utterance
-            blockedConflictReason = reason
-            clearPending()
+            if reason.hasPrefix("post_write_") { compatibility.deferLiveWrites(for: target) }
             AppLogger.log("injection_write_uncertain u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
-            onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, text)
-            if isFinal {
-                clearUtteranceBinding(for: utterance)
-            }
-            return nil
         }
+        clearPending()
+        // Never re-type an uncertain edit. Offer only the complete final for recovery.
+        if isFinal { clearUtteranceBinding(for: utterance) }
+        else { blockedWrite = (utterance, outcome) }
+        onProtectedOutcome?(sessionGeneration, utterance, outcome, isFinal, isFinal ? text : "")
+        return nil
     }
 
     @discardableResult
@@ -587,8 +580,13 @@ final class InjectionStateMachine {
         canRecheckAX = false
         switch probe {
         case let .ready(token):
-            boundTarget = token
-            canRecheckAX = !token.supportsVerifiedAX && token.element != nil
+            if let reason = compatibility.previewReason(for: token) {
+                boundTarget = token.withVerifiedAX(false)
+                AppLogger.log("injection_final_only u=\(utterance.utteranceID) reason=\(reason)")
+            } else {
+                boundTarget = token
+                canRecheckAX = !token.supportsVerifiedAX && token.element != nil
+            }
         case .blockedSecureInput, .unavailable:
             boundTarget = nil
         }
@@ -639,10 +637,7 @@ final class InjectionStateMachine {
             if stagedInHUDUtterance == utterance {
                 stagedInHUDUtterance = nil
             }
-            if blockedConflictUtterance == utterance {
-                blockedConflictUtterance = nil
-                blockedConflictReason = nil
-            }
+            if blockedWrite?.utterance == utterance { blockedWrite = nil }
             if blockedSecureUtterance == utterance {
                 blockedSecureUtterance = nil
             }
@@ -650,8 +645,7 @@ final class InjectionStateMachine {
             boundUtterance = nil
             boundTarget = nil
             stagedInHUDUtterance = nil
-            blockedConflictUtterance = nil
-            blockedConflictReason = nil
+            blockedWrite = nil
             blockedSecureUtterance = nil
         }
     }

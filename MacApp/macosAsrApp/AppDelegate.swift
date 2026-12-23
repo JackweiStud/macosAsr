@@ -63,7 +63,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DaemonManager.shared.onNoiseCalibrationEvent = { [weak self] event in
             self?.handleNoiseCalibrationEvent(event)
         }
-        liveDictation.onDraftPreviewChanged = { text in
+        liveDictation.onDraftPreviewChanged = { [weak self] text in
+            // A recovery banner for the previous sentence must not cover a
+            // new preview. Its Copy action remains available in the menu.
+            if let self, text != nil, DaemonManager.shared.state == .listening,
+               let restore = self.recoveryNoticeRestoreWork {
+                restore.cancel()
+                self.recoveryNoticeRestoreWork = nil
+                FloatingHUDController.shared.update(.listening(speaking: false))
+            }
             FloatingHUDController.shared.updateDraftPreview(text)
         }
         liveDictation.onRecoveryNotice = { [weak self] message, canCopy in

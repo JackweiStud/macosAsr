@@ -335,9 +335,10 @@ final class LiveDictationController {
                 writeUptime: uptime
             )
         }
-        stateMachine.onProtectedOutcome = { [weak self] sessionGen, utterance, outcome, _, textForRecovery in
+        stateMachine.onProtectedOutcome = { [weak self] sessionGen, utterance, outcome, isFinal, textForRecovery in
             guard let self else { return }
             self.latencyTracker.recordWriteFailed(sessionGeneration: sessionGen, utterance: utterance)
+            guard isFinal || outcome == .blockedSecureInput else { return }
             switch outcome {
             case .blockedSecureInput:
                 // Never cache sensitive/password text in memory!
@@ -356,14 +357,15 @@ final class LiveDictationController {
                     }
                 }
             case let .targetConflict(reason):
+                let targetChanged = reason == "focus_changed"
                 if !textForRecovery.isEmpty {
                     self.recoveryStore.store(text: textForRecovery, utterance: utterance, reason: reason)
                     DispatchQueue.main.async {
-                        self.onRecoveryNotice?("Target changed · Copy text", true)
+                        self.onRecoveryNotice?(targetChanged ? "Target changed · Copy text" : "Write paused · Copy text", true)
                     }
                 } else {
                     DispatchQueue.main.async {
-                        self.onRecoveryNotice?("Target changed · Write paused", false)
+                        self.onRecoveryNotice?(targetChanged ? "Target changed · Write paused" : "Write paused", false)
                     }
                 }
             case let .writeUncertain(reason):
@@ -488,9 +490,7 @@ final class LiveDictationController {
                     daemonEmittedAt: event.emittedAt
                 )
                 if stageInHUD {
-                    stateMachine.noteObservedUtterance(utterance)
-                    onDraftPreviewChanged?(text)
-                    latencyTracker.recordHUDDraftDispatched(sessionGeneration: sessGen, utterance: utterance)
+                    stateMachine.noteObservedUtterance(utterance, preview: text)
                 } else {
                     // Do NOT clear HUD draft preview here: non-AX targets (e.g., Electron/WebView)
                     // stage partials inside the HUD from `stateMachine.onPartial`; clearing here on

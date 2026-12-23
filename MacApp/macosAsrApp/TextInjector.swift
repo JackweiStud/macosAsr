@@ -44,6 +44,7 @@ struct InjectionTargetToken {
     let element: InjectionElementIdentity?
     let windowTitle: String?
     let supportsVerifiedAX: Bool
+    var role: String? = nil
 
     func withVerifiedAX(_ supportsVerifiedAX: Bool) -> InjectionTargetToken {
         InjectionTargetToken(
@@ -51,7 +52,8 @@ struct InjectionTargetToken {
             bundleIdentifier: bundleIdentifier,
             element: element,
             windowTitle: windowTitle,
-            supportsVerifiedAX: supportsVerifiedAX
+            supportsVerifiedAX: supportsVerifiedAX,
+            role: role
         )
     }
 
@@ -75,6 +77,38 @@ struct InjectionTargetToken {
             return false
         }
         return true
+    }
+}
+
+/// Used only on the serial injection queue. No window, element, or dictated text is retained.
+struct TextInputCompatibility {
+    private struct Control: Hashable {
+        let pid: pid_t
+        let bundle: String?
+        let role: String?
+
+        init(_ target: InjectionTargetToken) {
+            pid = target.appPID
+            bundle = target.bundleIdentifier
+            role = target.role
+        }
+    }
+
+    private var previewUntil: [Control: TimeInterval] = [:]
+
+    // Muse 18.2 advertises a writable AXTextArea but fails caret verification even after relaunch.
+    static func alwaysPreview(_ bundle: String?) -> Bool { bundle == "com.meta.endo" }
+
+    func previewReason(for target: InjectionTargetToken, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> String? {
+        if Self.alwaysPreview(target.bundleIdentifier) { return "app_compatibility" }
+        guard let until = previewUntil[Control(target)], now < until else { return nil }
+        return "recent_ax_failure"
+    }
+
+    mutating func deferLiveWrites(for target: InjectionTargetToken, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard target.supportsVerifiedAX, target.appPID > 0 else { return }
+        previewUntil = previewUntil.filter { $0.value > now }
+        previewUntil[Control(target)] = now + 30 * 60
     }
 }
 
@@ -102,7 +136,7 @@ protocol TextInjectionBackend: AnyObject {
     func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult
     func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool
 }
 
 /// Simulated keyboard input via verified AX atomic replacement + guarded UTF-16 chunked CGEvent.
@@ -224,14 +258,19 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         var elementIdentity: InjectionElementIdentity?
         var isSecureElement = isBlockedCredentialApp
         var supportsAtomicAX = false
+        var role: String?
 
         if hasFocused, let focused = focusedRef {
             let axElement = focused as! AXUIElement
             elementIdentity = .axElement(axElement)
-            if isAXElementSecure(axElement) {
+            var roleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(axElement, kAXRoleAttribute as CFString, &roleRef) == .success {
+                role = roleRef as? String
+            }
+            if isAXElementSecure(axElement, role: role) {
                 isSecureElement = true
-            } else if !isBlockedCredentialApp {
-                supportsAtomicAX = checkAtomicAXSupport(axElement)
+            } else if !isBlockedCredentialApp, !TextInputCompatibility.alwaysPreview(bundleID), let role {
+                supportsAtomicAX = checkAtomicAXSupport(axElement, role: role)
             }
         }
 
@@ -258,7 +297,8 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             bundleIdentifier: bundleID,
             element: elementIdentity,
             windowTitle: windowTitle,
-            supportsVerifiedAX: supportsAtomicAX && !isSecureElement
+            supportsVerifiedAX: supportsAtomicAX && !isSecureElement,
+            role: role
         )
         return FocusedTargetSnapshot(
             token: token,
@@ -348,12 +388,13 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         return shouldContinue()
     }
 
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool {
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
         guard !text.isEmpty else { return shouldContinue() }
         let source = CGEventSource(stateID: .hidSystemState)
         let chunks = TextInjector.chunkUTF16(text)
         for (idx, chunk) in chunks.enumerated() {
             guard shouldContinue() else { return false }
+            if idx > 0 && !beforeNextChunk() { return false }
             var utf16 = chunk
             guard
                 let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
@@ -375,7 +416,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
 
     // MARK: - Private AX inspection helpers
 
-    private func isAXElementSecure(_ element: AXUIElement) -> Bool {
+    private func isAXElementSecure(_ element: AXUIElement, role: String?) -> Bool {
         var subroleRef: CFTypeRef?
         let subrole = (AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subroleRef) == .success)
             ? (subroleRef as? String ?? "")
@@ -383,34 +424,17 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         if subrole == (kAXSecureTextFieldSubrole as String) {
             return true
         }
-        var roleRef: CFTypeRef?
-        let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
-            ? (roleRef as? String ?? "")
-            : ""
-        let combined = "\(role) \(subrole)".lowercased()
+        let combined = "\(role ?? "") \(subrole)".lowercased()
         return combined.contains("secure") || combined.contains("password")
     }
 
-    private func checkAtomicAXSupport(_ element: AXUIElement) -> Bool {
-        var roleRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
-           let role = roleRef as? String
-        {
-            let allowed: Set<String> = [
-                kAXTextAreaRole as String,
-                kAXTextFieldRole as String,
-                kAXComboBoxRole as String,
-            ]
-            if !allowed.contains(role) {
-                // Some custom editors expose an editable group instead of a
-                // standard text role. Require an affirmative editable flag AND
-                // exactly the same settable attributes and readbacks below.
-                var editable: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editable) == .success,
-                      editable as? Bool == true else { return false }
-            }
-        } else {
-            return false
+    private func checkAtomicAXSupport(_ element: AXUIElement, role: String) -> Bool {
+        let allowed = [kAXTextAreaRole as String, kAXTextFieldRole as String, kAXComboBoxRole as String]
+        if !allowed.contains(role) {
+            // A custom role also needs an affirmative editable flag.
+            var editable: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, "AXEditable" as CFString, &editable) == .success,
+                  editable as? Bool == true else { return false }
         }
 
         var selectedTextSettable: DarwinBoolean = false
@@ -593,7 +617,27 @@ final class TextInjector: TextInjecting {
 
         // Pure forward insert on a confirmed non-secure, stable bound target via UTF-16 chunked CGEvent.
         guard shouldContinue() else { return .cancelled }
-        let ok = backend.postUnicodeText(insertText, shouldContinue: shouldContinue)
+        var interrupted: TextInjectionOutcome?
+        let ok = backend.postUnicodeText(insertText, shouldContinue: shouldContinue) {
+            // A long final consists of several keyboard events. The app can
+            // move focus programmatically without generating a mouse/key tap.
+            if backend.isSecureEventInputEnabled() {
+                interrupted = .blockedSecureInput
+            } else if let current = backend.captureFocusedTarget() {
+                if current.isSecure {
+                    interrupted = .blockedSecureInput
+                } else if !snapshot.token.matches(current.token) {
+                    interrupted = .targetConflict(reason: "focus_changed")
+                } else if let range = backend.readSelectedRange(for: current.token), range.length != 0 {
+                    interrupted = .writeUncertain(reason: "selection_during_insert")
+                }
+            } else {
+                interrupted = .writeUncertain(reason: "focus_unavailable_during_insert")
+            }
+            return interrupted == nil && shouldContinue()
+        }
+        if !shouldContinue() { return .cancelled }
+        if let interrupted { return interrupted }
         if ok {
             return .succeeded
         }
@@ -633,7 +677,7 @@ final class TextInjector: TextInjecting {
         guard shouldContinue() else { return false }
         if isSecureTargetActive() { return false }
         guard !text.isEmpty else { return shouldContinue() }
-        return backend.postUnicodeText(text, shouldContinue: shouldContinue)
+        return backend.postUnicodeText(text, shouldContinue: shouldContinue) { !isSecureTargetActive() }
     }
 
     // MARK: - Verified Atomic AX Replacement (No Blind Fallbacks)
@@ -723,28 +767,62 @@ final class TextInjector: TextInjecting {
             return .targetConflict(reason: "ax_write_failed")
         }
 
-        // CRITICAL INVARIANT: `setSelectedText` already returned `.succeeded`, so the editor buffer may
-        // already be mutated. If post-write readback fails or lags, NEVER retry or fall through to CGEvent!
+        // The write may already be visible. Only reads are allowed past this point.
         let expectedLocation = currentRange.location - removedUTF16Len + insertText.utf16.count
-        if let afterRange = backend.readSelectedRange(for: token),
-           afterRange.length == 0,
-           afterRange.location == expectedLocation
-        {
-            if insertText.isEmpty {
-                return .succeeded
-            }
-            if let written = backend.readSuffixBeforeCaret(
-                for: token,
-                caretLocation: afterRange.location,
-                utf16Length: insertText.utf16.count
-            ) {
-                return written == insertText
-                    ? .succeeded
-                    : .writeUncertain(reason: "post_write_text_mismatch")
-            }
-            return .writeUncertain(reason: "post_write_text_unreadable")
-        }
+        return verifyWrite(token: token, expectedLocation: expectedLocation, text: insertText,
+                           shouldContinue: shouldContinue)
+    }
 
-        return .writeUncertain(reason: "post_write_readback_uncertain")
+    private func verifyWrite(
+        token: InjectionTargetToken, expectedLocation: Int, text: String,
+        shouldContinue: () -> Bool
+    ) -> TextInjectionOutcome {
+        let start = ProcessInfo.processInfo.systemUptime
+        var reason = "post_write_range_unreadable"
+        // Most native editors confirm immediately. Allow delayed accessibility
+        // updates two more reads on the injection queue, never the event tap.
+        for offset in [0.0, 0.030, 0.080] {
+            guard shouldContinue() else { return .cancelled }
+            if offset > 0 {
+                let remaining = start + offset - ProcessInfo.processInfo.systemUptime
+                if remaining > 0 { Thread.sleep(forTimeInterval: remaining) }
+            }
+            guard shouldContinue() else { return .cancelled }
+            guard !backend.isSecureEventInputEnabled() else { return .blockedSecureInput }
+            if offset > 0 {
+                guard let current = backend.captureFocusedTarget() else {
+                    return .writeUncertain(reason: "focus_unavailable_after_write")
+                }
+                guard !current.isSecure else { return .blockedSecureInput }
+                guard token.matches(current.token) else { return .targetConflict(reason: "focus_changed") }
+                guard shouldContinue() else { return .cancelled }
+            }
+            guard let range = backend.readSelectedRange(for: token) else {
+                reason = "post_write_range_unreadable"
+                continue
+            }
+            guard range.length == 0, range.location == expectedLocation else {
+                reason = range.length == 0 ? "post_write_caret_mismatch" : "post_write_selection_active"
+                continue
+            }
+            if !text.isEmpty {
+                guard let written = backend.readSuffixBeforeCaret(
+                    for: token, caretLocation: range.location, utf16Length: text.utf16.count
+                ) else {
+                    reason = "post_write_text_unreadable"
+                    continue
+                }
+                guard written == text else {
+                    reason = "post_write_text_mismatch"
+                    continue
+                }
+            }
+            guard shouldContinue() else { return .cancelled }
+            if offset > 0 {
+                AppLogger.log("injection_readback_recovered reason=\(reason) retry_ms=\(Int(offset * 1000))")
+            }
+            return .succeeded
+        }
+        return shouldContinue() ? .writeUncertain(reason: reason) : .cancelled
     }
 }

@@ -41,6 +41,10 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
     var failCaretRestore: Bool = false
     var failReadSelectedRangeAfterWrite: Bool = false
     var staleSelectedRangeAfterWrite: Bool = false
+    var transientStaleReads = 0
+    var transientMissingReads = 0
+    var afterFirstReadback: (() -> Void)?
+    var betweenChunks: (() -> Void)?
     var mismatchSuffixAfterWrite: Bool = false
     var failReadSuffixBeforeCaret: Bool = false
 
@@ -97,11 +101,19 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
         lock.lock()
         defer { lock.unlock() }
         if didWriteAtLeastOnceInCurrentCall {
-            didWriteAtLeastOnceInCurrentCall = false
+            let callback = afterFirstReadback
+            afterFirstReadback = nil
+            callback?()
             if failReadSelectedRangeAfterWrite { return nil }
-            if staleSelectedRangeAfterWrite {
+            if transientMissingReads > 0 {
+                transientMissingReads -= 1
+                return nil
+            }
+            if staleSelectedRangeAfterWrite || transientStaleReads > 0 {
+                if transientStaleReads > 0 { transientStaleReads -= 1 }
                 return CFRange(location: max(0, selectedRange.location - 1), length: 0)
             }
+            didWriteAtLeastOnceInCurrentCall = false
         }
         return selectedRange
     }
@@ -159,9 +171,17 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
         return shouldContinue()
     }
 
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool) -> Bool {
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
         guard !text.isEmpty else { return shouldContinue() }
         guard shouldContinue() else { return false }
+        if let betweenChunks {
+            let first = String(decoding: TextInjector.chunkUTF16(text)[0], as: UTF16.self)
+            buffer.append(first)
+            selectedRange = CFRange(location: buffer.utf16.count, length: 0)
+            betweenChunks()
+            guard beforeNextChunk() else { return false }
+            fatalError("unsafe continuation after focus or security change")
+        }
         lock.lock()
         defer { lock.unlock() }
         cgEventTypeCount += 1
@@ -202,13 +222,20 @@ struct InjectionQueueSelfTest {
         testProtectedAXWriteFailedWithCaretRestoreFailureIsUncertain()
         testProtectedUnverifiableNonAXTargetStagesPartialsInHUDAndCommitsFinalOnce()
         testProtectedAXUnsupportedDowngradesPartialToHUDAndCommitsFinalOnce()
+        testMuseFinalOnlyForThirtyUtterances()
+        testMuseGuardrailsAndLateEvents()
+        testDelayedAXReadbackDoesNotRepeatWrite()
+        testPersistentReadbackFailureAdaptsAndPreservesCause()
+        testReadbackStopsOnFocusSecurityOrCancellation()
+        testLongForwardInsertStopsBetweenChunks()
+        testPolicyScopeAndExpiry()
         testLateAXAvailabilityOnlyPromotesSameEditor()
         testUnverifiedSelectionCannotBeOverwritten()
         testMenuStopKeepsTailAndExternalClickCancels()
         testProtectedFilteredDeletesOnlyVerifiedOwnDraft()
         testProtectedEmojiAndUTF16OffsetsVerifiedAtomicAX()
         testUnconfirmedTextRecoveryStoreLifecycle()
-        print("PASS: injection queue ordering, menu stop, late AX, HUD-staged zero-backspace finals, UTF-16 chunking, protected injection, recovery store, and send-residual regression self-test (30 cases)")
+        print("PASS: injection queue, adaptive delivery, Muse, delayed readback, focus/security, menu stop, UTF-16 and recovery self-test (37 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -857,6 +884,170 @@ struct InjectionQueueSelfTest {
         check(backend.axWriteCount == 0 && backend.cgEventTypeCount == 1 && backend.cgEventBackspaceCount == 0,
               "AX-unsupported fallback should commit final once via CGEvent with zero backspaces")
         check(backend.buffer == "final text.", "AX-unsupported final buffer mismatch: \(backend.buffer)")
+    }
+
+    private static func testMuseFinalOnlyForThirtyUtterances() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.focusedBundleID = "com.meta.endo"
+        backend.staleSelectedRangeAfterWrite = true
+        backend.resetBuffer("已有文字。")
+        var expected = backend.buffer
+        var previews = 0
+        var writes: [String] = []
+        state.onUnverifiableDraftPreview = { if $0 != nil { previews += 1 } }
+        state.onFirstWriteSucceeded = { _, _, kind, _ in writes.append(kind) }
+        for id in 1...30 {
+            let u = utterance(id, at: TimeInterval(id), session: "session-p")
+            if id != 30 {
+                state.onPartial("喂", utterance: u)
+                state.onPartial("喂喂", utterance: u)
+                _ = state.pendingLen
+                check(backend.buffer == expected && backend.axWriteCount == 0, "Muse draft escaped HUD")
+            }
+            let text = "第\(id)句，测试 Swift 和 🎙️。"
+            state.onFinal(text, utterance: u)
+            state.onFinal(text, utterance: u)
+            state.onPartial("迟到草稿", utterance: u)
+            _ = state.pendingLen
+            expected += text
+            check(backend.buffer == expected && backend.cgEventTypeCount == id, "Muse lost or duplicated a final")
+        }
+        check(previews == 58 && writes == Array(repeating: "final", count: 30), "incorrect preview or latency route")
+        check(backend.axWriteCount == 0 && backend.axRangeSetCount == 0 && backend.cgEventBackspaceCount == 0,
+              "Muse used tentative AX edits or backspaces")
+        check(!store.hasRecoverableText, "Muse spuriously prompted for recovery")
+    }
+
+    private static func testMuseGuardrailsAndLateEvents() {
+        for variant in ["secure", "selected", "moved", "filtered", "manual", "translated", "secureDuringDraft"] {
+            let (backend, _, state, store) = protectedFixture()
+            backend.focusedBundleID = "com.meta.endo"
+            backend.resetBuffer("保留。")
+            let u = utterance(1, session: "session-p")
+            if variant == "translated" { state.noteObservedUtterance(u) }
+            else { state.onPartial("草稿", utterance: u) }
+            _ = state.pendingLen
+            switch variant {
+            case "secure": backend.secureEventInput = true
+            case "selected": backend.setSelection(location: 0, length: 1)
+            case "moved": backend.focusedElementID = "another"
+            case "filtered": state.onFiltered(utterance: u)
+            case "manual": _ = state.onUserInputInterrupted(at: 11)
+            case "secureDuringDraft":
+                backend.focusedIsSecure = true
+                state.onPartial("敏感草稿", utterance: u)
+                _ = state.pendingLen
+                backend.focusedIsSecure = false
+            default: break
+            }
+            state.onFinal("Hello.", utterance: u)
+            _ = state.pendingLen
+            check(backend.buffer == (variant == "translated" ? "保留。Hello." : "保留。"),
+                  "Muse guard failed for \(variant)")
+            check(backend.axWriteCount == 0 && backend.cgEventBackspaceCount == 0, "unsafe write in Muse")
+            if variant.hasPrefix("secure") { check(!store.hasRecoverableText, "secure recovery leaked") }
+        }
+    }
+
+    private static func testDelayedAXReadbackDoesNotRepeatWrite() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.transientMissingReads = 1
+        backend.transientStaleReads = 1
+        let u = utterance(1, session: "session-p")
+        state.onPartial("你好", utterance: u)
+        _ = state.pendingLen
+        check(backend.buffer == "你好" && backend.axWriteCount == 1, "readback retry retyped the draft")
+        state.onFinal("您好。", utterance: u)
+        _ = state.pendingLen
+        check(backend.buffer == "您好。" && backend.axWriteCount == 2, "transient readback froze an editable field")
+        check(backend.cgEventTypeCount == 0 && !store.hasRecoverableText, "transient readback promoted a false alarm")
+    }
+
+    private static func testPersistentReadbackFailureAdaptsAndPreservesCause() {
+        let (backend, _, state, store) = protectedFixture()
+        backend.staleSelectedRangeAfterWrite = true
+        var outcomes: [TextInjectionOutcome] = []
+        let previous = state.onProtectedOutcome
+        state.onProtectedOutcome = { gen, u, result, final, text in
+            outcomes.append(result)
+            previous?(gen, u, result, final, text)
+        }
+        let u = utterance(1, session: "session-p")
+        state.onPartial("原稿", utterance: u)
+        _ = state.pendingLen
+        check(!store.hasRecoverableText, "partial recovery could copy incomplete text")
+        state.onFinal("完整定稿。", utterance: u)
+        _ = state.pendingLen
+        check(backend.axWriteCount == 1 && backend.cgEventTypeCount == 0 && backend.buffer == "原稿",
+              "unconfirmed write replayed the same utterance")
+        check(store.currentEntry()?.text == "完整定稿。", "missing full recovery after uncertain write")
+        check(!outcomes.isEmpty && outcomes.allSatisfy { if case .writeUncertain = $0 { return true }; return false },
+              "readback uncertainty was mislabeled as a focus change")
+        backend.staleSelectedRangeAfterWrite = false
+        backend.focusedElementID = "another-editor"
+        let next = utterance(2, session: "session-p")
+        state.onPartial("草稿", utterance: next)
+        state.onPartial("草稿二", utterance: next)
+        state.onFinal("第二句。", utterance: next)
+        _ = state.pendingLen
+        check(backend.buffer == "原稿第二句。" && backend.cgEventTypeCount == 1 && backend.axWriteCount == 1,
+              "unreliable app was not automatically switched to final-only")
+        backend.focusedPID += 1
+        backend.focusedBundleID = "com.example.reliable"
+        state.onPartial("实时", utterance: utterance(3, session: "session-p"))
+        _ = state.pendingLen
+        check(backend.buffer.hasSuffix("实时") && backend.axWriteCount == 2, "policy leaked into another app")
+    }
+
+    private static func testReadbackStopsOnFocusSecurityOrCancellation() {
+        for variant in ["focus", "secure", "cancel"] {
+            let (backend, _, state, store) = protectedFixture()
+            backend.transientMissingReads = 1
+            backend.afterFirstReadback = {
+                switch variant {
+                case "secure": backend.secureEventInput = true
+                case "cancel": _ = state.onUserInputInterrupted(at: 11)
+                default: backend.focusedElementID = "different"
+                }
+            }
+            let u = utterance(1, session: "session-p")
+            state.onPartial("草稿", utterance: u)
+            state.onFinal("整句话。", utterance: u)
+            _ = state.pendingLen
+            check(backend.axWriteCount == 1 && backend.cgEventTypeCount == 0 && backend.buffer == "草稿",
+                  "retargeted or cancelled retry rewrote input")
+            if variant != "focus" { check(!store.hasRecoverableText, "cancelled or secure readback was retained") }
+        }
+    }
+
+    private static func testLongForwardInsertStopsBetweenChunks() {
+        for variant in ["secure", "changed", "selection"] {
+            let (backend, _, state, store) = protectedFixture()
+            backend.focusedBundleID = "com.meta.endo"
+            backend.betweenChunks = { [weak backend] in
+                switch variant {
+                case "secure": backend?.focusedIsSecure = true
+                case "selection": backend?.setSelection(location: 2, length: 1)
+                default: backend?.focusedElementID = "new-editor"
+                }
+            }
+            state.onFinal("0123456789abcdef禁止追加", utterance: utterance(1, session: "session-p"))
+            _ = state.pendingLen
+            check(backend.buffer == "0123456789abcdef", "changed target received remaining chunks")
+            if variant == "secure" { check(!store.hasRecoverableText, "secure focus left recovery text") }
+        }
+    }
+
+    private static func testPolicyScopeAndExpiry() {
+        var policy = TextInputCompatibility()
+        var field = InjectionTargetToken(appPID: 15, bundleIdentifier: "org.example.app",
+                                         element: .synthetic("field"), windowTitle: nil, supportsVerifiedAX: true,
+                                         role: "AXTextArea")
+        policy.deferLiveWrites(for: field, now: 10)
+        check(policy.previewReason(for: field, now: 11) != nil, "failed control not remembered")
+        check(policy.previewReason(for: field, now: 1810) == nil, "compatibility override never expired")
+        field.role = "AXTextField"
+        check(policy.previewReason(for: field, now: 11) == nil, "one editor changed unrelated controls")
     }
 
     private static func testLateAXAvailabilityOnlyPromotesSameEditor() {
