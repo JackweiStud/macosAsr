@@ -55,7 +55,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         DaemonManager.shared.onUtteranceSettled = {
-            FloatingHUDController.shared.updateDraftPreview(nil)
             if DaemonManager.shared.state == .listening {
                 FloatingHUDController.shared.update(.listening(speaking: false))
             }
@@ -73,6 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 FloatingHUDController.shared.update(.listening(speaking: false))
             }
             FloatingHUDController.shared.updateDraftPreview(text)
+        }
+        liveDictation.onDraftSettled = { text in
+            FloatingHUDController.shared.settleDraftPreview(text)
         }
         liveDictation.onRecoveryNotice = { [weak self] message, canCopy in
             self?.presentRecoveryNotice(message: message, canCopy: canCopy)
@@ -543,6 +545,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .ready, .starting, .stopping:
             guard requireAccessibility() else { return }
             preDictationApp = NSWorkspace.shared.frontmostApplication
+            let preferDraftBox = ConfigManager.shared.isCrossLanguageOutput
+                || stateMachine.prefersHUDDraftForCurrentTarget()
+            FloatingHUDController.shared.prepareDictationSession(preferDraftBox: preferDraftBox)
             let sessionContext = ConfigManager.shared.screenContextEnabled
                 ? ScreenContextReader.capture(from: preDictationApp)
                 : nil

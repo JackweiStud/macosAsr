@@ -178,6 +178,12 @@ final class InjectionStateMachine {
     /// stages live partials in the HUD instead of typing tentative text that cannot be safely deleted.
     var onUnverifiableDraftPreview: ((String?) -> Void)?
 
+    /// Invoked on `injectionQueue` once a `final` utterance finishes its write attempt:
+    /// passes `(committedText, wasHUDStaged)` when written, or `(nil, wasHUDStaged)` if blocked/cancelled.
+    /// When set, `onFinal` suppresses the intermediate `onUnverifiableDraftPreview?(nil)` clear so the HUD
+    /// transitions smoothly in-place from live draft to dimmed settled text with zero 1-frame flicker.
+    var onFinalSettledPreview: ((String?, Bool) -> Void)?
+
     /// Invoked when a non-AX partial is staged into the HUD so latency tracking records `hud_drafts`.
     var onUnverifiableDraftDispatched: ((UInt64, DictationUtterance) -> Void)?
 
@@ -204,6 +210,19 @@ final class InjectionStateMachine {
     init(injector: TextInjecting) {
         self.injector = injector
         injectionQueue.setSpecific(key: queueKey, value: ())
+    }
+
+    /// Lightweight read-only probe used right before session start so the HUD can open directly
+    /// in its fixed 2-line draft frame for non-AX targets (Electron/WebView/Terminal) or apps
+    /// previously deferred by compatibility checks, without flashing from compact to expanded.
+    func prefersHUDDraftForCurrentTarget() -> Bool {
+        let probe = injector.probeTarget()
+        guard case let .ready(token) = probe else { return false }
+        if !token.supportsVerifiedAX { return true }
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            return compatibility.previewReason(for: token) != nil
+        }
+        return injectionQueue.sync { compatibility.previewReason(for: token) != nil }
     }
 
     func onSessionStarted(_ sessionID: String, discardBefore: TimeInterval = 0) {
@@ -251,7 +270,9 @@ final class InjectionStateMachine {
             let wasHUDStaged = (self.stagedInHUDUtterance == utterance)
             if wasHUDStaged {
                 self.stagedInHUDUtterance = nil
-                self.onUnverifiableDraftPreview?(nil)
+                if self.onFinalSettledPreview == nil {
+                    self.onUnverifiableDraftPreview?(nil)
+                }
             }
             guard let committed = self.applyText(
                 text,
@@ -259,7 +280,11 @@ final class InjectionStateMachine {
                 token: token,
                 sessionGeneration: sessGen,
                 isFinal: true
-            ) else { return }
+            ) else {
+                self.onFinalSettledPreview?(nil, wasHUDStaged)
+                return
+            }
+            self.onFinalSettledPreview?(committed, wasHUDStaged)
             if let last = committed.last {
                 self.lastCommittedChar = last
                 self.lastCommittedToken = token

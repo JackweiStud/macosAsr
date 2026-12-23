@@ -11,6 +11,95 @@ enum HUDGrowthDirection: Equatable {
     case downward
 }
 
+/// Fixed session layout mode locked across `.starting → .listening → .polishing → .finishing`
+/// so the HUD never strobes between compact and expanded sizes between utterances.
+enum HUDSessionLayoutMode: Equatable {
+    case compactFixed
+    case draftFixed
+}
+
+/// Unified draft area state inside a `.draftFixed` session.
+enum HUDDraftState: Equatable {
+    case empty
+    case live(String)
+    case settled(String)
+
+    var text: String? {
+        switch self {
+        case .empty:
+            return nil
+        case let .live(value), let .settled(value):
+            return value
+        }
+    }
+
+    var isSettled: Bool {
+        if case .settled = self { return true }
+        return false
+    }
+}
+
+/// Pure, testable state reducer for session-stable HUD sizing & draft transitions.
+struct HUDSessionStabilityModel: Equatable {
+    var layoutMode: HUDSessionLayoutMode?
+    var draftState: HUDDraftState = .empty
+
+    static let settledAutoClearDelay: TimeInterval = 5.0
+    static let settledTextAlpha: CGFloat = 0.35
+
+    mutating func beginSession(preferDraftBox: Bool) {
+        if preferDraftBox {
+            layoutMode = .draftFixed
+        } else if layoutMode == nil {
+            layoutMode = .compactFixed
+        }
+        draftState = .empty
+    }
+
+    mutating func upgradeToDraftBoxIfNeeded() {
+        layoutMode = .draftFixed
+    }
+
+    mutating func receiveLiveDraft(_ normalizedText: String?) {
+        guard let normalizedText, !normalizedText.isEmpty else {
+            draftState = .empty
+            return
+        }
+        // One-way latch during a session: once HUD drafting is needed, never shrink back.
+        layoutMode = .draftFixed
+        draftState = .live(normalizedText)
+    }
+
+    /// Shows the committed final sentence dimmed in-place only when the HUD is in `.draftFixed` mode.
+    /// Returns `true` when the caller should schedule the 5-second settled auto-fade timer.
+    @discardableResult
+    mutating func settleDraft(_ normalizedFinalText: String?) -> Bool {
+        guard let normalizedFinalText, !normalizedFinalText.isEmpty else {
+            draftState = .empty
+            return false
+        }
+        guard layoutMode == .draftFixed else {
+            draftState = .empty
+            return false
+        }
+        draftState = .settled(normalizedFinalText)
+        return true
+    }
+
+    mutating func clearDraft() {
+        draftState = .empty
+    }
+
+    mutating func endSession() {
+        layoutMode = nil
+        draftState = .empty
+    }
+
+    func isExpanded(forSessionPresentation isActiveDictationState: Bool) -> Bool {
+        isActiveDictationState && layoutMode == .draftFixed
+    }
+}
+
 struct HUDRollingDraftGeometry: Equatable {
     let labelFrame: CGRect
     let animationStartY: CGFloat?
@@ -255,10 +344,11 @@ final class FloatingHUDController {
     private let recoveryDismissButton = _NonActivatingHUDButton(title: "×")
 
     private var presentation: Presentation = .hidden
-    private var draftPreviewText: String?
+    private var stability = HUDSessionStabilityModel()
     private var lastDraftContentHeight: CGFloat = 0
     private var animationTimer: Timer?
     private var autoHideWorkItem: DispatchWorkItem?
+    private var settledDraftClearWorkItem: DispatchWorkItem?
     private var targetLevel: CGFloat = 0
     private var smoothedLevel: CGFloat = 0
     private var phase: CGFloat = 0
@@ -274,6 +364,8 @@ final class FloatingHUDController {
     private var quartzHitRect: CGRect?
 
     private let compactPillHeight: CGFloat = 32
+    private let compactSessionPillWidth: CGFloat = 168
+    private let compactSessionBadgePillWidth: CGFloat = 208
     private let expandedPillHeight: CGFloat = 82
     private let expandedPillWidth: CGFloat = 300
     private let shadowInsetX: CGFloat = 18
@@ -462,11 +554,23 @@ final class FloatingHUDController {
         }
     }
 
+    /// Pre-locks the session layout mode right before `.starting` renders so the HUD spawns directly
+    /// at its final size (300×82 fixed draft box for non-AX/translation, or steady compact pill for AX)
+    /// with zero expand/collapse jumps across the entire dictation session.
+    func prepareDictationSession(preferDraftBox: Bool) {
+        precondition(Thread.isMainThread)
+        cancelSettledDraftAutoClear()
+        lastDraftContentHeight = 0
+        stability.beginSession(preferDraftBox: preferDraftBox)
+    }
+
     func refreshForLanguageChange() {
         precondition(Thread.isMainThread)
-        if !ConfigManager.shared.isCrossLanguageOutput {
-            draftPreviewText = nil
-            lastDraftContentHeight = 0
+        cancelSettledDraftAutoClear()
+        lastDraftContentHeight = 0
+        stability.clearDraft()
+        if ConfigManager.shared.isCrossLanguageOutput, isSessionPresentation(presentation) {
+            stability.upgradeToDraftBoxIfNeeded()
         }
         guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
         render(presentation)
@@ -480,7 +584,7 @@ final class FloatingHUDController {
         onDismissRecovery?()
     }
 
-    /// Updates or clears the live draft staged inside the expanded Dynamic Island HUD
+    /// Updates or clears the live draft staged inside the fixed 2-line HUD
     /// (used for both cross-language previews and unverifiable non-AX targets).
     func updateDraftPreview(_ text: String?) {
         precondition(Thread.isMainThread)
@@ -489,13 +593,75 @@ final class FloatingHUDController {
             let cleaned = HUDRollingDraftLayout.normalize(text)
             return cleaned.isEmpty ? nil : cleaned
         }()
-        guard draftPreviewText != normalized else { return }
-        if normalized == nil {
+        let previousState = stability.draftState
+        cancelSettledDraftAutoClear()
+        stability.receiveLiveDraft(normalized)
+        if stability.draftState == .empty || previousState.isSettled {
             lastDraftContentHeight = 0
         }
-        draftPreviewText = normalized
+        guard stability.draftState != previousState else { return }
         guard ConfigManager.shared.hudEnabled, presentation != .hidden else { return }
         render(presentation)
+    }
+
+    /// Transitions the fixed 2-line draft area to dimmed (35%) settled confirmation text on `final`,
+    /// then automatically fades the text back to blank after 5s while keeping the outer frame fixed.
+    func settleDraftPreview(_ finalText: String?) {
+        precondition(Thread.isMainThread)
+        cancelSettledDraftAutoClear()
+        let previousState = stability.draftState
+        let normalized: String? = {
+            guard let finalText else { return nil }
+            let cleaned = HUDRollingDraftLayout.normalize(finalText)
+            return cleaned.isEmpty ? nil : cleaned
+        }()
+        let shouldScheduleFade = stability.settleDraft(normalized)
+        lastDraftContentHeight = 0
+        if stability.draftState != previousState, ConfigManager.shared.hudEnabled, presentation != .hidden {
+            render(presentation)
+        }
+        if shouldScheduleFade {
+            let expectedState = stability.draftState
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.stability.draftState == expectedState else { return }
+                self.fadeOutSettledDraftText(expectedState: expectedState)
+            }
+            settledDraftClearWorkItem = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + HUDSessionStabilityModel.settledAutoClearDelay,
+                execute: work
+            )
+        }
+    }
+
+    private func cancelSettledDraftAutoClear() {
+        settledDraftClearWorkItem?.cancel()
+        settledDraftClearWorkItem = nil
+    }
+
+    private func fadeOutSettledDraftText(expectedState: HUDDraftState) {
+        settledDraftClearWorkItem = nil
+        guard stability.draftState == expectedState else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.28
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            draftPreviewLabel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            guard let self, self.stability.draftState == expectedState else { return }
+            self.stability.clearDraft()
+            self.lastDraftContentHeight = 0
+            self.draftPreviewLabel.stringValue = ""
+            self.draftPreviewLabel.alphaValue = 1.0
+        })
+    }
+
+    private func isSessionPresentation(_ state: Presentation) -> Bool {
+        switch state {
+        case .starting, .listening, .polishing, .finishing:
+            return true
+        default:
+            return false
+        }
     }
 
     func update(_ next: Presentation, autoHideAfter delay: TimeInterval? = nil) {
@@ -529,11 +695,10 @@ final class FloatingHUDController {
     func updateAudioLevel(_ level: Double, speaking: Bool) {
         precondition(Thread.isMainThread)
         targetLevel = CGFloat(max(0.0, min(1.0, level)))
+        // Keep header text, palette, and frame completely steady while speaking:
+        // acoustic level smoothly drives the damped waveform bars without triggering `render()`.
         if case let .listening(prevSpeaking) = presentation, prevSpeaking != speaking {
             presentation = .listening(speaking: speaking)
-            if ConfigManager.shared.hudEnabled {
-                render(presentation)
-            }
         }
     }
 
@@ -546,22 +711,24 @@ final class FloatingHUDController {
         let text: String
         let steadyTextWidth: CGFloat?
 
-        switch state {
-        case .listening, .polishing:
-            break
-        default:
-            draftPreviewText = nil
+        let inDictationSession = isSessionPresentation(state)
+        if inDictationSession {
+            if stability.layoutMode == nil {
+                stability.beginSession(preferDraftBox: ConfigManager.shared.isCrossLanguageOutput)
+            }
+            if state == .starting || state == .finishing {
+                cancelSettledDraftAutoClear()
+                stability.clearDraft()
+                lastDraftContentHeight = 0
+            }
+        } else {
+            cancelSettledDraftAutoClear()
+            stability.clearDraft()
             lastDraftContentHeight = 0
         }
 
-        let activeDraftText: String? = {
-            guard let raw = draftPreviewText, !raw.isEmpty else { return nil }
-            return raw
-        }()
-        let expanded = (activeDraftText != nil) && (state == .polishing || {
-            if case .listening = state { return true }
-            return false
-        }())
+        let expanded = stability.isExpanded(forSessionPresentation: inDictationSession)
+        let activeDraftState = expanded ? stability.draftState : .empty
         let showRecoveryActions: Bool = {
             if case let .recoveryNotice(_, canCopy) = state { return canCopy }
             return false
@@ -582,16 +749,14 @@ final class FloatingHUDController {
         case .starting:
             showMeter = false
             showProgress = false
-            accentColor = NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.22, alpha: 1.0)
+            accentColor = NSColor(calibratedRed: 0.96, green: 0.76, blue: 0.26, alpha: 0.92)
             text = "Starting…"
             steadyTextWidth = nil
-        case let .listening(speaking):
+        case .listening:
             showMeter = true
             showProgress = false
-            accentColor = speaking
-                ? NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.46, alpha: 1.0)
-                : NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.44, alpha: 0.92)
-            let baseText = speaking ? "Speaking" : "Listening"
+            accentColor = NSColor(calibratedRed: 0.22, green: 0.80, blue: 0.46, alpha: 0.92)
+            let baseText = "Listening"
             if expanded {
                 text = baseText
                 steadyTextWidth = 60
@@ -600,33 +765,34 @@ final class FloatingHUDController {
                 steadyTextWidth = 92
             } else {
                 text = baseText
-                steadyTextWidth = 55
+                steadyTextWidth = 58
             }
             meterView.setPalette(
-                activeColor: NSColor(calibratedRed: 0.26, green: 0.88, blue: 0.52, alpha: 1.0),
-                idleColor: NSColor.white.withAlphaComponent(0.42),
-                active: speaking || expanded
+                activeColor: NSColor(calibratedRed: 0.34, green: 0.84, blue: 0.56, alpha: 0.64),
+                idleColor: NSColor.white.withAlphaComponent(0.28),
+                active: true
             )
         case .polishing:
             showMeter = true
             showProgress = false
-            accentColor = NSColor(calibratedRed: 0.73, green: 0.48, blue: 1.0, alpha: 1.0)
+            // Gentle beacon tint indicates post-processing without flashing the whole capsule or bars purple.
+            accentColor = NSColor(calibratedRed: 0.66, green: 0.54, blue: 0.95, alpha: 0.88)
             if ConfigManager.shared.isCrossLanguageOutput {
                 text = "Translating…"
                 steadyTextWidth = expanded ? 76 : 92
             } else {
-                text = "Polishing…"
-                steadyTextWidth = 55
+                text = "Listening"
+                steadyTextWidth = expanded ? 60 : 58
             }
             meterView.setPalette(
-                activeColor: NSColor(calibratedRed: 0.76, green: 0.54, blue: 1.0, alpha: 1.0),
-                idleColor: NSColor(calibratedRed: 0.66, green: 0.46, blue: 0.96, alpha: 0.6),
-                active: true
+                activeColor: NSColor(calibratedRed: 0.34, green: 0.84, blue: 0.56, alpha: 0.45),
+                idleColor: NSColor.white.withAlphaComponent(0.24),
+                active: false
             )
         case .finishing:
             showMeter = false
             showProgress = false
-            accentColor = NSColor.white.withAlphaComponent(0.65)
+            accentColor = NSColor.white.withAlphaComponent(0.55)
             text = "Finishing…"
             steadyTextWidth = nil
         case .calibrating:
@@ -658,11 +824,15 @@ final class FloatingHUDController {
         }
 
         beaconView.accentColor = accentColor
+        if case .listening = state {
+            // Static calm glow while listening — zero 30 FPS LED pulsing.
+            beaconView.setSteadyGlow()
+        }
         label.attributedStringValue = NSAttributedString(
             string: text,
             attributes: [
                 .font: NSFont.systemFont(ofSize: expanded ? 11.5 : 12, weight: .medium),
-                .foregroundColor: NSColor.white.withAlphaComponent(expanded ? 0.80 : 0.94),
+                .foregroundColor: NSColor.white.withAlphaComponent(expanded ? 0.78 : 0.92),
                 .kern: -0.1,
             ]
         )
@@ -672,19 +842,29 @@ final class FloatingHUDController {
         recoveryCopyButton.isHidden = !showRecoveryActions
         recoveryDismissButton.isHidden = !showRecoveryActions
 
-        if let activeDraftText, expanded {
+        if expanded {
             let routeText = ConfigManager.shared.languageRouteBadge ?? "Draft"
             routeBadgeLabel.stringValue = routeText
             routeBadgeLabel.sizeToFit()
-            draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(activeDraftText)
+            if let previewText = activeDraftState.text {
+                draftPreviewLabel.attributedStringValue = buildPreviewAttributedString(previewText)
+            } else {
+                draftPreviewLabel.stringValue = ""
+            }
         }
+
+        let fixedCompactWidth: CGFloat? = (inDictationSession && !expanded)
+            ? (ConfigManager.shared.outputLanguageBadge != nil ? compactSessionBadgePillWidth : compactSessionPillWidth)
+            : nil
 
         layoutCapsule(
             showMeter: showMeter,
             showProgress: showProgress,
             showRecoveryActions: showRecoveryActions,
             steadyTextWidth: steadyTextWidth,
-            expanded: expanded
+            fixedCompactWidth: fixedCompactWidth,
+            expanded: expanded,
+            draftState: activeDraftState
         )
         fadeIn()
 
@@ -715,7 +895,9 @@ final class FloatingHUDController {
         showProgress: Bool,
         showRecoveryActions: Bool = false,
         steadyTextWidth: CGFloat?,
-        expanded: Bool
+        fixedCompactWidth: CGFloat? = nil,
+        expanded: Bool,
+        draftState: HUDDraftState = .empty
     ) {
         let paddingLeft: CGFloat = 12
         let paddingRight: CGFloat = 13
@@ -734,6 +916,10 @@ final class FloatingHUDController {
             pillWidth = expandedPillWidth
             activePillHeight = expandedPillHeight
             cornerRadius = 15.0
+        } else if let fixedCompactWidth {
+            pillWidth = fixedCompactWidth
+            activePillHeight = compactPillHeight
+            cornerRadius = compactPillHeight / 2.0
         } else {
             var compactWidth = paddingLeft + gripWidth + 6 + beaconSize + 7 + textSlotWidth + paddingRight
             if showMeter {
@@ -852,28 +1038,54 @@ final class FloatingHUDController {
                 height: viewportHeight
             )
             draftPreviewLabel.preferredMaxLayoutWidth = previewWidth
-            let measuredHeight = draftPreviewLabel.cell?.cellSize(
-                forBounds: NSRect(x: 0, y: 0, width: previewWidth, height: 10000)
-            ).height ?? HUDRollingDraftLayout.lineHeight
-            let geom = HUDRollingDraftLayout.geometry(
-                contentHeight: measuredHeight,
-                previousContentHeight: lastDraftContentHeight,
-                viewportWidth: previewWidth,
-                viewportHeight: viewportHeight
-            )
-            lastDraftContentHeight = geom.labelFrame.height
-
-            if let startY = geom.animationStartY {
-                var startFrame = geom.labelFrame
-                startFrame.origin.y = startY
-                draftPreviewLabel.frame = startFrame
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.18
-                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    draftPreviewLabel.animator().frame = geom.labelFrame
+            switch draftState {
+            case .empty:
+                lastDraftContentHeight = 0
+                draftPreviewLabel.layer?.removeAllAnimations()
+                draftPreviewLabel.frame = CGRect(x: 0, y: viewportHeight - HUDRollingDraftLayout.lineHeight, width: previewWidth, height: HUDRollingDraftLayout.lineHeight)
+                draftPreviewLabel.alphaValue = 1.0
+            case .live:
+                let measuredHeight = draftPreviewLabel.cell?.cellSize(
+                    forBounds: NSRect(x: 0, y: 0, width: previewWidth, height: 10000)
+                ).height ?? HUDRollingDraftLayout.lineHeight
+                let geom = HUDRollingDraftLayout.geometry(
+                    contentHeight: measuredHeight,
+                    previousContentHeight: lastDraftContentHeight,
+                    viewportWidth: previewWidth,
+                    viewportHeight: viewportHeight
+                )
+                lastDraftContentHeight = geom.labelFrame.height
+                draftPreviewLabel.layer?.removeAllAnimations()
+                draftPreviewLabel.alphaValue = 1.0
+                if let startY = geom.animationStartY {
+                    var startFrame = geom.labelFrame
+                    startFrame.origin.y = startY
+                    draftPreviewLabel.frame = startFrame
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.18
+                        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                        draftPreviewLabel.animator().frame = geom.labelFrame
+                    }
+                } else {
+                    draftPreviewLabel.frame = geom.labelFrame
                 }
-            } else {
+            case .settled:
+                let measuredHeight = draftPreviewLabel.cell?.cellSize(
+                    forBounds: NSRect(x: 0, y: 0, width: previewWidth, height: 10000)
+                ).height ?? HUDRollingDraftLayout.lineHeight
+                let geom = HUDRollingDraftLayout.geometry(
+                    contentHeight: measuredHeight,
+                    previousContentHeight: 0,
+                    viewportWidth: previewWidth,
+                    viewportHeight: viewportHeight
+                )
+                lastDraftContentHeight = 0
                 draftPreviewLabel.frame = geom.labelFrame
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.22
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    draftPreviewLabel.animator().alphaValue = HUDSessionStabilityModel.settledTextAlpha
+                }
             }
         } else {
             routeBadgeView.isHidden = true
@@ -1089,11 +1301,13 @@ final class FloatingHUDController {
     // MARK: - Visibility & Animation
 
     private func fadeIn() {
+        let needsReveal = !panel.isVisible || panel.alphaValue < 0.99
         if !panel.isVisible {
             panel.alphaValue = 0
             panel.orderFrontRegardless()
         }
         updateQuartzHitRect()
+        guard needsReveal else { return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -1102,10 +1316,11 @@ final class FloatingHUDController {
     }
 
     private func fadeOut() {
+        cancelSettledDraftAutoClear()
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
-        draftPreviewText = nil
+        stability.endSession()
         lastDraftContentHeight = 0
         sessionAnchorCenterX = nil
         sessionAnchorEdgeY = nil
@@ -1129,10 +1344,11 @@ final class FloatingHUDController {
     private func hideImmediately() {
         autoHideWorkItem?.cancel()
         autoHideWorkItem = nil
+        cancelSettledDraftAutoClear()
         stopAnimationTimer()
         targetLevel = 0
         smoothedLevel = 0
-        draftPreviewText = nil
+        stability.endSession()
         lastDraftContentHeight = 0
         sessionAnchorCenterX = nil
         sessionAnchorEdgeY = nil
@@ -1147,7 +1363,7 @@ final class FloatingHUDController {
 
     private func startAnimationTimer() {
         guard animationTimer == nil else { return }
-        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
             self?.tickAnimation()
         }
     }
@@ -1158,23 +1374,28 @@ final class FloatingHUDController {
     }
 
     private func tickAnimation() {
-        phase += 0.18
-        let pulse = 0.5 + 0.5 * sin(phase * 0.9)
-        beaconView.setPulse(pulse)
-
+        phase += 0.14
         if presentation == .polishing {
-            meterView.render(level: 0.45, phase: phase * 1.4, mode: .shimmer)
+            // Subtle slow breathing only on the tiny status beacon; keep bars calm at baseline.
+            let pulse = 0.5 + 0.5 * sin(phase * 0.55)
+            beaconView.setSubtlePulse(pulse)
+            smoothedLevel *= 0.80
+            meterView.render(level: 0, phase: phase, mode: .shimmer)
             return
         }
         if case .listening = presentation {
+            // Keep beacon static during listening; smoothly damp acoustic waveform bars.
             if targetLevel > smoothedLevel {
-                smoothedLevel = smoothedLevel * 0.40 + targetLevel * 0.60
+                smoothedLevel = smoothedLevel * 0.72 + targetLevel * 0.28
             } else {
-                smoothedLevel = smoothedLevel * 0.82 + targetLevel * 0.18
+                smoothedLevel = smoothedLevel * 0.90 + targetLevel * 0.10
             }
-            targetLevel *= 0.88
-            meterView.render(level: smoothedLevel, phase: phase * 1.3, mode: .live)
+            targetLevel *= 0.85
+            meterView.render(level: smoothedLevel, phase: phase, mode: .live)
+            return
         }
+        let pulse = 0.5 + 0.5 * sin(phase * 0.65)
+        beaconView.setSubtlePulse(pulse)
     }
 }
 
@@ -1415,11 +1636,19 @@ private final class _StatusBeaconView: NSView {
         CATransaction.commit()
     }
 
-    func setPulse(_ pulse: CGFloat) {
+    func setSteadyGlow() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        bloomLayer.shadowOpacity = Float(0.32 + 0.42 * pulse)
-        bloomLayer.shadowRadius = 5.0 + 2.5 * pulse
+        bloomLayer.shadowOpacity = 0.30
+        bloomLayer.shadowRadius = 4.0
+        CATransaction.commit()
+    }
+
+    func setSubtlePulse(_ pulse: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bloomLayer.shadowOpacity = Float(0.22 + 0.20 * pulse)
+        bloomLayer.shadowRadius = 3.8 + 1.4 * pulse
         CATransaction.commit()
     }
 }
@@ -1478,15 +1707,15 @@ private final class _WaveformView: NSView {
             let normalized: CGFloat
             switch mode {
             case .shimmer:
-                normalized = 0.22 + 0.56 * (0.5 + 0.5 * sin(phase + CGFloat(idx) * 0.75)) * weights[idx]
+                // Keep bars calm near baseline during post-processing so peripheral vision isn't pulled.
+                normalized = 0.08 + 0.08 * (0.5 + 0.5 * sin(phase * 0.65 + CGFloat(idx) * 0.7)) * weights[idx]
             case .live:
-                if level > 0.05 {
-                    let wave = 0.78 + 0.22 * sin(phase * 1.45 + CGFloat(idx) * 1.15)
-                    normalized = min(1.0, max(0.14, level * weights[idx] * wave))
+                if level > 0.04 {
+                    let wave = 0.90 + 0.10 * sin(phase * 0.95 + CGFloat(idx) * 0.9)
+                    normalized = min(0.65, max(0.08, level * 0.72 * weights[idx] * wave))
                 } else {
-                    // Subtle organic breathing idle ripple so the capsule feels alive.
-                    let breath = 0.08 + 0.10 * (0.5 + 0.5 * sin(phase * 0.55 + CGFloat(idx) * 0.65))
-                    normalized = breath * (0.65 + 0.35 * weights[idx])
+                    // Calm static baseline while silent — no continuous idle motion.
+                    normalized = 0.04
                 }
             }
             let h = minHeight + (maxHeight - minHeight) * max(0, min(1, normalized))

@@ -237,6 +237,57 @@ enum HUDMultiScreenSelfTest {
             check(g4.labelFrame == CGRect(x: 0, y: 0, width: w, height: lh * 4) && g4.animationStartY == -lh, "line 4 slide unexpected: \(g4)")
         }
 
-        print("PASS: multi-display HUD mouse-anchor, Dynamic Island line-by-line roll, and cross-display drag self-test (10 cases)")
+        // 11. Session visual stability: 20 consecutive utterances in fixed draft mode have 0 size changes.
+        do {
+            var model = HUDSessionStabilityModel()
+            model.beginSession(preferDraftBox: true)
+            check(model.layoutMode == .draftFixed && model.draftState == .empty, "draft session must start expanded with empty draft")
+            check(model.isExpanded(forSessionPresentation: true), "starting/listening/finishing must stay expanded in draftFixed mode")
+
+            var sizeTransitions = 0
+            var wasExpanded = model.isExpanded(forSessionPresentation: true)
+            for i in 1...20 {
+                model.receiveLiveDraft("第\(i)句正在说话")
+                let expLive = model.isExpanded(forSessionPresentation: true)
+                if expLive != wasExpanded { sizeTransitions += 1; wasExpanded = expLive }
+                check(model.draftState == .live("第\(i)句正在说话"), "live draft mismatch at \(i)")
+
+                let shouldScheduleFade = model.settleDraft("第\(i)句定稿。")
+                let expSettled = model.isExpanded(forSessionPresentation: true)
+                if expSettled != wasExpanded { sizeTransitions += 1; wasExpanded = expSettled }
+                check(shouldScheduleFade && model.draftState == .settled("第\(i)句定稿。"), "settled draft mismatch at \(i)")
+
+                // Simulate 5-second auto-fade clearing settled text without collapsing outer frame.
+                model.clearDraft()
+                let expEmpty = model.isExpanded(forSessionPresentation: true)
+                if expEmpty != wasExpanded { sizeTransitions += 1; wasExpanded = expEmpty }
+                check(model.draftState == .empty, "auto-clear must leave draft empty")
+            }
+            check(sizeTransitions == 0, "20 utterances in draftFixed mode must have 0 size transitions, got \(sizeTransitions)")
+            check(HUDSessionStabilityModel.settledAutoClearDelay == 5.0, "expected 5s settled fade delay")
+            check(HUDSessionStabilityModel.settledTextAlpha == 0.35, "expected 35% settled text opacity")
+
+            model.endSession()
+            check(model.layoutMode == nil && model.draftState == .empty, "endSession must reset layoutMode and draftState")
+        }
+
+        // 12. Native AX compact session stays compact on final, and one-way latches if downgraded mid-session.
+        do {
+            var model = HUDSessionStabilityModel()
+            model.beginSession(preferDraftBox: false)
+            check(model.layoutMode == .compactFixed && !model.isExpanded(forSessionPresentation: true), "AX session must start compact")
+            let settledInCompact = model.settleDraft("直接写入原生输入框的句子。")
+            check(!settledInCompact && model.draftState == .empty && !model.isExpanded(forSessionPresentation: true), "compact AX session must not expand on final")
+
+            // Unexpected fallback to HUD draft upgrades once and latches for the remainder of the session.
+            model.receiveLiveDraft("降级到悬浮窗草稿")
+            check(model.layoutMode == .draftFixed && model.isExpanded(forSessionPresentation: true), "fallback must upgrade to draftFixed")
+            model.clearDraft()
+            check(model.layoutMode == .draftFixed && model.isExpanded(forSessionPresentation: true), "draftFixed must not shrink back after clearing draft")
+            model.endSession()
+            check(model.layoutMode == nil, "endSession clears latched mode")
+        }
+
+        print("PASS: multi-display HUD mouse-anchor, Dynamic Island line-by-line roll, session visual stability, and cross-display drag self-test (12 cases)")
     }
 }

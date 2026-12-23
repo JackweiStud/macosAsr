@@ -302,6 +302,10 @@ final class LiveDictationController {
     /// Cross-language or unverifiable-target live preview routed strictly to the HUD.
     var onDraftPreviewChanged: ((String?) -> Void)?
 
+    /// Final text committed to the target, shown dimmed in-place inside a fixed-frame HUD.
+    /// `nil` clears any active/dimmed draft immediately (e.g., blocked secure field or cancelled write).
+    var onDraftSettled: ((String?) -> Void)?
+
     /// Non-blocking recovery notice for the HUD (`(message, canCopy)`).
     var onRecoveryNotice: ((String, Bool) -> Void)?
     private var sessionOpened = false
@@ -324,6 +328,17 @@ final class LiveDictationController {
                 self.onDraftPreviewChanged?(text)
             }
         }
+        stateMachine.onFinalSettledPreview = { [weak self] committed, _ in
+            guard let self else { return }
+            let epoch = self.currentDraftClearEpoch()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if committed != nil && self.currentDraftClearEpoch() != epoch {
+                    return
+                }
+                self.onDraftSettled?(committed)
+            }
+        }
         stateMachine.onUnverifiableDraftDispatched = { [weak self] sessionGen, utterance in
             self?.latencyTracker.recordHUDDraftDispatched(sessionGeneration: sessionGen, utterance: utterance)
         }
@@ -341,8 +356,10 @@ final class LiveDictationController {
             guard isFinal || outcome == .blockedSecureInput else { return }
             switch outcome {
             case .blockedSecureInput:
-                // Never cache sensitive/password text in memory!
+                // Never cache or retain sensitive/password text in memory or HUD!
+                self.bumpDraftClearEpoch()
                 DispatchQueue.main.async {
+                    self.clearDraftPreview()
                     self.onRecoveryNotice?("Blocked in secure field", false)
                 }
             case let .axUnsupported(reason):
@@ -499,7 +516,6 @@ final class LiveDictationController {
                 }
             }
         case "final":
-            clearDraftPreview()
             if let text = event.text, !text.isEmpty, let utterance = event.utterance {
                 let isTranslate = event.translationActive ?? ConfigManager.shared.isCrossLanguageOutput
                 latencyTracker.recordReceived(
@@ -510,6 +526,8 @@ final class LiveDictationController {
                     daemonEmittedAt: event.emittedAt
                 )
                 stateMachine.onFinal(text, utterance: utterance)
+            } else {
+                clearDraftPreview()
             }
         case "filtered":
             clearDraftPreview()
