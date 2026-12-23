@@ -167,7 +167,8 @@ class ResilienceTests(unittest.TestCase):
         self.e._maybe_warn_silent_mic()
         self.assertEqual(len(self.sd.streams), 1)
 
-    def test_exact_zero_after_speech_reconnects_once_but_quiet_audio_does_not(self):
+    @patch("asr.partial_engine.default_input_muted", return_value=False)
+    def test_exact_zero_after_speech_reconnects_once_but_quiet_audio_does_not(self, probe):
         self.cfg.vad_end_silence_seconds = 0.12
         self.s.start_session()
         self.feed(10)
@@ -179,12 +180,81 @@ class ResilienceTests(unittest.TestCase):
         self.e._drain_audio_blocks()
         self.e._maybe_warn_silent_mic()
         self.assertEqual(len(self.sd.streams), 1)
-        for _ in range(2):
+        for _ in range(3):
             self.feed(210, 0)
             self.e._drain_audio_blocks()
             self.e._maybe_warn_silent_mic()
         self.assertEqual(len(self.sd.streams), 2)
         self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent"])
+
+    @patch("asr.partial_engine.default_input_muted", return_value=None)
+    def test_startup_zeros_reopen_after_grace_then_wait_for_signal(self, probe):
+        self.s.start_session()
+
+        def deliver(count, level):
+            for _ in range(count):
+                self.feed(1, level)
+                self.e._drain_audio_blocks()
+                self.e._maybe_warn_silent_mic()
+
+        deliver(199, 0)
+        self.assertEqual(len(self.sd.streams), 1)
+        deliver(200, 0)
+        self.assertEqual(len(self.sd.streams), 1)
+        self.assertFalse(self.events_of("warning"))
+        deliver(1, 0)
+        self.assertEqual(len(self.sd.streams), 2)
+        self.assertTrue(self.sd.streams[0].closed)
+        deliver(500, 0)
+        self.assertEqual(len(self.sd.streams), 2)
+        self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent"])
+        deliver(2, 0.00001)
+        self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent", "mic_recovered"])
+        self.assertIsNone(self.e._utterance)
+
+    @patch("asr.partial_engine.default_input_muted", return_value=True)
+    def test_muted_input_defers_reopen_but_not_callback_failure(self, probe):
+        self.s.start_session()
+        for _ in range(3):
+            self.feed(200, 0)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+        self.assertEqual(len(self.sd.streams), 1)
+        self.assertEqual(probe.call_count, 3)
+        self.e._last_audio_at = self.e._listen_started_at = time.perf_counter() - 5
+        self.e._maybe_warn_silent_mic()
+        self.assertEqual(len(self.sd.streams), 2)
+
+    @patch("asr.partial_engine.default_input_muted", side_effect=[True, True, False])
+    def test_unmute_with_persistent_zeros_reenables_recovery(self, probe):
+        self.s.start_session()
+        for expected in (1, 1, 2):
+            self.feed(200, 0)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+            self.assertEqual(len(self.sd.streams), expected)
+
+    @patch("asr.partial_engine.default_input_muted", return_value=True)
+    def test_pinned_device_ignores_default_input_mute(self, probe):
+        self.cfg.device = 7
+        self.s.start_session()
+        for expected in (1, 2):
+            self.feed(200, 0)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+            self.assertEqual(len(self.sd.streams), expected)
+        probe.assert_not_called()
+
+    @patch("asr.partial_engine.default_input_muted", return_value=False)
+    def test_quiet_frame_interrupts_consecutive_startup_zeros(self, probe):
+        self.s.start_session()
+        for count, level in [(200, 0), (1, 0.00001), (200, 0)]:
+            self.feed(count, level)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+        self.assertTrue(self.e._audio_queue.empty())
+        self.assertEqual(len(self.sd.streams), 1)
+        self.assertFalse(self.events_of("warning"))
 
     def test_stalled_callback_recovers_and_reopen_failure_is_bounded(self):
         self.s.start_session()

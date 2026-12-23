@@ -29,6 +29,7 @@ from asr.asr_core import (
     warm_up_asr_model,
 )
 from asr.config import AsrConfig
+from asr.mic_status import default_input_muted
 from asr.endpointing import EndpointDecision, compute_end_silence_threshold
 from asr.oral_polisher import OralPolisher, PolishResult, clean_oral_rules, detect_translation_domain
 from asr.streaming_decoder import (
@@ -202,6 +203,7 @@ class PartialEngine:
         self._stream_token: object | None = None
         self._route_changed = threading.Event()
         self._silent_seconds = 0.0
+        self._next_zero_check = 4.0
         self._recovering_since: float | None = None
         self._last_signal_at = 0.0
         self._mic_open_attempts = 3
@@ -290,6 +292,7 @@ class PartialEngine:
                 self._level_peak_rms = 0.0
                 self._mic_silent_warned = False
                 self._silent_seconds = 0.0
+                self._next_zero_check = 4.0
                 self._recovering_since = None
                 self._last_signal_at = 0.0
                 self._session_seq += 1
@@ -1110,9 +1113,13 @@ class PartialEngine:
         no_audio = now - self._last_audio_at >= 2.0 and now - self._listen_started_at >= 3.0
         # Exact digital silence is distinct from low-level room noise. Count
         # consecutive samples, including after a healthy start to the session.
-        silent = self._silent_seconds >= 4.0 and self._audio_queue.empty()
+        silent = (
+            self._silent_seconds + 1e-9 >= self._next_zero_check
+            and self._audio_queue.empty() and not self._pending_audio_blocks
+        )
         if self._recovering_since is not None and not changed:
             if self._last_signal_at >= self._recovering_since:
+                logger.info("mic_signal_restored elapsed_s=%.2f", now - self._recovering_since)
                 self._recovering_since = None
                 self._mic_silent_warned = False
                 self._callback.on_warning("Microphone signal restored.", "mic_recovered")
@@ -1122,6 +1129,21 @@ class PartialEngine:
             return
         if not changed and (self._mic_silent_warned or not (no_audio or silent)):
             return
+        if not changed and not no_audio:
+            # A healthy stream can supply digital silence. Probe only on the
+            # worker, and never infer a pinned input's state from the default.
+            muted = default_input_muted() if self._config.device is None else None
+            reopen = muted is not True and self._silent_seconds + 1e-9 >= 8.0
+            if self._next_zero_check == 4.0 or reopen:
+                logger.info(
+                    "mic_zero_check phase=%s zero_s=%.2f input=%s muted=%s action=%s",
+                    "startup" if not self._last_signal_at else "after_signal",
+                    self._silent_seconds, "default" if self._config.device is None else "pinned",
+                    "unknown" if muted is None else muted, "reopen" if reopen else "wait",
+                )
+            if not reopen:
+                self._next_zero_check += 4.0
+                return
         self._mic_silent_warned = True
         reason = "route" if changed else ("no_callback" if no_audio else "zero_samples")
         logger.warning("mic_reconnect reason=%s audio_age=%.1fs", reason, now - self._last_audio_at)
@@ -1134,6 +1156,7 @@ class PartialEngine:
             if self._config.device is None:
                 self._route_changed.set()
             self._silent_seconds = 0.0
+            self._next_zero_check = 4.0
             self._recovering_since = self._last_audio_at = time.perf_counter()
             # Do not call start_recording(): already buffered speech belongs to this session.
             self._open_mic_stream()
@@ -1203,6 +1226,7 @@ class PartialEngine:
                     self._silent_seconds += len(block.samples) / float(cfg.sample_rate)
                 else:
                     self._silent_seconds = 0.0
+                    self._next_zero_check = 4.0
                     self._last_signal_at = block.captured_at
                 utterance = self._utterance
                 if block.gap_before:

@@ -240,7 +240,7 @@ While dictating, the menu bar shows **`🟢 Dictating…`** (or **`🟢 → EN` 
 
 **Live text.** Dictation adapts to the focused field automatically. Reliable fields show drafts as you speak. In Muse and fields that cannot reliably update drafts, the floating preview shows your words and the app inserts the final sentence once. Cross-language dictation inserts only the translation and warns you if translation fails.
 
-**Microphone and backlog.** After startup calibration the mic stays closed while idle. The app attempts to reconnect when the default input changes, callbacks stop, or the mic keeps sending all-zero samples. Check for missed words during the switch. Disconnecting the client that started dictation releases the mic. When processing falls behind, the app pauses optional draft updates and model-based polishing while preserving final recognition and translation. If audio frames are lost, repeat the affected sentence when prompted.
+**Microphone and backlog.** After startup calibration the mic stays closed while idle. The app attempts to reconnect when the default input changes or callbacks stop. With live callbacks, all-zero audio triggers a default input mute check at 4 seconds and one reconnect at 8 seconds. Confirmed mute defers reconnect with checks every 4 seconds. Pinned devices and unknown mute states retain the 8-second fallback. Check for missed words during the switch. Disconnecting the client that started dictation releases the mic. When processing falls behind, the app pauses optional draft updates and model-based polishing while preserving final recognition and translation. If audio frames are lost, repeat the affected sentence when prompted.
 
 ### 8. (Optional) Desktop shortcut
 
