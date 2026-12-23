@@ -317,6 +317,8 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
   - Menu bar and HUD display clear **`→ EN` / `→ FR` / `→ ZH`** indicators so you always know when translation mode is active.
 - **ASR model**: defaults to `mlx-community/Qwen3-ASR-0.6B-8bit` (recommended for lowest-latency streaming); `Qwen3-ASR-1.7B-8bit` is also available for higher mixed-language & proper-noun accuracy (~`300–360 ms` streaming peak; pair with `0.5s` live refresh; model switch requires restarting the app)
 - **Sentence end wait / Live text refresh**: hot-applied immediately without restarting (env overrides `MACOSASR_PARTIAL_INTERVAL` and `MACOSASR_VAD_END_SILENCE` are also supported)
+- **Chinese dictation terms** add up to eight ASR hints from specific topics in the last three utterances and the optional window title. User terms take priority. Only the last sentence is kept verbatim. Changing input language or ending the session clears history. Translation skips these hints.
+- **Oral polish** receives the cleaned source directly. Short inputs use rules only. Model failures and rejected edits fall back to the cleaned source. Phonetic suggestions are limited to [offline evaluation](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测).
 - **Custom hotwords / terms**: pre-populated with common developer terms, editable and hot-applied via **Save & Apply** to improve mixed-language technical terminology accuracy
 - **Oral polish (2 modes, hot-switched without restart)**:
   - `Off (default, raw dictation)`: 0 extra RAM, 0 extra latency, verbatim dictation

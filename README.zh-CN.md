@@ -313,6 +313,8 @@ cd /path/to/macosAsr
   - 菜单栏与悬浮 HUD 常显 **`→ EN` / `→ FR` / `→ ZH`** 角标，防止忘记切回原语种。
 - **ASR model**：默认 `mlx-community/Qwen3-ASR-0.6B-8bit`（最低延迟推荐），可选 `Qwen3-ASR-1.7B-8bit`（更高专有名词与中英混说准确率，实测流式峰值 `~300–360 ms`，推荐搭配 `0.5s` 刷新间隔；切换模型需重启 App）
 - **Sentence end wait / Live text refresh**：即时热更新，无需重启（默认 `1.5s` / `0.5s`，也支持启动前用 `MACOSASR_PARTIAL_INTERVAL`、`MACOSASR_VAD_END_SILENCE` 覆盖）
+- **中文听写术语**：根据可选窗口标题和最近三句的主题，从明确的开发、语音或通信语境中选取最多 8 个提示词，与自定义热词合并去重。只将上一句原文作为前文。切换输入语言或结束听写会清空历史。跨语种翻译不会附加这些主题词。
+- **顺稿与纠错**：顺稿模型只接收基础清理后的原句。短句只做规则清理，模型失败或关键内容被改动时回退。拼音候选仅用于[离线评测](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测)，不写入输入框。
 - **Custom hotwords / terms**：预置常用开发与项目术语，支持自由增删改并点击 **Save & Apply** 即时生效，显著提升中英混说与专有名词识别率
 - **Oral polish（两档，即时热切换）**：
   - `Off (default, raw dictation)`：默认关闭，0 额外内存、0 额外延迟，纯原始听写

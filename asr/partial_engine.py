@@ -31,7 +31,9 @@ from asr.asr_core import (
 from asr.config import AsrConfig
 from asr.mic_status import default_input_muted
 from asr.endpointing import EndpointDecision, compute_end_silence_threshold
-from asr.oral_polisher import OralPolisher, PolishResult, clean_oral_rules, detect_translation_domain
+from asr.oral_polisher import (
+    OralPolisher, PolishResult, clean_oral_rules, detect_translation_domain, needs_polish_model,
+)
 from asr.streaming_decoder import (
     Qwen3StreamingSession,
     has_cached_prompt_kv,
@@ -70,6 +72,16 @@ class _SpeculativeFinal:
     cached_blocks: int
     output_language: str = ""
     translation_domain: str = ""
+    input_language: str = ""
+
+    def matches_config(self, cfg: AsrConfig, prompt: str, domain: str) -> bool:
+        return (
+            self.system_prompt == prompt
+            and self.oral_polish_enabled == cfg.oral_polish_enabled
+            and (not self.input_language or self.input_language == cfg.language)
+            and (not self.output_language or self.output_language == cfg.effective_output_language())
+            and (not self.translation_domain or self.translation_domain == domain)
+        )
 
 
 @dataclasses.dataclass
@@ -1560,8 +1572,8 @@ class PartialEngine:
         rec_step = session.decode(blocks, zero_prompt_cfg, is_final=is_final, mutate_session=False)
         return rec_step.text, rec_step.elapsed_ms, True
 
-    def _config_for_utterance(self, utterance: _UtteranceState) -> AsrConfig:
-        cfg = self._config
+    def _config_for_utterance(self, utterance: _UtteranceState, cfg: AsrConfig | None = None) -> AsrConfig:
+        cfg = cfg or self._config
         if utterance.suppress_system_prompt:
             return dataclasses.replace(cfg, system_prompt="") if cfg.system_prompt else cfg
         committed = utterance.transcript.committed
@@ -1727,10 +1739,7 @@ class PartialEngine:
         asr_spec_valid = (
             spec is not None
             and spec.last_voice_at == utterance.last_voice_at
-            and spec.system_prompt == effective_cfg.system_prompt
-            and spec.oral_polish_enabled == cfg.oral_polish_enabled
-            and (not spec.output_language or spec.output_language == cfg.effective_output_language())
-            and (not spec.translation_domain or spec.translation_domain == current_domain)
+            and spec.matches_config(cfg, effective_cfg.system_prompt, current_domain)
         )
         if not asr_spec_valid:
             return True
@@ -1765,12 +1774,14 @@ class PartialEngine:
     ) -> None:
         """Two-stage speculative prefetch: Stage 1 runs fast ASR at 0.32s silence; Stage 2 runs
         OralPolisher/translation only after confirming no new speech arrived and within the lead window."""
-        cfg = self._config
+        # IPC may switch languages while decoding. Never stamp an old
+        # hypothesis with the new language or prompt at the end of prefetch.
+        cfg = dataclasses.replace(self._config)
         final_blocks = self._final_audio_blocks(utterance)
         if not final_blocks:
             return
         final_audio_seconds = self._audio_seconds(final_blocks)
-        effective_cfg = self._config_for_utterance(utterance)
+        effective_cfg = self._config_for_utterance(utterance, cfg)
         voice_snapshot = utterance.last_voice_at
         current_domain = detect_translation_domain(cfg.session_context) if cfg.translation_active else ""
         existing = utterance.speculative_final
@@ -1778,10 +1789,7 @@ class PartialEngine:
             existing is not None
             and existing.last_voice_at == voice_snapshot
             and existing.final_block_count == len(final_blocks)
-            and existing.system_prompt == effective_cfg.system_prompt
-            and existing.oral_polish_enabled == cfg.oral_polish_enabled
-            and (not existing.output_language or existing.output_language == cfg.effective_output_language())
-            and (not existing.translation_domain or existing.translation_domain == current_domain)
+            and existing.matches_config(cfg, effective_cfg.system_prompt, current_domain)
         )
 
         if reuse_stage1 and existing is not None:
@@ -1822,6 +1830,13 @@ class PartialEngine:
                 elif not recovered_ran:
                     self._reset_streaming_session(session, clear_gpu_cache=False)
 
+            # A settings change during decode invalidates this draft as well
+            # as its final. Do not publish it under the new language route.
+            if (cfg.language != self._config.language
+                    or cfg.effective_output_language() != self._config.effective_output_language()
+                    or cfg.system_prompt != self._config.system_prompt):
+                utterance.speculative_final = None
+                return
             # Refresh live partial text with the clean trimmed hypothesis so semantic endpointing sees closing punctuation.
             if hypothesis and not is_echo:
                 utterance.last_partial_at = called_at
@@ -1870,6 +1885,7 @@ class PartialEngine:
             cached_blocks=cached_blocks,
             output_language=cfg.effective_output_language(),
             translation_domain=current_domain,
+            input_language=cfg.language,
         )
         logger.debug(
             "speculative_prefetch u=%s stage2=%s asr_ms=%.1f polish_ms=%.1f",
@@ -1914,10 +1930,7 @@ class PartialEngine:
             spec is not None
             and spec.last_voice_at == utterance.last_voice_at
             and spec.final_block_count == len(final_blocks)
-            and spec.system_prompt == effective_cfg.system_prompt
-            and spec.oral_polish_enabled == cfg.oral_polish_enabled
-            and (not spec.output_language or spec.output_language == cfg.effective_output_language())
-            and (not spec.translation_domain or spec.translation_domain == current_domain)
+            and spec.matches_config(cfg, effective_cfg.system_prompt, current_domain)
         )
         speculative_hit = spec_asr_hit and (
             not cfg.requires_post_processor_llm
@@ -2002,7 +2015,7 @@ class PartialEngine:
                 if self._catching_up and not cfg.translation_active:
                     polish_res = PolishResult(clean_oral_rules(final_text) or final_text, "rules_only", "backlog", 0.0)
                 else:
-                    if cfg.translation_active or len(compact_text(final_text)) >= max(1, cfg.oral_polish_min_chars):
+                    if cfg.translation_active or needs_polish_model(clean_oral_rules(final_text), cfg):
                         on_polishing = getattr(self._callback, "on_polishing", None)
                         if callable(on_polishing):
                             on_polishing(utterance.utterance_id)

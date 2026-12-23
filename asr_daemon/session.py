@@ -8,6 +8,7 @@ import uuid
 from typing import Callable
 
 from asr.config import AsrConfig
+from asr.dictation_terms import merge_terms, topic_terms
 from asr.oral_polisher import normalize_output_language
 from asr.partial_engine import EventCallback, PartialEngine
 
@@ -31,16 +32,24 @@ class SessionController(EventCallback):
         self._session_context = ""
         self._session_window_context = ""
         self._previous_final_text = ""
+        self._recent_topics: tuple[tuple[str, ...], ...] = ()
         self._pending_source_final: tuple[int, str] | None = None
 
     @property
     def session_id(self) -> str | None:
         return self._session_id
 
-    def update_base_context(self, base_prompt: str) -> None:
-        self._base_system_prompt = base_prompt.strip()
+    def update_base_context(self, base_prompt: str | None = None, *, language_changed: bool = False) -> None:
+        """Refresh once after all fields of a full or incremental config update."""
+        if base_prompt is not None:
+            self._base_system_prompt = base_prompt.strip()
+            logger.info("base_context_updated chars=%s", len(self._base_system_prompt))
+        if language_changed or self._config.translation_active:
+            self._recent_topics = ()
+        if language_changed:
+            self._previous_final_text = ""
+            self._pending_source_final = None
         self._apply_dynamic_system_prompt()
-        logger.info("base_context_updated chars=%s", len(self._base_system_prompt))
 
     def start_session(
         self,
@@ -76,6 +85,7 @@ class SessionController(EventCallback):
                 sync_fn()
 
         self._previous_final_text = ""
+        self._recent_topics = ()
         self._pending_source_final = None
         self._session_context = self._normalize_session_context(session_context)
         self._session_window_context = self._extract_window_context(self._session_context)
@@ -318,6 +328,7 @@ class SessionController(EventCallback):
 
     def _reset_previous_final_context(self) -> None:
         self._previous_final_text = ""
+        self._recent_topics = ()
         self._session_context = ""
         self._apply_dynamic_system_prompt()
 
@@ -328,14 +339,25 @@ class SessionController(EventCallback):
         limit = max(0, self._config.previous_final_context_chars)
         normalized = " ".join(text.strip().split())
         self._previous_final_text = normalized[-limit:] if limit > 0 else ""
+        # Only the previous final is needed verbatim. Older entries retain
+        # vocabulary IDs only, and an unrelated sentence ages the history.
+        if limit and self._config.language == "Chinese" and not self._config.translation_active:
+            self._recent_topics = (topic_terms(self._previous_final_text), *self._recent_topics[:2])
+        else:
+            self._recent_topics = ()
         self._apply_dynamic_system_prompt()
         logger.debug("previous final context chars=%s", len(self._previous_final_text))
 
     def _apply_dynamic_system_prompt(self) -> None:
         self._config.session_context = self._session_context or self._session_window_context
         parts: list[str] = []
-        if self._base_system_prompt:
-            parts.append(self._base_system_prompt)
+        base = self._base_system_prompt
+        if self._config.language == "Chinese" and not self._config.translation_active:
+            recent = self._recent_topics if self._config.previous_final_context_enabled else ()
+            hints = next((terms for terms in recent if terms), ())
+            base = merge_terms(base, hints or topic_terms(self._session_window_context))
+        if base:
+            parts.append(base)
         if self._session_context:
             parts.append(self._session_context)
         if self._config.previous_final_context_enabled and self._previous_final_text:

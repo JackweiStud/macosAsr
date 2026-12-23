@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import sys
 import time
 from typing import Callable, Optional
@@ -113,6 +114,21 @@ def is_prompt_echo_hallucination(text: str, system_prompt: str, audio_seconds: f
     for marker in _PROMPT_ECHO_MARKERS:
         if marker in norm_prompt and marker in norm_text:
             matched_markers += 1
+            if marker == HOTWORDS_PREFIX_MARKER:
+                # A merged list can echo starting at a later term, even on long audio.
+                tail = norm_text.split(marker, 1)[1].strip()
+                first_clause = re.split(r"[,，、;；。！？.!?]", tail, maxsplit=1)[0].strip().casefold()
+                first_token = first_clause.split(None, 1)[0] if first_clause else ""
+                prompt_words = {
+                    word.strip().casefold()
+                    for line in system_prompt.splitlines() if line.startswith(marker)
+                    for word in re.split(r"[,，、;；]", line[len(marker):])
+                    if word.strip()
+                }
+                if (first_clause and first_clause in prompt_words) or (
+                    first_token and first_token in prompt_words
+                ):
+                    return True
             prompt_tail = compact_text(norm_prompt.split(marker, 1)[1])[:6]
             text_tail = compact_text(norm_text.split(marker, 1)[1])
             if len(prompt_tail) >= 3 and text_tail.startswith(prompt_tail[:3]):

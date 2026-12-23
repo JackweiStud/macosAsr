@@ -288,6 +288,9 @@ class DaemonServer:
     def _apply_config_update(self, msg: dict) -> None:
         """热更新断句等待、live 刷新、自定义热词、顺稿开关与输出语言；立即写回内存中的 AsrConfig。"""
         post_processor_changed = False
+        old_language = self._config.language
+        old_output = self._config.effective_output_language()
+        formatted = None
         if msg.get("input_device_changed") is True and self._engine is not None:
             self._engine.input_device_changed()
         if "partial_interval_seconds" in msg:
@@ -319,10 +322,6 @@ class DaemonServer:
             raw_hotwords = msg.get("custom_hotwords")
             if isinstance(raw_hotwords, str):
                 formatted = format_hotwords_prompt(raw_hotwords)
-                if self._session is not None:
-                    self._session.update_base_context(formatted)
-                else:
-                    self._config.system_prompt = formatted
             else:
                 logger.warning("config_update ignored non-string custom_hotwords")
         if "oral_polish_enabled" in msg:
@@ -339,6 +338,12 @@ class DaemonServer:
                 os.environ["MACOSASR_HF_ENDPOINT_MODE"] = normalized_hf
             else:
                 logger.warning("config_update ignored invalid hf_endpoint_mode=%r", msg.get("hf_endpoint_mode"))
+        input_changed = old_language != self._config.language
+        if formatted is not None or input_changed or old_output != self._config.effective_output_language():
+            if self._session is not None:
+                self._session.update_base_context(formatted, language_changed=input_changed)
+            elif formatted is not None:
+                self._config.system_prompt = formatted
         if post_processor_changed and self._engine is not None:
             sync_fn = getattr(self._engine, "sync_post_processor", None)
             if callable(sync_fn):

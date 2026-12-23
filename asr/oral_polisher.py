@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from asr.asr_core import compact_text, normalize_text
 from asr.config import AsrConfig
+from asr.dictation_safety import literals, validate_edits
 
 logger = logging.getLogger(__name__)
 
@@ -449,7 +450,15 @@ def clean_oral_rules(text: str) -> str:
     cleaned = _PUNCT_STUTTER_RE.sub(r"\1", cleaned)
     cleaned = _MULTI_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = _COMMA_BEFORE_PERIOD_RE.sub(r"\1", cleaned)
-    return normalize_text(cleaned)
+    cleaned = normalize_text(cleaned)
+    if cleaned != text and literals(text) != literals(cleaned):
+        return text
+    return cleaned
+
+
+def needs_polish_model(cleaned: str, config: AsrConfig) -> bool:
+    """Use the same pre-model source for the HUD and the finalization gate."""
+    return config.oral_polish_enabled and len(compact_text(cleaned)) >= max(1, config.oral_polish_min_chars)
 
 
 _TEXT_TAG_RE = re.compile(r"</?(?:text|source)>", re.IGNORECASE)
@@ -517,7 +526,12 @@ def _project_tail_logits(model: Any, hidden: Any) -> Any:
     return model.model.embed_tokens.as_linear(hidden)
 
 
-def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
+def validate_polished_output(
+    original: str,
+    candidate: str,
+    *,
+    extra_brands: frozenset[str] | None = None,
+) -> tuple[bool, str]:
     """Hard invariant check preventing truncation, expansion, or term corruption."""
     orig_compact = compact_text(original)
     cand_compact = compact_text(candidate)
@@ -544,6 +558,13 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
         if token not in cand_lower and (not token_compact or token_compact not in cand_compact_lower):
             return False, "lost_protected_token"
 
+    brands = _CORE_PROTECTED_BRANDS | extra_brands if extra_brands else _CORE_PROTECTED_BRANDS
+    reason = validate_edits(original, candidate, brands)
+    if reason:
+        return False, reason
+    if cand_compact.startswith(orig_compact) and cand_len > orig_len:
+        return False, "appended_text"
+
     orig_counts = Counter(orig_compact.lower())
     cand_counts = Counter(cand_compact.lower())
     shared = sum(min(count, orig_counts[ch]) for ch, count in cand_counts.items())
@@ -554,19 +575,20 @@ def validate_polished_output(original: str, candidate: str) -> tuple[bool, str]:
 
 
 def _extract_hotword_terms(system_prompt: str | None) -> frozenset[str]:
-    """Extract lowercased ASCII terms declared in the user's custom hotwords prompt line."""
+    """Extract lowercased ASCII terms declared in the user's custom hotwords prompt lines."""
     if not system_prompt:
         return frozenset()
+    terms: set[str] = set()
     for line in system_prompt.splitlines():
         stripped = line.strip()
         if stripped.startswith("常用术语："):
             payload = stripped[len("常用术语："):]
-            return frozenset(
+            terms.update(
                 match.rstrip(".-").lower()
                 for match in _ASCII_TOKEN_RE.findall(payload)
                 if len(match.rstrip(".-")) >= 2
             )
-    return frozenset()
+    return frozenset(terms)
 
 
 def _extract_translation_protected_tokens(
@@ -1605,7 +1627,7 @@ class OralPolisher:
                 elapsed_ms=(time.perf_counter() - start) * 1000.0,
             )
 
-        if len(compact_text(rule_cleaned)) < max(1, config.oral_polish_min_chars):
+        if not needs_polish_model(rule_cleaned, config):
             return PolishResult(
                 text=rule_cleaned,
                 mode="rules_only",
@@ -1635,7 +1657,8 @@ class OralPolisher:
             )
 
         candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
-        ok, reason = validate_polished_output(rule_cleaned, candidate)
+        extra_brands = _extract_hotword_terms(getattr(config, "system_prompt", ""))
+        ok, reason = validate_polished_output(rule_cleaned, candidate, extra_brands=extra_brands)
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         if not ok:
             logger.warning("oral_polisher rejected reason=%s elapsed_ms=%.1f", reason, elapsed_ms)
