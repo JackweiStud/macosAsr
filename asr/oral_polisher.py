@@ -551,7 +551,6 @@ def validate_polished_output(
         if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
             return False, "meta_prefix"
 
-    cand_lower = candidate.lower()
     cand_compact_lower = cand_compact.lower()
     for token in _extract_protected_tokens(original):
         token_compact = compact_text(token).lower()
@@ -833,6 +832,8 @@ def validate_translated_output(
 class OralPolisher:
     """Worker-thread local MLX LLM oral polisher with lazy load and explicit unload."""
 
+    _MAX_MODE_PREFIX_CACHES = 2
+
     def __init__(
         self,
         *,
@@ -952,7 +953,7 @@ class OralPolisher:
             return True
         if self._loader is None and self._resolve_local_cache(model_id) is None:
             return False
-        loaded = self._ensure_loaded(model_id)
+        loaded = self._ensure_loaded(model_id, warm_polish=(target_language is None))
         if loaded and target_language and mode_key and self._loader is None and self._generator is None:
             self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         return loaded
@@ -973,13 +974,21 @@ class OralPolisher:
             if target_language
             else None
         )
-        loaded = self._ensure_loaded(model_id)
+        loaded = self._ensure_loaded(model_id, warm_polish=(target_language is None))
         if loaded and target_language and mode_key and self._loader is None and self._generator is None:
             self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         return loaded
 
-    def _ensure_loaded(self, model_id: str) -> bool:
+    def _ensure_loaded(
+        self,
+        model_id: str,
+        *,
+        warm_polish: bool = True,
+        hf_endpoint_mode: str | None = None,
+    ) -> bool:
         if self._model is not None and self._model_id == model_id:
+            if warm_polish and self._prefix_cache_states is None and self._loader is None and self._generator is None:
+                self._prepare_prefix_cache_and_warmup()
             return True
         if self._load_failed_for == model_id:
             return False
@@ -999,7 +1008,10 @@ class OralPolisher:
                 else:
                     from asr.model_download import resolve_or_download_model
 
-                    resolved = self._resolve_local_cache(model_id) or resolve_or_download_model(model_id)
+                    resolved = self._resolve_local_cache(model_id) or resolve_or_download_model(
+                        model_id,
+                        hf_endpoint_mode=hf_endpoint_mode,
+                    )
                 from mlx_lm import load as load_lm
 
                 model, tokenizer = load_lm(resolved)
@@ -1016,7 +1028,7 @@ class OralPolisher:
         self._prompt_suffix = None
         self._mode_prefix_caches.clear()
         self._last_activity_at = None
-        if self._loader is None and self._generator is None:
+        if warm_polish and self._loader is None and self._generator is None:
             self._prepare_prefix_cache_and_warmup()
         self._last_activity_at = time.perf_counter()
         logger.info(
@@ -1030,30 +1042,10 @@ class OralPolisher:
     def _prepare_prefix_cache_and_warmup(self) -> None:
         """Pre-evaluate system + few-shot KV states once and compile Metal kernels."""
         try:
-            import mlx.core as mx
-            from mlx_lm import generate as lm_generate
-            from mlx_lm.models.cache import make_prompt_cache
-            from mlx_lm.sample_utils import make_sampler
-
-            template = self._build_prompt(_PROMPT_SPLIT_SENTINEL)
-            if _PROMPT_SPLIT_SENTINEL not in template:
+            entry = self._ensure_mode_prefix_cache("polish")
+            if entry is None:
                 return
-            prefix_part, suffix_part = template.split(_PROMPT_SPLIT_SENTINEL, 1)
-            prefix_tokens = self._tokenizer.encode(prefix_part)
-            if not prefix_tokens:
-                return
-
-            base_cache = make_prompt_cache(self._model)
-            self._model(mx.array([prefix_tokens]), cache=base_cache)
-            frozen_states = [
-                (mx.array(k), mx.array(v))
-                for k, v in (layer_cache.state for layer_cache in base_cache)
-            ]
-            mx.eval([arr for pair in frozen_states for arr in pair])
-            self._prefix_cache_states = frozen_states
-            self._prompt_suffix = suffix_part
-            self._mode_prefix_caches["polish"] = (frozen_states, suffix_part)
-
+            self._prefix_cache_states, self._prompt_suffix = entry
             # Warm up the 1-pass copy-speculative path so Metal shaders are compiled before utterance #1.
             self._generate_copy_speculative("测试预热句子。", max_tokens=16)
         except Exception:
@@ -1077,6 +1069,10 @@ class OralPolisher:
     ) -> tuple[list[tuple[Any, Any]], str] | None:
         cached = self._mode_prefix_caches.get(mode_key)
         if cached is not None:
+            # Refresh LRU recency order.
+            self._mode_prefix_caches[mode_key] = self._mode_prefix_caches.pop(mode_key)
+            if mode_key == "polish":
+                self._prefix_cache_states, self._prompt_suffix = cached
             return cached
         if self._model is None or self._tokenizer is None:
             return None
@@ -1103,7 +1099,15 @@ class OralPolisher:
             ]
             mx.eval([arr for pair in frozen_states for arr in pair])
             entry = (frozen_states, suffix_part)
+            while len(self._mode_prefix_caches) >= self._MAX_MODE_PREFIX_CACHES:
+                evicted_key = next(iter(self._mode_prefix_caches))
+                self._mode_prefix_caches.pop(evicted_key, None)
+                if evicted_key == "polish":
+                    self._prefix_cache_states = None
+                    self._prompt_suffix = None
             self._mode_prefix_caches[mode_key] = entry
+            if mode_key == "polish":
+                self._prefix_cache_states, self._prompt_suffix = entry
             return entry
         except Exception:
             logger.debug("oral_polisher prefix cache build failed mode=%s", mode_key, exc_info=True)
@@ -1294,12 +1298,7 @@ class OralPolisher:
         if inner_backbone is None:
             raise AttributeError("model does not expose .model backbone for speculative tail projection")
 
-        raw_eos = getattr(tok, "eos_token_ids", None)
-        if raw_eos:
-            eos_ids = {int(t) for t in raw_eos}
-        else:
-            eos_tok = getattr(tok, "eos_token_id", None)
-            eos_ids = {int(eos_tok)} if eos_tok is not None else set()
+        eos_ids = self._eos_token_ids()
 
         src_tokens = [int(t) for t in tok.encode(text, add_special_tokens=False)]
         user_tokens = [int(t) for t in tok.encode(text + self._prompt_suffix, add_special_tokens=False)]
@@ -1382,6 +1381,8 @@ class OralPolisher:
         from mlx_lm import generate as lm_generate
         from mlx_lm.sample_utils import make_sampler
 
+        if self._prefix_cache_states is None or self._prompt_suffix is None:
+            self._ensure_mode_prefix_cache("polish")
         if self._prefix_cache_states is not None and self._prompt_suffix is not None:
             try:
                 return self._generate_copy_speculative(text, max_tokens=max_tokens)
@@ -1484,7 +1485,11 @@ class OralPolisher:
             )
 
         model_id = config.oral_polish_model.strip()
-        if not model_id or not self._ensure_loaded(model_id):
+        if not model_id or not self._ensure_loaded(
+            model_id,
+            warm_polish=False,
+            hf_endpoint_mode=config.hf_endpoint_mode,
+        ):
             return PolishResult(
                 text=rule_cleaned,
                 mode="fallback_rules",
@@ -1636,7 +1641,11 @@ class OralPolisher:
             )
 
         model_id = config.oral_polish_model.strip()
-        if not model_id or not self._ensure_loaded(model_id):
+        if not model_id or not self._ensure_loaded(
+            model_id,
+            warm_polish=True,
+            hf_endpoint_mode=config.hf_endpoint_mode,
+        ):
             return PolishResult(
                 text=rule_cleaned,
                 mode="fallback_rules",

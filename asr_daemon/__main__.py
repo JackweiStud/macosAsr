@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
-import sys
 from pathlib import Path
 
 from asr.asr_core import format_hotwords_prompt
 from asr.config import AsrConfig, normalize_hf_endpoint_mode
 from asr.oral_polisher import normalize_output_language
-from asr.run_utils import DEFAULT_DAEMON_LOG, PROJECT_ROOT, setup_tee
+from asr.run_utils import DEFAULT_DAEMON_LOG, PROJECT_ROOT, flush_tee, setup_tee
 from asr_daemon.server import DaemonServer
 
 
@@ -166,34 +166,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-
-    def _log_filter(line: str) -> bool:
-        """跳过模型下载进度条等 stdout 噪音，仍写入 log 文件。"""
-        noisy = (
-            "Fetching ",
-            "Download complete",
-            "Downloading (",
-            "Loading model:",
-            "|########",
-            "\r",
-        )
-        return not any(token in line for token in noisy)
-
-    setup_tee(args.log_file, console_filter=_log_filter)
+    log_writer = setup_tee(args.log_file)
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    # 减少 daemon.log 噪音：不记录 HTTP 请求与模型下载进度条
+    # 减少 daemon.log 噪音：不记录 HTTP 请求与非字节级下载进度条
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("huggingface_hub").setLevel(logging.WARNING)
     logging.getLogger("filelock").setLevel(logging.WARNING)
 
-    import os
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    os.environ.setdefault("TQDM_DISABLE", "1")
 
     config = AsrConfig()
     if args.model:
@@ -206,18 +191,22 @@ def main(argv: list[str] | None = None) -> int:
 
     server = DaemonServer(args.socket, config, skip_model=args.skip_model)
 
-    def _shutdown(*_sig):  # pragma: no cover
-        logging.info("shutdown signal received")
-        server.stop()
-        sys.exit(0)
+    def _on_signal(*_sig):  # pragma: no cover
+        # Signal-safe: never acquire logging or server locks inside a signal handler.
+        server.request_stop()
 
-    signal.signal(signal.SIGINT, _shutdown)
-    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
 
     try:
         server.start()
     except KeyboardInterrupt:
+        server.request_stop()
+    finally:
         server.stop()
+        flush_tee()
+        if log_writer is not None:
+            log_writer.close()
     return 0
 
 

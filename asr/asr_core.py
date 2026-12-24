@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
-import sys
 import time
-from typing import Callable, Optional
 
 import numpy as np
 
@@ -20,7 +18,7 @@ except ImportError:  # pragma: no cover
 
 try:
     from mlx_audio.stt import load as load_asr_model
-except ImportError as exc:  # pragma: no cover
+except (ImportError, RuntimeError) as exc:  # pragma: no cover
     load_asr_model = None
     _IMPORT_ERROR = exc
 else:
@@ -61,13 +59,12 @@ def require_runtime_dependencies() -> None:
         )
 
 
-def list_devices() -> None:
-    require_runtime_dependencies()
-    assert sd is not None
-    print(sd.query_devices())
-
-
-def load_model(model_name: str, *, on_progress: ProgressCallback | None = None):
+def load_model(
+    model_name: str,
+    *,
+    on_progress: ProgressCallback | None = None,
+    hf_endpoint_mode: str | None = None,
+):
     if load_asr_model is None:
         raise RuntimeError(
             "mlx_audio is not installed or failed to import.\n"
@@ -76,24 +73,17 @@ def load_model(model_name: str, *, on_progress: ProgressCallback | None = None):
     print(f"Loading model: {model_name}")
     resolved = model_name
     try:
-        resolved = resolve_or_download_model(model_name, on_progress=on_progress)
+        resolved = resolve_or_download_model(
+            model_name,
+            on_progress=on_progress,
+            hf_endpoint_mode=hf_endpoint_mode,
+        )
     except Exception:
         # Preserve original mlx_audio loading fallback if pre-resolution fails.
         resolved = model_name
     if on_progress is not None:
         on_progress("loading", None, 0, 0)
     return load_asr_model(resolved)
-
-
-def current_rss_mib() -> Optional[float]:
-    try:
-        import resource
-    except ImportError:
-        return None
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if sys.platform == "darwin":
-        return rss / (1024.0 * 1024.0)
-    return rss / 1024.0
 
 
 CONTEXT_PREFIX_MARKER = "前文："

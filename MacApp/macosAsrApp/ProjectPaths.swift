@@ -86,15 +86,6 @@ enum ProjectPaths {
         return .failure(.repositoryNotFound)
     }
 
-    static var repoRoot: URL {
-        switch locateRepoRoot() {
-        case let .success(url):
-            return url
-        case let .failure(error):
-            fatalError(error.localizedDescription)
-        }
-    }
-
     private static var runtimeBaseDir: URL {
         if isStandaloneBundle {
             return appSupportDir

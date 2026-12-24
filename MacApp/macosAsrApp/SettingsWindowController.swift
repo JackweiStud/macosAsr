@@ -45,13 +45,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     )
     private let hfEndpointPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
 
+    private static let preferredContentWidth: CGFloat = 560
+    private static let fullContentHeight: CGFloat = 820
+
     private init() {
+        let visibleHeight = NSScreen.main?.visibleFrame.height ?? 900
+        let initialHeight = min(Self.fullContentHeight, max(520, visibleHeight - 60))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 806),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: Self.preferredContentWidth, height: initialHeight),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: false
         )
+        window.minSize = NSSize(width: Self.preferredContentWidth, height: 520)
+        window.maxSize = NSSize(width: Self.preferredContentWidth, height: Self.fullContentHeight)
         window.title = "macosAsr Settings"
         window.center()
         super.init(window: window)
@@ -92,7 +99,30 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     // MARK: - UI
 
     private func setupContent() {
-        guard let contentView = window?.contentView else { return }
+        guard let windowContent = window?.contentView else { return }
+
+        let outerScroll = NSScrollView()
+        outerScroll.hasVerticalScroller = true
+        outerScroll.autohidesScrollers = true
+        outerScroll.drawsBackground = false
+        outerScroll.borderType = .noBorder
+        outerScroll.translatesAutoresizingMaskIntoConstraints = false
+        windowContent.addSubview(outerScroll)
+        NSLayoutConstraint.activate([
+            outerScroll.topAnchor.constraint(equalTo: windowContent.topAnchor),
+            outerScroll.leadingAnchor.constraint(equalTo: windowContent.leadingAnchor),
+            outerScroll.trailingAnchor.constraint(equalTo: windowContent.trailingAnchor),
+            outerScroll.bottomAnchor.constraint(equalTo: windowContent.bottomAnchor),
+        ])
+
+        let contentView = _FlippedSettingsDocumentView(
+            frame: NSRect(x: 0, y: 0, width: Self.preferredContentWidth, height: Self.fullContentHeight)
+        )
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        outerScroll.documentView = contentView
+        NSLayoutConstraint.activate([
+            contentView.widthAnchor.constraint(equalTo: outerScroll.contentView.widthAnchor),
+        ])
 
         let label = NSTextField(labelWithString: "Recognition language:")
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -392,6 +422,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             hfEndpointPopUp.centerYAnchor.constraint(equalTo: hfEndpointLabel.centerYAnchor),
             hfEndpointPopUp.leadingAnchor.constraint(equalTo: asrModelPopUp.leadingAnchor),
             hfEndpointPopUp.widthAnchor.constraint(equalTo: asrModelPopUp.widthAnchor),
+            hfEndpointPopUp.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -24),
         ])
     }
 
@@ -578,4 +609,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         }
         popup.selectItem(at: 0)
     }
+}
+
+private final class _FlippedSettingsDocumentView: NSView {
+    override var isFlipped: Bool { true }
 }

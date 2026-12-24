@@ -12,15 +12,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Swift compile + self-test
-        run: ./scripts/test_p0c.sh
+      - name: Swift compile + self-tests
+        run: |
+          ./scripts/test_p0c.sh
+          ./scripts/test_session_manager.sh
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Python smoke (imports, no model)
+      - name: Python smoke & unit tests
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
@@ -28,3 +30,4 @@ jobs:
           pip install -r requirements.txt
           python -c "from asr.config import AsrConfig; c=AsrConfig(); assert c.partial_interval_seconds == 0.5"
           python -m asr_daemon --help
+          python -m unittest discover -s tests -p "test_*.py" -v

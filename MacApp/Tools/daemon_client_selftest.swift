@@ -108,7 +108,8 @@ struct DaemonClientSelfTest {
             _ = setsockopt(peer, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
             var pending = Data()
             var bytes = [UInt8](repeating: 0, count: 4096)
-            while commandsB.get().count < 2 {
+            var handled = 0
+            while handled < 22 {
                 let count = read(peer, &bytes, bytes.count)
                 if count <= 0 { serverErrors.mutate { $0.append("B closed before receiving commands") }; return }
                 pending.append(contentsOf: bytes.prefix(count))
@@ -120,10 +121,31 @@ struct DaemonClientSelfTest {
                         serverErrors.mutate { $0.append("invalid command JSON") }; return
                     }
                     commandsB.mutate { $0.append(object) }
+                    handled += 1
                     let command = object["cmd"] as? String
-                    let type = command == "ping" ? "pong" : "config_updated"
-                    if !writeEvent(peer, ["protocol": 1, "type": type, "model_loaded": true, "calibrated": true]) {
-                        serverErrors.mutate { $0.append("B reply failed") }; return
+                    if command == "send_utf8_boundary" {
+                        // Craft >4096-byte JSON with multi-byte Chinese UTF-8 spanning the 4096-byte boundary.
+                        let text = String(repeating: "中文边界测试数据", count: 260) // ~6240 UTF-8 bytes
+                        let payload: [String: Any] = ["protocol": 1, "type": "final", "text": text]
+                        guard let raw = try? JSONSerialization.data(withJSONObject: payload) else {
+                            serverErrors.mutate { $0.append("failed to encode utf8 payload") }; return
+                        }
+                        let framed = raw + Data([10])
+                        // Deliberately split inside a 3-byte Chinese UTF-8 sequence around byte 4096.
+                        let splitAt = min(4096, framed.count - 1)
+                        let part1 = framed.prefix(splitAt)
+                        let part2 = framed.dropFirst(splitAt)
+                        let ok1 = part1.withUnsafeBytes { Darwin.write(peer, $0.baseAddress!, $0.count) == part1.count }
+                        usleep(10_000)
+                        let ok2 = part2.withUnsafeBytes { Darwin.write(peer, $0.baseAddress!, $0.count) == part2.count }
+                        if !(ok1 && ok2) {
+                            serverErrors.mutate { $0.append("B split utf8 reply failed") }; return
+                        }
+                    } else {
+                        let type = command == "ping" ? "pong" : "config_updated"
+                        if !writeEvent(peer, ["protocol": 1, "type": type, "model_loaded": true, "calibrated": true]) {
+                            serverErrors.mutate { $0.append("B reply failed") }; return
+                        }
                     }
                 }
             }
@@ -132,6 +154,7 @@ struct DaemonClientSelfTest {
 
         let client = DaemonClient()
         var events: [String] = []
+        var receivedFinals: [String] = []
         var failures: [String] = []
         var callbackOffMain = false
         var pingConfirmed = false
@@ -140,6 +163,9 @@ struct DaemonClientSelfTest {
         client.onEvent = { event in
             callbackOffMain = callbackOffMain || !Thread.isMainThread
             events.append(event.type)
+            if event.type == "final", let text = event.text {
+                receivedFinals.append(text)
+            }
         }
         client.onConnectionFailure = { error in
             callbackOffMain = callbackOffMain || !Thread.isMainThread
@@ -174,13 +200,63 @@ struct DaemonClientSelfTest {
         check(events == ["pong", "config_updated"] && !callbackOffMain, "normal events/ping did not arrive on main")
         print("PASS: real ping/config JSON and ordered main-thread callbacks")
 
+        // Case 4: 19 additional sequential pings must release prior ping closures immediately (no chaining or timer retention).
+        let eventsBeforePings = events.count
+        var pongCount = 0
+        final class PingSentinel {}
+        struct WeakSentinel { weak var value: PingSentinel? }
+        var weakSentinels: [WeakSentinel] = []
+        for _ in 0 ..< 19 {
+            var gotOne = false
+            do {
+                let sentinel = PingSentinel()
+                weakSentinels.append(WeakSentinel(value: sentinel))
+                client.ping { result in
+                    _ = sentinel
+                    callbackOffMain = callbackOffMain || !Thread.isMainThread
+                    if case .success(let ev) = result, ev.type == "pong" {
+                        pongCount += 1
+                        gotOne = true
+                    }
+                }
+            }
+            pump(until: { gotOne }, "sequential ping did not receive pong")
+        }
+        check(pongCount == 19, "expected 19 sequential pongs, got \(pongCount)")
+        check(events.count == eventsBeforePings + 19, "ping stacked onEvent closures: expected \(eventsBeforePings + 19) events, got \(events.count)")
+        check(client.pendingPingCountForTesting == 0, "completed pings left pending handlers: \(client.pendingPingCountForTesting)")
+        let retainedAfterPongs = weakSentinels.compactMap { $0.value }.count
+        check(retainedAfterPongs == 0, "completed ping closures were still retained (\(retainedAfterPongs)/19)")
+        print("PASS: repeated pings release prior closures immediately and leave zero pending handlers")
+
+        // Case 5: Multi-byte Chinese UTF-8 spanning 4096-byte socket boundary arrives intact without U+FFFD.
+        client.send(cmd: "send_utf8_boundary")
+        pump(until: { receivedFinals.count == 1 }, "did not receive >4KB split UTF-8 final event")
+        let expectedChinese = String(repeating: "中文边界测试数据", count: 260)
+        check(receivedFinals[0] == expectedChinese, "split UTF-8 Chinese payload was corrupted")
+        check(!receivedFinals[0].contains("\u{FFFD}"), "UTF-8 replacement character U+FFFD found")
+        print("PASS: >4KB split multi-byte UTF-8 Chinese payload decodes without corruption")
+
+        // Case 6: An in-flight ping cancelled by peer EOF/disconnect also releases its closure and clears state.
+        var disconnectSentinel = WeakSentinel(value: nil)
+        var cancelledByDisconnect = false
+        do {
+            let sentinel = PingSentinel()
+            disconnectSentinel = WeakSentinel(value: sentinel)
+            client.ping { result in
+                _ = sentinel
+                if case .failure = result { cancelledByDisconnect = true }
+            }
+        }
         closeB.signal()
-        pump(until: { failures.count == 1 }, "current B EOF did not report connection failure")
+        pump(until: { failures.count == 1 && cancelledByDisconnect }, "current B EOF did not report connection failure and cancel pending ping")
         check(!callbackOffMain, "current connection failure callback ran off main")
         client.disconnect()
+        check(client.pendingPingCountForTesting == 0, "disconnect left pending ping handlers")
+        check(disconnectSentinel.value == nil, "disconnect retained cancelled ping closure")
         check(aDone.wait(timeout: .now() + 1) == .success && bDone.wait(timeout: .now() + 1) == .success,
               "fake server threads did not finish")
-        print("PASS: current peer closure reports exactly one main-thread connection failure")
-        print("PASS: production DaemonClient isolated Unix socket self-test (3 cases)")
+        print("PASS: current peer closure reports exactly one main-thread connection failure and frees pending pings")
+        print("PASS: production DaemonClient isolated Unix socket self-test (6 cases)")
     }
 }

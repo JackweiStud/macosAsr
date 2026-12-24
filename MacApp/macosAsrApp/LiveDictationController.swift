@@ -309,6 +309,7 @@ final class LiveDictationController {
     /// Non-blocking recovery notice for the HUD (`(message, canCopy)`).
     var onRecoveryNotice: ((String, Bool) -> Void)?
     private var sessionOpened = false
+    private var pendingTranslationFailureWarnings = 0
 
     init(
         stateMachine: InjectionStateMachine,
@@ -374,7 +375,7 @@ final class LiveDictationController {
                     }
                 }
             case let .targetConflict(reason):
-                let targetChanged = reason == "focus_changed"
+                let targetChanged = reason == "focus_changed" || reason == "post_write_focus_changed"
                 if !textForRecovery.isEmpty {
                     self.recoveryStore.store(text: textForRecovery, utterance: utterance, reason: reason)
                     DispatchQueue.main.async {
@@ -403,6 +404,7 @@ final class LiveDictationController {
 
         DaemonManager.shared.onInjectionSessionStarted = { [weak self, weak stateMachine] sessionID, resumedCutoff in
             self?.sessionOpened = true
+            self?.pendingTranslationFailureWarnings = 0
             self?.onStartFailure = nil
             self?.clearDraftPreview()
             stateMachine?.onSessionStarted(sessionID, discardBefore: resumedCutoff ?? 0)
@@ -412,6 +414,7 @@ final class LiveDictationController {
         }
         DaemonManager.shared.finishInjectionSession = { [weak self, weak stateMachine] sessionID, completion in
             self?.sessionOpened = false
+            self?.pendingTranslationFailureWarnings = 0
             self?.clearDraftPreview()
             guard let stateMachine else {
                 self?.latencyTracker.finishSession(sessionID: sessionID)
@@ -424,6 +427,7 @@ final class LiveDictationController {
             }
         }
         DaemonManager.shared.cancelInjection = { [weak self, weak stateMachine] in
+            self?.pendingTranslationFailureWarnings = 0
             self?.clearDraftPreview()
             self?.recoveryStore.clear(reason: "session_cancelled")
             if let sessionID = stateMachine?.onUserInputInterrupted() {
@@ -435,6 +439,7 @@ final class LiveDictationController {
         }
         DaemonManager.shared.onSessionFailure = { [weak self] message in
             guard let self else { return }
+            self.pendingTranslationFailureWarnings = 0
             self.clearDraftPreview()
             AppLogger.log("live_dictation_failed \(message)", level: "ERROR")
             let onFailure = self.onStartFailure
@@ -493,12 +498,49 @@ final class LiveDictationController {
         onDraftPreviewChanged?(nil)
     }
 
+    private func scheduleTranslationFailureNotice(for cleanup: FilteredDraftCleanupOutcome) {
+        DispatchQueue.main.async { [weak self] in
+            self?.presentTranslationFailureNotice(for: cleanup)
+        }
+    }
+
+    private func presentTranslationFailureNotice(for cleanup: FilteredDraftCleanupOutcome) {
+        precondition(Thread.isMainThread)
+        switch cleanup {
+        case .noDraft, .draftRemoved:
+            onRecoveryNotice?("Translation failed · Nothing inserted", false)
+        case let .draftRetained(outcome):
+            if outcome != .blockedSecureInput {
+                onRecoveryNotice?("Translation failed · Check previous draft", false)
+            }
+        case .cancelled:
+            break
+        }
+    }
+
     private func handle(_ event: DaemonEvent) {
         let sessGen = stateMachine.currentSessionGeneration
         switch event.type {
         case "partial":
             if let text = event.text, !text.isEmpty, let utterance = event.utterance {
-                let stageInHUD = event.translationActive ?? ConfigManager.shared.isCrossLanguageOutput
+                // Stage in HUD whenever either side requires translation OR the route cannot be
+                // confirmed to match the user's current language selection (so late pre-switch
+                // partials with translation_active=false never type source text into the editor).
+                let localCrossLanguage = ConfigManager.shared.isCrossLanguageOutput
+                let daemonCrossLanguage = (event.translationActive == true)
+                let outputLangMismatch: Bool = {
+                    guard let eventOut = event.outputLanguage, !eventOut.isEmpty else { return false }
+                    return eventOut.caseInsensitiveCompare(ConfigManager.shared.outputLanguage) != .orderedSame
+                }()
+                let inputLangMismatch: Bool = {
+                    guard let eventIn = event.inputLanguage, !eventIn.isEmpty else { return false }
+                    return eventIn.caseInsensitiveCompare(ConfigManager.shared.language) != .orderedSame
+                }()
+                let stageInHUD = localCrossLanguage
+                    || daemonCrossLanguage
+                    || outputLangMismatch
+                    || inputLangMismatch
+                    || DaemonManager.shared.isLanguageRouteUnconfirmed
                 latencyTracker.recordReceived(
                     sessionGeneration: sessGen,
                     utterance: utterance,
@@ -517,6 +559,23 @@ final class LiveDictationController {
             }
         case "final":
             if let text = event.text, !text.isEmpty, let utterance = event.utterance {
+                // Guard against a stale final whose produced output_language disagrees with
+                // the user's newly selected output language during a mid-sentence hot-switch.
+                if let eventOutLang = event.outputLanguage,
+                   !eventOutLang.isEmpty,
+                   eventOutLang.caseInsensitiveCompare(ConfigManager.shared.outputLanguage) != .orderedSame
+                {
+                    AppLogger.log(
+                        "dropped_mismatched_final u=\(utterance.utteranceID) event_out=\(eventOutLang) expected_out=\(ConfigManager.shared.outputLanguage)",
+                        level: "WARN"
+                    )
+                    clearDraftPreview()
+                    latencyTracker.recordFiltered(sessionGeneration: sessGen, utterance: utterance)
+                    stateMachine.onFiltered(utterance: utterance) { [weak self] cleanup in
+                        self?.scheduleTranslationFailureNotice(for: cleanup)
+                    }
+                    break
+                }
                 let isTranslate = event.translationActive ?? ConfigManager.shared.isCrossLanguageOutput
                 latencyTracker.recordReceived(
                     sessionGeneration: sessGen,
@@ -531,12 +590,20 @@ final class LiveDictationController {
             }
         case "filtered":
             clearDraftPreview()
-            if event.raw["reason"] as? String == "audio_loss" {
+            let filterReason = event.raw["reason"] as? String
+            if filterReason == "audio_loss" {
                 onRecoveryNotice?("Audio gap · Please repeat the sentence", false)
             }
             if let utterance = event.utterance {
                 latencyTracker.recordFiltered(sessionGeneration: sessGen, utterance: utterance)
-                stateMachine.onFiltered(utterance: utterance)
+                if filterReason == "translation_failed" {
+                    pendingTranslationFailureWarnings += 1
+                    stateMachine.onFiltered(utterance: utterance) { [weak self] cleanup in
+                        self?.scheduleTranslationFailureNotice(for: cleanup)
+                    }
+                } else {
+                    stateMachine.onFiltered(utterance: utterance)
+                }
             }
         case "warning":
             AppLogger.log("daemon_warning \(event.message ?? "?")", level: "WARN")
@@ -544,7 +611,14 @@ final class LiveDictationController {
             case "mic_silent", "mic_switching": onRecoveryNotice?("Reconnecting mic · Check last words", false)
             case "mic_recovered": onRecoveryNotice?("Mic signal restored", false)
             case "audio_loss": onRecoveryNotice?("Audio gap · Please repeat the sentence", false)
-            case "translation_failed": onRecoveryNotice?("Translation failed · Nothing inserted", false)
+            case "translation_failed":
+                if pendingTranslationFailureWarnings > 0 {
+                    pendingTranslationFailureWarnings -= 1
+                } else if stateMachine.hasPendingEditorDraft {
+                    onRecoveryNotice?("Translation failed · Check previous draft", false)
+                } else {
+                    onRecoveryNotice?("Translation failed · Nothing inserted", false)
+                }
             default: break
             }
         case "error":

@@ -145,6 +145,14 @@ final class UnconfirmedTextRecoveryStore {
     }
 }
 
+/// Result of cleaning up any already-written editor draft when an utterance is filtered/rejected.
+enum FilteredDraftCleanupOutcome: Equatable {
+    case noDraft
+    case draftRemoved
+    case draftRetained(TextInjectionOutcome)
+    case cancelled
+}
+
 /// Prefix-diff injection, scoped to the sentence, listening session, and bound target control.
 final class InjectionStateMachine {
     private let injector: TextInjecting
@@ -158,6 +166,7 @@ final class InjectionStateMachine {
     private var settledThroughID = 0
     private var discardedThroughID = 0
     private var lastUserInputAt: TimeInterval = 0
+    private var hasPendingDraftFlag = false
 
     // Only injectionQueue accesses pending text, per-utterance target binding, and conflict locks.
     // Cancellation never waits for that queue.
@@ -168,6 +177,7 @@ final class InjectionStateMachine {
     private var compatibility = TextInputCompatibility()
     private var canRecheckAX = false
     private var stagedInHUDUtterance: DictationUtterance?
+    private var dirtyEditorDraftUtterance: DictationUtterance?
     private var blockedWrite: (utterance: DictationUtterance, outcome: TextInjectionOutcome)?
     private var blockedSecureUtterance: DictationUtterance?
     private var firstWriteRecordedUtterance: DictationUtterance?
@@ -205,6 +215,13 @@ final class InjectionStateMachine {
         stateLock.lock()
         defer { stateLock.unlock() }
         return sessionGeneration
+    }
+
+    /// Lock-only snapshot indicating whether the editor currently has an uncommitted live draft.
+    var hasPendingEditorDraft: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return hasPendingDraftFlag
     }
 
     init(injector: TextInjecting) {
@@ -295,25 +312,48 @@ final class InjectionStateMachine {
         }
     }
 
-    func onFiltered(utterance: DictationUtterance) {
-        guard let (token, sessGen) = captureToken(for: utterance, settles: true) else { return }
+    func onFiltered(utterance: DictationUtterance, completion: ((FilteredDraftCleanupOutcome) -> Void)? = nil) {
+        guard let (token, sessGen) = captureToken(for: utterance, settles: true) else {
+            completion?(.cancelled)
+            return
+        }
         runOnInjectionQueue {
-            guard self.isCurrent(utterance, token: token) else { return }
+            guard self.isCurrent(utterance, token: token) else {
+                completion?(.cancelled)
+                return
+            }
+            // HUD preview state and written editor draft are tracked independently:
+            // switching to HUD preview mid-utterance does NOT erase an earlier live draft in the editor.
             if self.stagedInHUDUtterance == utterance {
                 self.stagedInHUDUtterance = nil
                 self.onUnverifiableDraftPreview?(nil)
+            }
+            // Check prior write exceptions FIRST: when an earlier partial failed/conflicted after writing
+            // (or during an uncertain write), clearPending() cleared pendingText to forbid blind deletion,
+            // while preserving blockedSecureUtterance / blockedWrite / dirtyEditorDraftUtterance.
+            if self.blockedSecureUtterance == utterance {
                 self.clearPending()
                 self.clearUtteranceBinding(for: utterance)
+                completion?(.draftRetained(.blockedSecureInput))
                 return
             }
-            guard self.pendingUtterance == utterance else {
-                self.clearUtteranceBinding(for: utterance)
-                return
-            }
-            // Never attempt draft deletion if this utterance already conflicted or hit secure input.
-            if self.blockedWrite?.utterance == utterance || self.blockedSecureUtterance == utterance {
+            if let blocked = self.blockedWrite, blocked.utterance == utterance {
+                let hadDraft = (self.dirtyEditorDraftUtterance == utterance)
+                    || (self.pendingUtterance == utterance && !self.pendingText.isEmpty)
                 self.clearPending()
                 self.clearUtteranceBinding(for: utterance)
+                completion?(hadDraft ? .draftRetained(blocked.outcome) : .noDraft)
+                return
+            }
+            guard self.pendingUtterance == utterance, !self.pendingText.isEmpty else {
+                let hadUncertainDraft = (self.dirtyEditorDraftUtterance == utterance)
+                self.clearPending()
+                self.clearUtteranceBinding(for: utterance)
+                completion?(
+                    hadUncertainDraft
+                        ? .draftRetained(.writeUncertain(reason: "unconfirmed_prior_draft"))
+                        : .noDraft
+                )
                 return
             }
             let toRemove = self.pendingText
@@ -321,7 +361,13 @@ final class InjectionStateMachine {
             let outcome = self.injector.removeDraftChecked(removedSuffix: toRemove, target: target) {
                 self.isCurrent(utterance, token: token)
             }
-            if outcome != .succeeded && outcome != .cancelled {
+            let cleanupOutcome: FilteredDraftCleanupOutcome
+            switch outcome {
+            case .succeeded:
+                cleanupOutcome = .draftRemoved
+            case .cancelled:
+                cleanupOutcome = .cancelled
+            default:
                 if case let .writeUncertain(reason) = outcome, reason.hasPrefix("post_write_"), let target {
                     self.compatibility.deferLiveWrites(for: target)
                 }
@@ -329,9 +375,11 @@ final class InjectionStateMachine {
                 if outcome == .blockedSecureInput {
                     self.onProtectedOutcome?(sessGen, utterance, outcome, false, "")
                 }
+                cleanupOutcome = .draftRetained(outcome)
             }
             self.clearPending()
             self.clearUtteranceBinding(for: utterance)
+            completion?(cleanupOutcome)
         }
     }
 
@@ -423,7 +471,8 @@ final class InjectionStateMachine {
         if blockedSecureUtterance == utterance || blockedWrite?.utterance == utterance {
             return
         }
-        if boundUtterance != utterance {
+        let newlyBound = (boundUtterance != utterance)
+        if newlyBound {
             let probe = prepareBindingIfNeeded(for: utterance)
             if case .blockedSecureInput = probe {
                 blockedSecureUtterance = utterance
@@ -435,7 +484,7 @@ final class InjectionStateMachine {
         }
         // A newly focused web editor can expose its AX text interface a little
         // later. Recheck only once, before any write, for the very same element.
-        if stagedInHUDUtterance == utterance, let original = boundTarget {
+        if !newlyBound, (stagedInHUDUtterance == utterance || previewOnly), let original = boundTarget {
             let mayPromote = canRecheckAX && !previewOnly
             canRecheckAX = false
             switch injector.probeTarget() {
@@ -562,6 +611,10 @@ final class InjectionStateMachine {
         case .succeeded:
             pendingText = decorated
             pendingUtterance = utterance
+            if !decorated.isEmpty {
+                dirtyEditorDraftUtterance = utterance
+            }
+            refreshHasPendingDraftFlag()
             if !decorated.isEmpty && firstWriteRecordedUtterance != utterance {
                 firstWriteRecordedUtterance = utterance
                 let kind = isFinal ? "final" : "partial"
@@ -585,8 +638,14 @@ final class InjectionStateMachine {
             compatibility.deferLiveWrites(for: target)
             AppLogger.log("injection_ax_unsupported u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
         case let .targetConflict(reason):
+            if reason.hasPrefix("post_write_") {
+                dirtyEditorDraftUtterance = utterance
+                refreshHasPendingDraftFlag()
+            }
             AppLogger.log("injection_target_conflict u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
         case let .writeUncertain(reason):
+            dirtyEditorDraftUtterance = utterance
+            refreshHasPendingDraftFlag()
             if reason.hasPrefix("post_write_") { compatibility.deferLiveWrites(for: target) }
             AppLogger.log("injection_write_uncertain u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
         }
@@ -637,6 +696,12 @@ final class InjectionStateMachine {
             stagedInHUDUtterance = nil
             onUnverifiableDraftPreview?(nil)
         }
+        if let dirty = dirtyEditorDraftUtterance, dirty.sessionID == sessionID,
+           dirty.utteranceID <= utteranceID || dirty.startedAt <= cutoff
+        {
+            dirtyEditorDraftUtterance = nil
+            refreshHasPendingDraftFlag()
+        }
         if let bound = boundUtterance, bound.sessionID == sessionID,
            bound.utteranceID <= utteranceID || bound.startedAt <= cutoff
         {
@@ -648,9 +713,21 @@ final class InjectionStateMachine {
         AppLogger.log("injection_pending_discarded_by_user_input")
     }
 
+    private func setHasPendingDraft(_ hasDraft: Bool) {
+        stateLock.lock()
+        hasPendingDraftFlag = hasDraft
+        stateLock.unlock()
+    }
+
+    private func refreshHasPendingDraftFlag() {
+        let active = (pendingUtterance != nil && !pendingText.isEmpty) || dirtyEditorDraftUtterance != nil
+        setHasPendingDraft(active)
+    }
+
     private func clearPending() {
         pendingText = ""
         pendingUtterance = nil
+        refreshHasPendingDraftFlag()
     }
 
     private func clearUtteranceBinding(for utterance: DictationUtterance? = nil) {
@@ -662,6 +739,9 @@ final class InjectionStateMachine {
             if stagedInHUDUtterance == utterance {
                 stagedInHUDUtterance = nil
             }
+            if dirtyEditorDraftUtterance == utterance {
+                dirtyEditorDraftUtterance = nil
+            }
             if blockedWrite?.utterance == utterance { blockedWrite = nil }
             if blockedSecureUtterance == utterance {
                 blockedSecureUtterance = nil
@@ -670,9 +750,11 @@ final class InjectionStateMachine {
             boundUtterance = nil
             boundTarget = nil
             stagedInHUDUtterance = nil
+            dirtyEditorDraftUtterance = nil
             blockedWrite = nil
             blockedSecureUtterance = nil
         }
+        refreshHasPendingDraftFlag()
     }
 
     private func clearLastCommitted() {

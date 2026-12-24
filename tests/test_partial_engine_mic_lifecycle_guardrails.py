@@ -163,7 +163,6 @@ class PartialEngineMicLifecycleGuardrailTests(unittest.TestCase):
         engine.set_listening(True)
         engine._listen_started_at -= 4.0
         engine._last_audio_at -= 3.0
-        engine._max_listen_rms = 0.0
 
         engine._maybe_warn_silent_mic()
         engine._maybe_warn_silent_mic()

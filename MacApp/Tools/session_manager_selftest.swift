@@ -1,3 +1,4 @@
+import ApplicationServices
 import Foundation
 
 private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -14,9 +15,138 @@ private func failed(_ message: String) -> Error {
     NSError(domain: "ManagerSelfTest", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
+/// Deterministic verified-AX + HID backend for full Manager/Controller/InjectionStateMachine integration tests.
+private final class FakeAXBackend: TextInjectionBackend {
+    private let lock = NSLock()
+    var isAccessibilityTrusted: Bool = true
+    var secureEventInput: Bool = false
+    var focusedPID: pid_t = 100
+    var focusedBundleID: String? = "com.apple.Notes"
+    var focusedElementID: String? = "notes-1"
+    var focusedWindowTitle: String? = "Note"
+    var focusedIsSecure: Bool = false
+    var focusedSupportsAtomicAX: Bool = true
+    var focusedAvailable: Bool = true
+    var staleSelectedRangeAfterWrite: Bool = false
+
+    private var _buffer: String = ""
+    private var _selectedRange: CFRange = CFRange(location: 0, length: 0)
+    private var _axWriteCount = 0
+    private var _cgEventTypeCount = 0
+    private var _cgEventBackspaceCount = 0
+    private var _wroteInCurrentCall = false
+
+    var buffer: String { lock.lock(); defer { lock.unlock() }; return _buffer }
+    var axWriteCount: Int { lock.lock(); defer { lock.unlock() }; return _axWriteCount }
+    var cgEventTypeCount: Int { lock.lock(); defer { lock.unlock() }; return _cgEventTypeCount }
+    var cgEventBackspaceCount: Int { lock.lock(); defer { lock.unlock() }; return _cgEventBackspaceCount }
+
+    func resetBuffer(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        _buffer = text
+        _wroteInCurrentCall = false
+        _selectedRange = CFRange(location: text.utf16.count, length: 0)
+    }
+
+    func registerForAccessibilityPrompt() {}
+
+    func isSecureEventInputEnabled() -> Bool {
+        lock.lock(); defer { lock.unlock() }; return secureEventInput
+    }
+
+    func captureFocusedTarget() -> FocusedTargetSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard focusedAvailable else { return nil }
+        let elem = focusedElementID.map { InjectionElementIdentity.synthetic($0) }
+        let token = InjectionTargetToken(
+            appPID: focusedPID,
+            bundleIdentifier: focusedBundleID,
+            element: elem,
+            windowTitle: focusedWindowTitle,
+            supportsVerifiedAX: focusedSupportsAtomicAX && !focusedIsSecure
+        )
+        return FocusedTargetSnapshot(
+            token: token,
+            isSecure: focusedIsSecure,
+            supportsAtomicAX: focusedSupportsAtomicAX && !focusedIsSecure
+        )
+    }
+
+    func readSelectedRange(for token: InjectionTargetToken) -> CFRange? {
+        lock.lock()
+        defer { lock.unlock() }
+        if _wroteInCurrentCall {
+            if staleSelectedRangeAfterWrite {
+                return CFRange(location: max(0, _selectedRange.location - 1), length: 0)
+            }
+            _wroteInCurrentCall = false
+        }
+        return _selectedRange
+    }
+
+    func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let ns = _buffer as NSString
+        guard caretLocation >= utf16Length, caretLocation <= ns.length, utf16Length >= 0 else { return nil }
+        if utf16Length == 0 { return "" }
+        return ns.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+    }
+
+    func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        _selectedRange = range
+        return true
+    }
+
+    func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
+        lock.lock()
+        defer { lock.unlock() }
+        _axWriteCount += 1
+        let ns = _buffer as NSString
+        let loc = max(0, min(_selectedRange.location, ns.length))
+        let len = max(0, min(_selectedRange.length, ns.length - loc))
+        _buffer = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: text)
+        _selectedRange = CFRange(location: loc + text.utf16.count, length: 0)
+        _wroteInCurrentCall = true
+        return .succeeded
+    }
+
+    func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool {
+        guard count > 0 else { return shouldContinue() }
+        lock.lock()
+        defer { lock.unlock() }
+        _cgEventBackspaceCount += count
+        for _ in 0 ..< count {
+            guard shouldContinue() else { return false }
+            if !_buffer.isEmpty { _buffer.removeLast() }
+            _selectedRange = CFRange(location: _buffer.utf16.count, length: 0)
+        }
+        return shouldContinue()
+    }
+
+    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
+        guard !text.isEmpty else { return shouldContinue() }
+        guard shouldContinue() else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        _cgEventTypeCount += 1
+        let ns = _buffer as NSString
+        let loc = max(0, min(_selectedRange.location, ns.length))
+        let len = max(0, min(_selectedRange.length, ns.length - loc))
+        _buffer = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: text)
+        _selectedRange = CFRange(location: loc + text.utf16.count, length: 0)
+        return shouldContinue()
+    }
+}
+
 private final class ManagerFixture {
     let manager = DaemonManager.shared
-    let injector = RecordingInjector()
+    let injector: RecordingInjector
+    let customInjector: TextInjecting
     let injection: InjectionStateMachine
     let controller: LiveDictationController
     let client: DaemonClient
@@ -24,8 +154,12 @@ private final class ManagerFixture {
     var stateCallbackOffMain = false
     var failures: [String] = []
 
-    init() {
-        injection = InjectionStateMachine(injector: injector)
+    init(injector custom: TextInjecting? = nil) {
+        let rec = RecordingInjector()
+        self.injector = rec
+        let chosen: TextInjecting = custom ?? rec
+        self.customInjector = chosen
+        injection = InjectionStateMachine(injector: chosen)
         controller = LiveDictationController(stateMachine: injection)
         client = DaemonClient.latest!
         manager.onStateChange = { [unowned self] state in
@@ -87,6 +221,8 @@ struct SessionManagerSelfTest {
         case "stop-while-starting": testStopWhileStarting()
         case "repeated-warmup-failure": testRepeatedWarmUpFailure()
         case "latency-tracker": testLatencyTracker()
+        case "mismatched-output-language": testMismatchedOutputLanguageFinalBlocked()
+        case "language-switch-draft-safety": testLanguageSwitchDraftSafety()
         default: fatalError("unknown scenario")
         }
         print("PASS: production Manager/Controller integration — \(CommandLine.arguments[1])")
@@ -234,9 +370,25 @@ struct SessionManagerSelfTest {
         check(f.observedStates.filter { if case .error = $0 { return true }; return false }.count == 2,
               "each failed warmup must publish an error state")
         check(cancellationCount == 1 && failureCount == 1, "already-failed state repeated cancellation/failure alert")
-        f.warmUp() // A subsequent healthy connection remains retryable.
+        // Third failure hits the automatic restart cap (maxRestartFailures == 3);
+        // manual resetRestartFailureBudget() must unlock recovery immediately.
+        let secondStateCount = f.observedStates.count
+        f.manager.warmUp()
+        pump(until: {
+            guard f.observedStates.count > secondStateCount else { return false }
+            if case .error = f.manager.state { return true }
+            return false
+        }, "third failed warmup did not publish error")
+        // Automatic retry is now locked out until manual reset.
+        f.prepareSocket()
+        let pingsBeforeLockout = f.client.pingReplies.count
+        f.manager.warmUp()
+        check(f.client.pingReplies.count == pingsBeforeLockout, "auto-retry bypassed maxRestartFailures cap")
+        // Manual restart resets the budget and recovers cleanly.
+        f.manager.resetRestartFailureBudget()
+        f.warmUp()
         f.start("recovered")
-        check(f.manager.state == .listening && f.controller.isActive, "repeated warmup failures prevented recovery")
+        check(f.manager.state == .listening && f.controller.isActive, "manual restart after 3 failures did not recover")
         f.checkThreading()
     }
 
@@ -337,5 +489,443 @@ struct SessionManagerSelfTest {
         }
         check(s2.utterances == 0 && s2.noResultCount == 1 && s2.firstWrites == 0,
               "empty session summary mismatch: \(s2)")
+    }
+
+    private static func testMismatchedOutputLanguageFinalBlocked() {
+        let f = ManagerFixture()
+        f.warmUp()
+        f.start("A")
+        ConfigManager.shared.language = "Chinese"
+        ConfigManager.shared.outputLanguage = "English"
+        defer {
+            ConfigManager.shared.language = "Chinese"
+            ConfigManager.shared.outputLanguage = "Chinese"
+        }
+        var notices: [(String, Bool)] = []
+        f.controller.onRecoveryNotice = { message, canCopy in
+            check(Thread.isMainThread, "recovery notice escaped main thread")
+            notices.append((message, canCopy))
+        }
+        // A stale final produced for Chinese must NEVER be injected when outputLanguage is English.
+        f.client.emit("final", raw: [
+            "session_id": "A",
+            "utterance_id": 1,
+            "utterance_started_at": 1000.0,
+            "text": "不应写入英文框的中文原文",
+            "output_language": "Chinese",
+            "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(f.injector.text.isEmpty, "stale wrong-language final was injected: \(f.injector.text)")
+        pump(until: { notices.contains(where: { $0.0 == "Translation failed · Nothing inserted" && !$0.1 }) },
+             "missing translation_failed notice for mismatched output_language final")
+
+        // A matching English final injects cleanly.
+        f.client.emit("final", raw: [
+            "session_id": "A",
+            "utterance_id": 2,
+            "utterance_started_at": 1002.0,
+            "text": "Translated English output.",
+            "output_language": "English",
+            "translation_active": true,
+        ])
+        _ = f.injection.pendingLen
+        check(f.injector.text == "Translated English output.", "matching translated final failed to inject")
+        f.checkThreading()
+    }
+
+    private static func testLanguageSwitchDraftSafety() {
+        // Helper to stop a session cleanly and drain the injection barrier.
+        func stopAndSettle(_ f: ManagerFixture, sessionID: String) {
+            f.controller.stop()
+            f.client.commands("session_stop").last?.completion?(.success(()))
+            f.client.emit("session_stopped", raw: ["session_id": sessionID])
+            pump(until: { f.manager.state == .ready }, "session \(sessionID) did not settle ready")
+        }
+
+        // Reuse one ManagerFixture per sub-case with a fresh verified-AX TextInjector backend.
+        let backend = FakeAXBackend()
+        let f = ManagerFixture(injector: TextInjector(backend: backend))
+        f.warmUp()
+
+        var notices: [(String, Bool)] = []
+        var hudPreviews: [String?] = []
+        f.controller.onRecoveryNotice = { msg, canCopy in
+            check(Thread.isMainThread, "recovery notice escaped main thread")
+            notices.append((msg, canCopy))
+        }
+        f.controller.onDraftPreviewChanged = { text in
+            hudPreviews.append(text)
+        }
+
+        func resetCase(
+            session: String,
+            lang: String = "Chinese",
+            outLang: String = "Chinese",
+            initialBuffer: String = "",
+            bundleID: String = "com.apple.Notes",
+            supportsAX: Bool = true
+        ) {
+            ConfigManager.shared.language = lang
+            ConfigManager.shared.outputLanguage = outLang
+            backend.secureEventInput = false
+            backend.focusedIsSecure = false
+            backend.focusedAvailable = true
+            backend.staleSelectedRangeAfterWrite = false
+            backend.focusedPID = 100
+            backend.focusedBundleID = bundleID
+            backend.focusedElementID = "editor-1"
+            backend.focusedSupportsAtomicAX = supportsAX
+            backend.resetBuffer(initialBuffer)
+            notices.removeAll()
+            hudPreviews.removeAll()
+            f.start(session)
+        }
+
+        defer {
+            ConfigManager.shared.language = "Chinese"
+            ConfigManager.shared.outputLanguage = "Chinese"
+        }
+
+        // Path 1: 已写中文草稿 → 切英文 → 旧中文 final → 空（安全删除）
+        resetCase(session: "S1")
+        f.client.emit("partial", raw: [
+            "session_id": "S1", "utterance_id": 1, "utterance_started_at": 100.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.buffer == "中文草稿", "Path 1 setup did not write live draft")
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("final", raw: [
+            "session_id": "S1", "utterance_id": 1, "utterance_started_at": 100.0,
+            "text": "中文草稿。", "output_language": "Chinese", "translation_active": false,
+        ])
+        stopAndSettle(f, sessionID: "S1")
+        check(backend.buffer.isEmpty, "Path 1 left stale draft: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == 0, "Path 1 used blind HID backspaces")
+        check(notices.contains(where: { $0.0 == "Translation failed · Nothing inserted" }), "Path 1 missing notice")
+
+        // Path 2: 已写中文草稿 → 切英文 → HUD 草稿 → 英文 final → 仅有 Translated.
+        resetCase(session: "S2")
+        f.client.emit("partial", raw: [
+            "session_id": "S2", "utterance_id": 1, "utterance_started_at": 200.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.buffer == "中文草稿", "Path 2 setup failed")
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("partial", raw: [
+            "session_id": "S2", "utterance_id": 1, "utterance_started_at": 200.0,
+            "text": "中文草稿继续", "translation_active": true,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.buffer == "中文草稿", "Path 2 HUD partial wrote into editor")
+        f.client.emit("final", raw: [
+            "session_id": "S2", "utterance_id": 1, "utterance_started_at": 200.0,
+            "text": "Translated.", "output_language": "English", "translation_active": true,
+        ])
+        stopAndSettle(f, sessionID: "S2")
+        check(backend.buffer == "Translated.", "Path 2 expected Translated., got \(backend.buffer)")
+
+        // Path 3: 已写中文草稿 → 切英文 → HUD 草稿 → 翻译失败 → 空（安全删除）
+        resetCase(session: "S3")
+        f.client.emit("partial", raw: [
+            "session_id": "S3", "utterance_id": 1, "utterance_started_at": 300.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("partial", raw: [
+            "session_id": "S3", "utterance_id": 1, "utterance_started_at": 300.0,
+            "text": "中文草稿继续", "translation_active": true,
+        ])
+        _ = f.injection.pendingLen
+        f.client.emit("filtered", raw: [
+            "session_id": "S3", "utterance_id": 1, "utterance_started_at": 300.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed", "message": "Translation unavailable."])
+        stopAndSettle(f, sessionID: "S3")
+        check(backend.buffer.isEmpty, "Path 3 left Chinese draft on translation_failed: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == 0, "Path 3 used blind HID backspaces")
+        check(notices.filter { $0.0 == "Translation failed · Nothing inserted" }.count == 1,
+              "Path 3 notice count mismatch: \(notices)")
+
+        // Path 4: 已写中文草稿 → 切英文 → HUD 草稿 → 旧中文 final → 空（安全删除）
+        resetCase(session: "S4")
+        f.client.emit("partial", raw: [
+            "session_id": "S4", "utterance_id": 1, "utterance_started_at": 400.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("partial", raw: [
+            "session_id": "S4", "utterance_id": 1, "utterance_started_at": 400.0,
+            "text": "中文草稿继续", "translation_active": true,
+        ])
+        _ = f.injection.pendingLen
+        f.client.emit("final", raw: [
+            "session_id": "S4", "utterance_id": 1, "utterance_started_at": 400.0,
+            "text": "中文草稿继续。", "output_language": "Chinese", "translation_active": false,
+        ])
+        stopAndSettle(f, sessionID: "S4")
+        check(backend.buffer.isEmpty, "Path 4 left Chinese draft after HUD preview + stale final: \(backend.buffer)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Nothing inserted" }), "Path 4 missing notice")
+
+        // Path 5: 已切英文 → 迟到的旧中文 partial (translation_active=false) → HUD 草稿 → 旧中文 final
+        //         MUST NEVER call any write on the late partial!
+        resetCase(session: "S5")
+        ConfigManager.shared.outputLanguage = "English"
+        let writesBeforePath5 = backend.axWriteCount
+        let cgTypesBeforePath5 = backend.cgEventTypeCount
+        let cgBackspacesBeforePath5 = backend.cgEventBackspaceCount
+        f.client.emit("partial", raw: [
+            "session_id": "S5", "utterance_id": 1, "utterance_started_at": 500.0,
+            "text": "迟到的中文草稿", "translation_active": false,
+        ])
+        pump(until: { hudPreviews.contains("迟到的中文草稿") }, "Path 5 late partial was not staged in HUD")
+        f.client.emit("partial", raw: [
+            "session_id": "S5", "utterance_id": 1, "utterance_started_at": 500.0,
+            "text": "HUD 草稿", "translation_active": true,
+        ])
+        f.client.emit("final", raw: [
+            "session_id": "S5", "utterance_id": 1, "utterance_started_at": 500.0,
+            "text": "迟到的中文草稿。", "output_language": "Chinese", "translation_active": false,
+        ])
+        stopAndSettle(f, sessionID: "S5")
+        check(backend.axWriteCount == writesBeforePath5
+              && backend.cgEventTypeCount == cgTypesBeforePath5
+              && backend.cgEventBackspaceCount == cgBackspacesBeforePath5,
+              "Path 5 late pre-switch partial called editor write!")
+        check(backend.buffer.isEmpty, "Path 5 editor not empty: \(backend.buffer)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Nothing inserted" }), "Path 5 missing notice")
+
+        // Edge Case 6: 用户手动修改草稿后翻译失败 → 禁止盲删、不断言 Nothing inserted、下一句正常
+        resetCase(session: "S6")
+        f.client.emit("partial", raw: [
+            "session_id": "S6", "utterance_id": 1, "utterance_started_at": 600.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("partial", raw: [
+            "session_id": "S6", "utterance_id": 1, "utterance_started_at": 600.0,
+            "text": "中文草稿继续", "translation_active": true,
+        ])
+        _ = f.injection.pendingLen
+        backend.resetBuffer("中文草稿-手改")
+        f.client.emit("filtered", raw: [
+            "session_id": "S6", "utterance_id": 1, "utterance_started_at": 600.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed"])
+        pump(until: { !notices.isEmpty }, "S6 missing failure notice")
+        check(backend.buffer == "中文草稿-手改", "S6 blind-deleted user-edited draft: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == 0, "S6 used HID backspaces on user-edited draft")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }),
+              "S6 falsely claimed Nothing inserted while draft remained: \(notices)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Check previous draft" }),
+              "S6 expected Check previous draft notice, got \(notices)")
+        // Next sentence must still inject cleanly.
+        f.client.emit("final", raw: [
+            "session_id": "S6", "utterance_id": 2, "utterance_started_at": 605.0,
+            "text": "Next sentence.", "output_language": "English", "translation_active": true,
+        ])
+        stopAndSettle(f, sessionID: "S6")
+        check(backend.buffer == "中文草稿-手改Next sentence.", "S6 next sentence corrupted: \(backend.buffer)")
+
+        // Edge Case 7: 切焦点后旧中文 final → 另一输入框零删除/零写入、不断言 Nothing inserted、下一句写到新焦点
+        resetCase(session: "S7")
+        f.client.emit("partial", raw: [
+            "session_id": "S7", "utterance_id": 1, "utterance_started_at": 700.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        ConfigManager.shared.outputLanguage = "English"
+        backend.focusedPID = 200
+        backend.focusedBundleID = "com.apple.Safari"
+        backend.focusedElementID = "safari-input"
+        backend.resetBuffer("KeepSafari ")
+        let writesBeforeFocusBlock = backend.axWriteCount
+        f.client.emit("final", raw: [
+            "session_id": "S7", "utterance_id": 1, "utterance_started_at": 700.0,
+            "text": "中文草稿。", "output_language": "Chinese", "translation_active": false,
+        ])
+        pump(until: { !notices.isEmpty }, "S7 missing notice after focus change")
+        check(backend.buffer == "KeepSafari ", "S7 touched another app's input: \(backend.buffer)")
+        check(backend.axWriteCount == writesBeforeFocusBlock && backend.cgEventBackspaceCount == 0,
+              "S7 wrote or deleted in another app")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }),
+              "S7 falsely claimed Nothing inserted after focus change: \(notices)")
+        f.client.emit("final", raw: [
+            "session_id": "S7", "utterance_id": 2, "utterance_started_at": 705.0,
+            "text": "Hello Safari.", "output_language": "English", "translation_active": true,
+        ])
+        stopAndSettle(f, sessionID: "S7")
+        check(backend.buffer == "KeepSafari Hello Safari.", "S7 next utterance in Safari failed: \(backend.buffer)")
+
+        // Edge Case 8: 进入安全输入框 → 零删除、提示 Blocked in secure field、不断言 Nothing inserted
+        resetCase(session: "S8")
+        f.client.emit("partial", raw: [
+            "session_id": "S8", "utterance_id": 1, "utterance_started_at": 800.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        ConfigManager.shared.outputLanguage = "English"
+        backend.secureEventInput = true
+        f.client.emit("filtered", raw: [
+            "session_id": "S8", "utterance_id": 1, "utterance_started_at": 800.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed"])
+        stopAndSettle(f, sessionID: "S8")
+        check(backend.buffer == "中文草稿", "S8 deleted while secure input active")
+        check(notices.contains(where: { $0.0 == "Blocked in secure field" }), "S8 missing secure field notice: \(notices)")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }), "S8 falsely claimed Nothing inserted in secure field")
+        check(!f.controller.recoveryStore.hasRecoverableText, "S8 cached secure text")
+
+        // Edge Case 9: Muse / Electron 仅预览目标 → 翻译失败零退格 + Nothing inserted + 下一句正常
+        resetCase(session: "S9", initialBuffer: "已有内容 ", bundleID: "com.meta.endo", supportsAX: false)
+        let museWritesBefore = backend.axWriteCount
+        let museCGTypesBefore = backend.cgEventTypeCount
+        let museCGBackspacesBefore = backend.cgEventBackspaceCount
+        f.client.emit("partial", raw: [
+            "session_id": "S9", "utterance_id": 1, "utterance_started_at": 900.0,
+            "text": "中文预览", "translation_active": false,
+        ])
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("partial", raw: [
+            "session_id": "S9", "utterance_id": 1, "utterance_started_at": 900.0,
+            "text": "中文预览二", "translation_active": true,
+        ])
+        f.client.emit("filtered", raw: [
+            "session_id": "S9", "utterance_id": 1, "utterance_started_at": 900.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed"])
+        pump(until: { notices.contains(where: { $0.0 == "Translation failed · Nothing inserted" }) },
+             "S9 missing Nothing inserted notice for Muse")
+        check(backend.buffer == "已有内容 "
+              && backend.axWriteCount == museWritesBefore
+              && backend.cgEventTypeCount == museCGTypesBefore
+              && backend.cgEventBackspaceCount == museCGBackspacesBefore,
+              "S9 Muse preview touched editor on filtered utterance")
+        f.client.emit("final", raw: [
+            "session_id": "S9", "utterance_id": 2, "utterance_started_at": 905.0,
+            "text": "Hello Muse.", "output_language": "English", "translation_active": true,
+        ])
+        stopAndSettle(f, sessionID: "S9")
+        check(backend.buffer == "已有内容 Hello Muse.", "S9 Muse next sentence failed: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == museCGBackspacesBefore, "S9 Muse used backspaces")
+
+        // Edge Case 10: 切回同语种未确认前只走 HUD，收到 config_updated 确认后恢复实时出字
+        resetCase(session: "S10", lang: "Chinese", outLang: "English")
+        ConfigManager.shared.outputLanguage = "Chinese"
+        f.manager.pushRuntimeDictationSettings()
+        let writesBeforeConfirm = backend.axWriteCount
+        f.client.emit("partial", raw: [
+            "session_id": "S10", "utterance_id": 1, "utterance_started_at": 1000.0,
+            "text": "确认前草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.axWriteCount == writesBeforeConfirm && backend.buffer.isEmpty,
+              "S10 wrote draft before daemon confirmed language switch back")
+        f.client.emit("config_updated", raw: ["language": "Chinese", "output_language": "Chinese"])
+        f.client.emit("partial", raw: [
+            "session_id": "S10", "utterance_id": 2, "utterance_started_at": 1005.0,
+            "text": "确认后实时", "language": "Chinese", "output_language": "Chinese", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.buffer == "确认后实时", "S10 live typing did not resume after config_updated: \(backend.buffer)")
+        f.client.emit("final", raw: [
+            "session_id": "S10", "utterance_id": 2, "utterance_started_at": 1005.0,
+            "text": "确认后实时出字。", "output_language": "Chinese", "translation_active": false,
+        ])
+        stopAndSettle(f, sessionID: "S10")
+        check(backend.buffer == "确认后实时出字。", "S10 stop-mic tail settlement mismatch: \(backend.buffer)")
+
+        // Edge Case 11: 中文草稿写入成功 → 下一次草稿更新发生焦点冲突 (clearPending) → 切英文 → 翻译失败
+        //               禁止盲删，且绝不可提示 Nothing inserted！
+        resetCase(session: "S11")
+        f.client.emit("partial", raw: [
+            "session_id": "S11", "utterance_id": 1, "utterance_started_at": 1100.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(backend.buffer == "中文草稿", "S11 setup failed")
+        // Focus changes BEFORE language switch; next partial triggers targetConflict & clearPending().
+        backend.focusedPID = 202
+        backend.focusedBundleID = "com.apple.Safari"
+        backend.focusedElementID = "safari-2"
+        f.client.emit("partial", raw: [
+            "session_id": "S11", "utterance_id": 1, "utterance_started_at": 1100.0,
+            "text": "中文草稿冲突更新", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(f.injection.pendingLen == 0 && backend.buffer == "中文草稿", "S11 focus conflict mutated buffer")
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("filtered", raw: [
+            "session_id": "S11", "utterance_id": 1, "utterance_started_at": 1100.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed"])
+        stopAndSettle(f, sessionID: "S11")
+        check(backend.buffer == "中文草稿", "S11 blind-deleted original Chinese draft")
+        check(backend.cgEventBackspaceCount == 0, "S11 sent blind backspaces")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }),
+              "S11 falsely claimed Nothing inserted after prior draft + focus conflict: \(notices)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Check previous draft" }),
+              "S11 missing Check previous draft notice: \(notices)")
+
+        // Edge Case 12: 中文草稿写入成功 → 下一次草稿更新发生写入后无法确认 (writeUncertain) → 切英文 → 翻译失败
+        resetCase(session: "S12")
+        f.client.emit("partial", raw: [
+            "session_id": "S12", "utterance_id": 1, "utterance_started_at": 1200.0,
+            "text": "中文草稿", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        backend.staleSelectedRangeAfterWrite = true
+        f.client.emit("partial", raw: [
+            "session_id": "S12", "utterance_id": 1, "utterance_started_at": 1200.0,
+            "text": "中文草稿二", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(f.injection.pendingLen == 0 && backend.buffer == "中文草稿二", "S12 uncertain write setup mismatch")
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("filtered", raw: [
+            "session_id": "S12", "utterance_id": 1, "utterance_started_at": 1200.0,
+            "text": "", "reason": "translation_failed",
+        ])
+        f.client.emit("warning", raw: ["code": "translation_failed"])
+        stopAndSettle(f, sessionID: "S12")
+        check(backend.buffer == "中文草稿二", "S12 deleted uncertain draft: \(backend.buffer)")
+        check(backend.cgEventBackspaceCount == 0, "S12 sent blind backspaces after uncertain write")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }),
+              "S12 falsely claimed Nothing inserted after writeUncertain: \(notices)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Check previous draft" }),
+              "S12 missing Check previous draft notice: \(notices)")
+
+        // Edge Case 13: 首次草稿写入即无法确认 (writeUncertain) → 切英文 → 旧中文 final 被拦截
+        resetCase(session: "S13", bundleID: "com.example.CustomEditor")
+        backend.staleSelectedRangeAfterWrite = true
+        f.client.emit("partial", raw: [
+            "session_id": "S13", "utterance_id": 1, "utterance_started_at": 1300.0,
+            "text": "首句不确定", "translation_active": false,
+        ])
+        _ = f.injection.pendingLen
+        check(f.injection.pendingLen == 0 && backend.buffer == "首句不确定", "S13 first uncertain write setup mismatch")
+        ConfigManager.shared.outputLanguage = "English"
+        f.client.emit("final", raw: [
+            "session_id": "S13", "utterance_id": 1, "utterance_started_at": 1300.0,
+            "text": "首句不确定。", "output_language": "Chinese", "translation_active": false,
+        ])
+        stopAndSettle(f, sessionID: "S13")
+        check(backend.buffer == "首句不确定", "S13 deleted unconfirmed first draft")
+        check(backend.cgEventBackspaceCount == 0, "S13 sent blind backspaces")
+        check(!notices.contains(where: { $0.0.contains("Nothing inserted") }),
+              "S13 falsely claimed Nothing inserted after first-partial writeUncertain: \(notices)")
+        check(notices.contains(where: { $0.0 == "Translation failed · Check previous draft" }),
+              "S13 missing Check previous draft notice: \(notices)")
+        f.checkThreading()
     }
 }

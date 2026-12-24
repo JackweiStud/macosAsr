@@ -260,7 +260,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         var supportsAtomicAX = false
         var role: String?
 
-        if hasFocused, let focused = focusedRef {
+        if hasFocused, let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() {
             let axElement = focused as! AXUIElement
             elementIdentity = .axElement(axElement)
             var roleRef: CFTypeRef?
@@ -627,7 +627,7 @@ final class TextInjector: TextInjecting {
                 if current.isSecure {
                     interrupted = .blockedSecureInput
                 } else if !snapshot.token.matches(current.token) {
-                    interrupted = .targetConflict(reason: "focus_changed")
+                    interrupted = .targetConflict(reason: "post_write_focus_changed")
                 } else if let range = backend.readSelectedRange(for: current.token), range.length != 0 {
                     interrupted = .writeUncertain(reason: "selection_during_insert")
                 }
@@ -794,7 +794,7 @@ final class TextInjector: TextInjecting {
                     return .writeUncertain(reason: "focus_unavailable_after_write")
                 }
                 guard !current.isSecure else { return .blockedSecureInput }
-                guard token.matches(current.token) else { return .targetConflict(reason: "focus_changed") }
+                guard token.matches(current.token) else { return .targetConflict(reason: "post_write_focus_changed") }
                 guard shouldContinue() else { return .cancelled }
             }
             guard let range = backend.readSelectedRange(for: token) else {

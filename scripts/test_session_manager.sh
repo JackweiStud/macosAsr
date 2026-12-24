@@ -25,7 +25,7 @@ swiftc -Onone \
   MacApp/Tools/session_manager_selftest.swift \
   -o "$FIXTURE/manager-selftest"
 
-SCENARIOS=(acknowledgement quick-restart resumed-session microphone-retry capture-failures stale-completions stop-while-starting repeated-warmup-failure latency-tracker)
+SCENARIOS=(acknowledgement quick-restart resumed-session microphone-retry capture-failures stale-completions stop-while-starting repeated-warmup-failure latency-tracker mismatched-output-language language-switch-draft-safety)
 if [[ "$#" -gt 0 ]]; then SCENARIOS=("$@"); fi
 for scenario in "${SCENARIOS[@]}"; do
   "$FIXTURE/manager-selftest" "$scenario"

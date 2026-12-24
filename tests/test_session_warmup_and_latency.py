@@ -249,8 +249,11 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
 
     def test_copy_speculative_polish_continues_after_pass1_mismatch(self) -> None:
         """Regression guard: _generate_copy_speculative must enter the continuation loop after a Pass-1 edit."""
-        import mlx.core as mx
-        from mlx_lm.models.cache import KVCache
+        try:
+            import mlx.core as mx
+            from mlx_lm.models.cache import KVCache
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"Metal GPU unavailable for MLX KVCache test: {exc}")
         from asr.oral_polisher import OralPolisher
 
         # Target polished sequence diverges at position 2 (10 -> 99) then continues 12, 13, EOS(0).

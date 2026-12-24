@@ -309,7 +309,7 @@ final class FloatingHUDController {
         case hidden
         case downloading(progress: Double)
         case starting
-        case listening(speaking: Bool)
+        case listening
         case polishing
         case finishing
         case calibrating
@@ -692,13 +692,15 @@ final class FloatingHUDController {
         }
     }
 
-    func updateAudioLevel(_ level: Double, speaking: Bool) {
+    func updateAudioLevel(_ level: Double) {
         precondition(Thread.isMainThread)
         targetLevel = CGFloat(max(0.0, min(1.0, level)))
         // Keep header text, palette, and frame completely steady while speaking:
-        // acoustic level smoothly drives the damped waveform bars without triggering `render()`.
-        if case let .listening(prevSpeaking) = presentation, prevSpeaking != speaking {
-            presentation = .listening(speaking: speaking)
+        // wake the 20Hz waveform timer only when acoustic energy rises above silence.
+        if presentation == .listening, ConfigManager.shared.hudEnabled, panel.isVisible,
+           targetLevel > 0.02
+        {
+            startAnimationTimer()
         }
     }
 
@@ -709,7 +711,6 @@ final class FloatingHUDController {
         let showProgress: Bool
         let accentColor: NSColor
         let text: String
-        let steadyTextWidth: CGFloat?
 
         let inDictationSession = isSessionPresentation(state)
         if inDictationSession {
@@ -745,13 +746,11 @@ final class FloatingHUDController {
             let pct = Int(round(max(0, min(1, progress)) * 100))
             text = "Downloading \(pct)%"
             progressView.progress = CGFloat(progress)
-            steadyTextWidth = nil
         case .starting:
             showMeter = false
             showProgress = false
             accentColor = NSColor(calibratedRed: 0.96, green: 0.76, blue: 0.26, alpha: 0.92)
             text = "Starting…"
-            steadyTextWidth = nil
         case .listening:
             showMeter = true
             showProgress = false
@@ -759,13 +758,10 @@ final class FloatingHUDController {
             let baseText = "Listening"
             if expanded {
                 text = baseText
-                steadyTextWidth = 60
             } else if let badge = ConfigManager.shared.outputLanguageBadge {
                 text = "\(baseText) → \(badge)"
-                steadyTextWidth = 92
             } else {
                 text = baseText
-                steadyTextWidth = 58
             }
             meterView.setPalette(
                 activeColor: NSColor(calibratedRed: 0.34, green: 0.84, blue: 0.56, alpha: 0.64),
@@ -779,10 +775,8 @@ final class FloatingHUDController {
             accentColor = NSColor(calibratedRed: 0.66, green: 0.54, blue: 0.95, alpha: 0.88)
             if ConfigManager.shared.isCrossLanguageOutput {
                 text = "Translating…"
-                steadyTextWidth = expanded ? 76 : 92
             } else {
                 text = "Listening"
-                steadyTextWidth = expanded ? 60 : 58
             }
             meterView.setPalette(
                 activeColor: NSColor(calibratedRed: 0.34, green: 0.84, blue: 0.56, alpha: 0.45),
@@ -794,25 +788,21 @@ final class FloatingHUDController {
             showProgress = false
             accentColor = NSColor.white.withAlphaComponent(0.55)
             text = "Finishing…"
-            steadyTextWidth = nil
         case .calibrating:
             showMeter = false
             showProgress = false
             accentColor = NSColor(calibratedRed: 1.0, green: 0.64, blue: 0.16, alpha: 1.0)
             text = "Calibrating noise… stay quiet"
-            steadyTextWidth = nil
         case .calibrationDone:
             showMeter = false
             showProgress = false
             accentColor = NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.46, alpha: 1.0)
             text = "Noise calibrated"
-            steadyTextWidth = nil
         case .calibrationFailed:
             showMeter = false
             showProgress = false
             accentColor = NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.34, alpha: 1.0)
             text = "Calibration failed"
-            steadyTextWidth = nil
         case let .recoveryNotice(message, canCopy):
             showMeter = false
             showProgress = false
@@ -820,11 +810,10 @@ final class FloatingHUDController {
                 ? NSColor(calibratedRed: 1.0, green: 0.68, blue: 0.20, alpha: 1.0)
                 : NSColor(calibratedRed: 1.0, green: 0.38, blue: 0.36, alpha: 1.0)
             text = message
-            steadyTextWidth = nil
         }
 
         beaconView.accentColor = accentColor
-        if case .listening = state {
+        if state == .listening {
             // Static calm glow while listening — zero 30 FPS LED pulsing.
             beaconView.setSteadyGlow()
         }
@@ -861,16 +850,22 @@ final class FloatingHUDController {
             showMeter: showMeter,
             showProgress: showProgress,
             showRecoveryActions: showRecoveryActions,
-            steadyTextWidth: steadyTextWidth,
             fixedCompactWidth: fixedCompactWidth,
             expanded: expanded,
             draftState: activeDraftState
         )
         fadeIn()
 
-        if showMeter || state == .calibrating || state == .starting {
+        switch state {
+        case .listening:
+            if targetLevel > 0.02 || smoothedLevel > 0.015 {
+                startAnimationTimer()
+            } else {
+                stopAnimationTimer()
+            }
+        case .polishing, .calibrating, .starting:
             startAnimationTimer()
-        } else {
+        default:
             stopAnimationTimer()
         }
     }
@@ -894,7 +889,6 @@ final class FloatingHUDController {
         showMeter: Bool,
         showProgress: Bool,
         showRecoveryActions: Bool = false,
-        steadyTextWidth: CGFloat?,
         fixedCompactWidth: CGFloat? = nil,
         expanded: Bool,
         draftState: HUDDraftState = .empty
@@ -907,7 +901,6 @@ final class FloatingHUDController {
         let progressWidth: CGFloat = showProgress ? 54 : 0
         let recoveryActionsWidth: CGFloat = showRecoveryActions ? 70 : 0
         let measuredTextWidth = ceil(label.frame.width)
-        let textSlotWidth = max(measuredTextWidth, steadyTextWidth ?? 0)
 
         let pillWidth: CGFloat
         let activePillHeight: CGFloat
@@ -921,7 +914,7 @@ final class FloatingHUDController {
             activePillHeight = compactPillHeight
             cornerRadius = compactPillHeight / 2.0
         } else {
-            var compactWidth = paddingLeft + gripWidth + 6 + beaconSize + 7 + textSlotWidth + paddingRight
+            var compactWidth = paddingLeft + gripWidth + 6 + beaconSize + 7 + measuredTextWidth + paddingRight
             if showMeter {
                 compactWidth += meterWidth + 8
             }
@@ -1383,14 +1376,22 @@ final class FloatingHUDController {
             meterView.render(level: 0, phase: phase, mode: .shimmer)
             return
         }
-        if case .listening = presentation {
-            // Keep beacon static during listening; smoothly damp acoustic waveform bars.
+        if presentation == .listening {
+            // Keep beacon static during listening; smoothly damp acoustic waveform bars
+            // and pause the 20Hz timer once settled into silence.
             if targetLevel > smoothedLevel {
                 smoothedLevel = smoothedLevel * 0.72 + targetLevel * 0.28
             } else {
                 smoothedLevel = smoothedLevel * 0.90 + targetLevel * 0.10
             }
             targetLevel *= 0.85
+            if targetLevel < 0.005 && smoothedLevel < 0.015 {
+                targetLevel = 0
+                smoothedLevel = 0
+                meterView.render(level: 0, phase: phase, mode: .live)
+                stopAnimationTimer()
+                return
+            }
             meterView.render(level: smoothedLevel, phase: phase, mode: .live)
             return
         }
@@ -1447,7 +1448,6 @@ private final class _HUDRootView: NSView {
 
     private var trackingArea: NSTrackingArea?
     private var dragStartMouse: NSPoint?
-    private var draggedDuringPress = false
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -1503,18 +1503,13 @@ private final class _HUDRootView: NSView {
         }
         let start = NSEvent.mouseLocation
         dragStartMouse = start
-        draggedDuringPress = false
         NSCursor.closedHand.push()
         onDragBegan?(start)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let start = dragStartMouse else { return }
-        let current = NSEvent.mouseLocation
-        if abs(current.x - start.x) > 0.2 || abs(current.y - start.y) > 0.2 {
-            draggedDuringPress = true
-        }
-        onDragged?(current)
+        guard dragStartMouse != nil else { return }
+        onDragged?(NSEvent.mouseLocation)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -1663,17 +1658,15 @@ private final class _WaveformView: NSView {
     private let barCount = 7
     private var barLayers: [CALayer] = []
     private let weights: [CGFloat] = [0.38, 0.68, 0.92, 1.0, 0.90, 0.64, 0.36]
-    private var activeColor: NSColor = .systemGreen
-    private var idleColor: NSColor = NSColor.white.withAlphaComponent(0.42)
-    private var isActive = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        let initialColor = NSColor.white.withAlphaComponent(0.42).cgColor
         for _ in 0 ..< barCount {
             let bar = CALayer()
             bar.cornerRadius = 1.0
-            bar.backgroundColor = idleColor.cgColor
+            bar.backgroundColor = initialColor
             layer?.addSublayer(bar)
             barLayers.append(bar)
         }
@@ -1685,9 +1678,6 @@ private final class _WaveformView: NSView {
     }
 
     func setPalette(activeColor: NSColor, idleColor: NSColor, active: Bool) {
-        self.activeColor = activeColor
-        self.idleColor = idleColor
-        self.isActive = active
         let color = (active ? activeColor : idleColor).cgColor
         for layer in barLayers {
             layer.backgroundColor = color

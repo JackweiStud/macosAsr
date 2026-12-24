@@ -5,13 +5,14 @@ struct DaemonEvent {
     let type: String
     let raw: [String: Any]
     var text: String? { raw["text"] as? String }
+    var inputLanguage: String? { raw["language"] as? String }
+    var outputLanguage: String? { raw["output_language"] as? String }
     var translationActive: Bool? { raw["translation_active"] as? Bool }
     var emittedAt: Double? { raw["emitted_at"] as? Double }
     var message: String? { raw["message"] as? String }
     var code: String? { raw["code"] as? String }
     var modelLoaded: Bool? { raw["model_loaded"] as? Bool }
     var calibrated: Bool? { raw["calibrated"] as? Bool }
-    var warmedUp: Bool? { raw["warmed_up"] as? Bool }
     var stage: String? { raw["stage"] as? String }
     var downloadProgress: Double? { raw["download_progress"] as? Double }
     var audioLevel: Double? { raw["level"] as? Double }
@@ -37,7 +38,11 @@ final class DaemonClient {
     private var connectionGeneration: UInt64 = 0
     private var readSource: DispatchSourceRead?
     private let writeQueue = DispatchQueue(label: "com.macosasr.daemon.write")
-    private var lineBuffer = ""
+    private var readBuffer = Data()
+    private let pingLock = NSLock()
+    private var nextPingToken: UInt64 = 0
+    private var pendingPings: [UInt64: (DaemonEvent) -> Void] = [:]
+    private var pendingPingFailers: [UInt64: (Error) -> Void] = [:]
     var onEvent: ((DaemonEvent) -> Void)?
     var onConnectionFailure: ((Error) -> Void)?
 
@@ -106,7 +111,10 @@ final class DaemonClient {
         } else if disconnectedFD >= 0 {
             close(disconnectedFD)
         }
-        lineBuffer = ""
+        readBuffer.removeAll(keepingCapacity: false)
+        failAllPendingPings(NSError(domain: "DaemonClient", code: 6, userInfo: [
+            NSLocalizedDescriptionKey: "daemon socket disconnected",
+        ]))
     }
 
     func send(
@@ -168,19 +176,51 @@ final class DaemonClient {
     }
 
     func ping(completion: @escaping (Result<DaemonEvent, Error>) -> Void) {
-        let lock = NSLock()
-        var finished = false
-        let finish: (Result<DaemonEvent, Error>) -> Void = { result in
-            lock.lock()
-            defer { lock.unlock() }
-            guard !finished else { return }
-            finished = true
-            completion(result)
+        let token: UInt64 = {
+            pingLock.lock()
+            defer { pingLock.unlock() }
+            nextPingToken &+= 1
+            return nextPingToken
+        }()
+        let finishLock = NSLock()
+        var pendingCompletion: ((Result<DaemonEvent, Error>) -> Void)? = completion
+        var timeoutWork: DispatchWorkItem?
+        let finish: (Result<DaemonEvent, Error>) -> Void = { [weak self] result in
+            finishLock.lock()
+            let callback = pendingCompletion
+            pendingCompletion = nil
+            let work = timeoutWork
+            timeoutWork = nil
+            finishLock.unlock()
+            work?.cancel()
+            guard let callback else { return }
+
+            if let self {
+                self.pingLock.lock()
+                self.pendingPings.removeValue(forKey: token)
+                self.pendingPingFailers.removeValue(forKey: token)
+                self.pingLock.unlock()
+            }
+            if Thread.isMainThread {
+                callback(result)
+            } else {
+                DispatchQueue.main.async {
+                    callback(result)
+                }
+            }
         }
 
-        let prior = onEvent
-        onEvent = { event in
-            prior?(event)
+        let work = DispatchWorkItem {
+            finish(.failure(NSError(domain: "DaemonClient", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "ping timeout",
+            ])))
+        }
+        finishLock.lock()
+        timeoutWork = work
+        finishLock.unlock()
+
+        pingLock.lock()
+        pendingPings[token] = { event in
             if event.type == "pong" {
                 finish(.success(event))
             } else if event.type == "error" {
@@ -189,16 +229,17 @@ final class DaemonClient {
                 ])))
             }
         }
+        pendingPingFailers[token] = { error in
+            finish(.failure(error))
+        }
+        pingLock.unlock()
+
         send(cmd: "ping") { result in
             if case let .failure(error) = result {
                 finish(.failure(error))
             }
         }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 15) {
-            finish(.failure(NSError(domain: "DaemonClient", code: 3, userInfo: [
-                NSLocalizedDescriptionKey: "ping timeout",
-            ])))
-        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     private func readAvailable(fd: Int32, generation: UInt64) {
@@ -219,20 +260,49 @@ final class DaemonClient {
             onConnectionFailure?(error)
             return
         }
-        lineBuffer.append(String(decoding: chunk.prefix(n), as: UTF8.self))
-        while let range = lineBuffer.range(of: "\n") {
-            let line = String(lineBuffer[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            lineBuffer = String(lineBuffer[range.upperBound...])
-            guard !line.isEmpty, let data = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        // Accumulate raw UTF-8 bytes before splitting on 0x0A so multi-byte characters
+        // (such as 3-byte Chinese UTF-8 sequences) spanning 4KB read boundaries stay intact.
+        readBuffer.append(contentsOf: chunk.prefix(n))
+        while let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
+            let rawLine = Data(readBuffer[..<newlineIndex])
+            readBuffer.removeSubrange(...newlineIndex)
+            guard !rawLine.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: rawLine) as? [String: Any],
                   let type = obj["type"] as? String
             else { continue }
             let event = DaemonEvent(type: type, raw: obj)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isCurrentConnection(generation) else { return }
-                self.onEvent?(event)
+                self.dispatchEvent(event)
             }
         }
+    }
+
+    private func dispatchEvent(_ event: DaemonEvent) {
+        onEvent?(event)
+        pingLock.lock()
+        let handlers = Array(pendingPings.values)
+        pingLock.unlock()
+        for handler in handlers {
+            handler(event)
+        }
+    }
+
+    private func failAllPendingPings(_ error: Error) {
+        pingLock.lock()
+        let failers = Array(pendingPingFailers.values)
+        pendingPings.removeAll()
+        pendingPingFailers.removeAll()
+        pingLock.unlock()
+        for fail in failers {
+            fail(error)
+        }
+    }
+
+    var pendingPingCountForTesting: Int {
+        pingLock.lock()
+        defer { pingLock.unlock() }
+        return max(pendingPings.count, pendingPingFailers.count)
     }
 
     private func isCurrentConnection(_ generation: UInt64) -> Bool {

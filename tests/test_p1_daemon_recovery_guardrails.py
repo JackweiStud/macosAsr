@@ -28,10 +28,13 @@ class P1DaemonRecoveryGuardrailTests(unittest.TestCase):
         self.assertIn("markDaemonFailed", source)
         self.assertIn("consecutiveRestartFailures", source)
         self.assertIn("maxRestartFailures", source)
-        self.assertIn("removeStaleSocket()", source)
+        # Socket file lifecycle is unified exclusively inside asr_daemon under flock;
+        # Swift must never unlink the Unix socket out-of-band.
+        self.assertNotIn("unlink(", source)
+        self.assertNotIn("removeItem(at: ProjectPaths.socketPath)", source)
 
         failure_handler = source.split("private func markDaemonFailed", 1)[1].split(
-            "private func sendSessionStart", 1
+            "private func ensureDaemonReady", 1
         )[0]
         self.assertIn("proc.terminate()", failure_handler)
 

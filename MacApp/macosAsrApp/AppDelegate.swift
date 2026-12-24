@@ -20,9 +20,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var didWarnInputMonitoring = false
     private var lastThresholdSummary: String?
     private var recoveryNoticeRestoreWork: DispatchWorkItem?
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupStatusItem()
+        setupTerminationSignalHandlers()
         logLaunchStatus()
         if !injector.isAccessibilityTrusted {
             injector.registerForAccessibilityPrompt()
@@ -38,6 +41,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
 
         // 监听 daemon 状态、下载进度、音量电平与噪音重校准事件，驱动菜单栏 + 悬浮 HUD
         DaemonManager.shared.onStateChange = { [weak self] state in
@@ -46,8 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DaemonManager.shared.onLoadingStatusChange = { [weak self] status in
             self?.applyLoadingStatus(status)
         }
-        DaemonManager.shared.onAudioLevel = { level, speaking in
-            FloatingHUDController.shared.updateAudioLevel(level, speaking: speaking)
+        DaemonManager.shared.onAudioLevel = { level, _ in
+            FloatingHUDController.shared.updateAudioLevel(level)
         }
         DaemonManager.shared.onPolishing = {
             if DaemonManager.shared.state == .listening {
@@ -56,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DaemonManager.shared.onUtteranceSettled = {
             if DaemonManager.shared.state == .listening {
-                FloatingHUDController.shared.update(.listening(speaking: false))
+                FloatingHUDController.shared.update(.listening)
             }
         }
         DaemonManager.shared.onNoiseCalibrationEvent = { [weak self] event in
@@ -69,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                let restore = self.recoveryNoticeRestoreWork {
                 restore.cancel()
                 self.recoveryNoticeRestoreWork = nil
-                FloatingHUDController.shared.update(.listening(speaking: false))
+                FloatingHUDController.shared.update(.listening)
             }
             FloatingHUDController.shared.updateDraftPreview(text)
         }
@@ -102,14 +111,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        sigintSource?.cancel()
+        sigintSource = nil
         // 退出时立即清空内存中的未确认找回文本，绝不落盘或残留。
         liveDictation.recoveryStore.clear(reason: "app_terminate")
-        // 无论何时 ⌘Q 退出，优先还原由本 App 接管的系统静音状态，防止遗留静音。
+        // 无论何时 ⌘Q 或 SIGTERM 退出，优先还原由本 App 接管的系统静音状态，防止遗留静音。
         audioMuter.restoreIfNeeded()
         inputMonitor.stop()
         hotkeyMonitor.stop()
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         DaemonManager.shared.shutdown()
+        AppLogger.flush()
+    }
+
+    private func setupTerminationSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            AppLogger.log("received_signal SIGTERM terminating_cleanly")
+            NSApplication.shared.terminate(nil)
+        }
+        term.resume()
+        sigtermSource = term
+
+        signal(SIGINT, SIG_IGN)
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler {
+            AppLogger.log("received_signal SIGINT terminating_cleanly")
+            NSApplication.shared.terminate(nil)
+        }
+        intr.resume()
+        sigintSource = intr
+    }
+
+    @objc private func systemWillSleep() {
+        if DaemonManager.shared.desiredListening
+            || DaemonManager.shared.state == .listening
+            || DaemonManager.shared.state == .starting
+        {
+            AppLogger.log("system_will_sleep stopping_active_dictation")
+            liveDictation.stop()
+        }
+        audioMuter.restoreIfNeeded()
     }
 
     @objc private func appDidBecomeActive() {
@@ -320,6 +366,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         switch state {
         case .idle:
+            recoveryNoticeRestoreWork?.cancel()
+            recoveryNoticeRestoreWork = nil
             button.title = "⏳ ASR"
             statusMenuItem?.title = "Status: Not started"
             startStopMenuItem?.title = "Start Live Dictation"
@@ -366,6 +414,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             recalibrateMenuItem?.isEnabled = false
             if updateHUD { FloatingHUDController.shared.update(.starting) }
         case .stopping:
+            recoveryNoticeRestoreWork?.cancel()
+            recoveryNoticeRestoreWork = nil
             button.title = "⏳ ASR"
             statusMenuItem?.title = DaemonManager.shared.desiredListening ? "Status: Finishing… Restart queued" : "Status: Finishing…"
             startStopMenuItem?.title = DaemonManager.shared.desiredListening ? "Cancel Queued Restart" : "Start After Finishing"
@@ -384,8 +434,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startStopMenuItem?.title = "Stop Live Dictation"
             startStopMenuItem?.isEnabled = true
             recalibrateMenuItem?.isEnabled = false
-            if updateHUD { FloatingHUDController.shared.update(.listening(speaking: false)) }
+            if updateHUD { FloatingHUDController.shared.update(.listening) }
         case let .error(msg):
+            recoveryNoticeRestoreWork?.cancel()
+            recoveryNoticeRestoreWork = nil
             button.title = "⚠️ ASR"
             statusMenuItem?.title = "Status: Error"
             startStopMenuItem?.title = "Restart ASR Daemon"
@@ -458,7 +510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             self.recoveryNoticeRestoreWork = nil
             if DaemonManager.shared.state == .listening {
-                FloatingHUDController.shared.update(.listening(speaking: false))
+                FloatingHUDController.shared.update(.listening)
             } else if DaemonManager.shared.state == .ready {
                 FloatingHUDController.shared.update(.hidden)
             } else if case .error = DaemonManager.shared.state {
@@ -490,7 +542,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         syncRecoveryMenuItems(hasRecoverableText: false)
         if copied {
             if DaemonManager.shared.state == .listening {
-                FloatingHUDController.shared.update(.listening(speaking: false))
+                FloatingHUDController.shared.update(.listening)
             } else {
                 FloatingHUDController.shared.update(.recoveryNotice(message: "Copied to clipboard", canCopy: false), autoHideAfter: 1.5)
             }
@@ -503,7 +555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         liveDictation.recoveryStore.clear(reason: "user_dismiss")
         syncRecoveryMenuItems(hasRecoverableText: false)
         if DaemonManager.shared.state == .listening {
-            FloatingHUDController.shared.update(.listening(speaking: false))
+            FloatingHUDController.shared.update(.listening)
         } else {
             FloatingHUDController.shared.update(.hidden)
         }
@@ -558,6 +610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             preDictationApp?.activate()
         case .error:
             AppLogger.log("daemon_restart_requested_from_error")
+            DaemonManager.shared.resetRestartFailureBudget()
             DaemonManager.shared.warmUp()
         default:
             // loading/idle：菜单本应已禁用，理论上走不到

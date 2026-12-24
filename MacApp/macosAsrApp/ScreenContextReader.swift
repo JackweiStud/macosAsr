@@ -105,9 +105,11 @@ enum ScreenContextReader {
                 }
             }
             if let value = copyStringAttribute(element, kAXValueAttribute as CFString),
-               value.count <= maxFallbackValueChars
+               value.utf16.count <= maxFallbackValueChars
             {
-                let prefix = String(value.prefix(cursorLoc))
+                let nsValue = value as NSString
+                let safeEnd = min(cursorLoc, nsValue.length)
+                let prefix = nsValue.substring(to: safeEnd)
                 return sanitizeTail(prefix, maxChars: maxCursorPrefixChars)
             }
         }

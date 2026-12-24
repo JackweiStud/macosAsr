@@ -3,21 +3,43 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/MacApp/build/macosAsrApp.app"
+APP_BIN="$APP/Contents/MacOS/macosAsrApp"
 
-if [[ ! -d "$APP" ]]; then
-  echo "未找到 $APP，先运行: ./scripts/build_macapp.sh"
+if [[ ! -x "$APP_BIN" ]]; then
+  echo "未找到可执行文件 $APP_BIN，先运行: ./scripts/build_macapp.sh" >&2
   exit 1
 fi
 
-pkill -x macosAsrApp 2>/dev/null || true
-sleep 0.5
+OLD_PIDS="$(pgrep -x macosAsrApp 2>/dev/null || true)"
+if [[ -n "$OLD_PIDS" ]]; then
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null || true
+  done <<< "$OLD_PIDS"
 
-# Quit 后可能残留 socket 文件但 daemon 已不在 → 清掉避免卡在 loading
-SOCK="$ROOT/run/macosasr.sock"
-if [[ -e "$SOCK" ]] && ! pgrep -f "python.*asr_daemon" >/dev/null 2>&1; then
-  rm -f "$SOCK"
-  echo "已清理残留 socket（daemon 未运行）"
+  # DaemonManager.shutdown() + AppLogger.flush() may take up to ~4.5s; wait up to 6s for exact old PIDs.
+  STILL_ALIVE=0
+  for _ in $(seq 1 60); do
+    STILL_ALIVE=0
+    while IFS= read -r pid; do
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        STILL_ALIVE=1
+        break
+      fi
+    done <<< "$OLD_PIDS"
+    if [[ "$STILL_ALIVE" -eq 0 ]]; then
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [[ "$STILL_ALIVE" -ne 0 ]]; then
+    echo "旧 macosAsrApp 实例在 6 秒内仍未退出（PID: $(echo "$OLD_PIDS" | tr '\n' ' ')），已中止启动且未清理活跃 socket。" >&2
+    exit 1
+  fi
 fi
+
+# Unix socket 的创建、失效替换与退场清理由 asr_daemon 在实例文件锁（macosasr.sock.lock）内统一管理，
+# 启动脚本不再跨进程手动删除 socket，避免探活与替换之间的并发误删窗口。
 
 OPEN_ENV_ARGS=(--env "MACOSASR_ROOT=$ROOT")
 if [[ -n "${MACOSASR_CONTEXT:-}" ]]; then
@@ -51,6 +73,18 @@ if [[ "${MACOSASR_PARTIAL_ROLL_SILENCE+x}" == "x" ]]; then
   OPEN_ENV_ARGS+=(--env "MACOSASR_PARTIAL_ROLL_SILENCE=$MACOSASR_PARTIAL_ROLL_SILENCE")
 fi
 open "${OPEN_ENV_ARGS[@]}" "$APP"
+STARTED=0
+for _ in $(seq 1 20); do
+  if pgrep -x macosAsrApp >/dev/null 2>&1; then
+    STARTED=1
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$STARTED" -ne 1 ]]; then
+  echo "启动失败：macosAsrApp 进程未在预期时间内拉起，请检查 $ROOT/log/macapp.log" >&2
+  exit 1
+fi
 echo "已启动 macosAsrApp"
 echo "首次冷启动约 30s（⏳ → 🎤）；若一直 ⏳ 请看 log/daemon.log"
 echo "退出：菜单栏 🎤 ASR → Quit（⌘Q），会同时关闭 asr_daemon"

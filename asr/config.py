@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import threading
 from typing import Any
 
 
@@ -107,6 +108,60 @@ class AsrConfig:
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
     hf_endpoint_mode: str = "auto"  # "auto" | "official" | "mirror"（国内自动切 hf-mirror.com）
+
+    def __post_init__(self) -> None:
+        self._sync_lock = threading.RLock()
+        self._sync_version = 0
+        self._input_language_epoch = 0
+
+    @property
+    def sync_lock(self) -> threading.RLock:
+        lock = getattr(self, "_sync_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._sync_lock = lock
+        return lock
+
+    @property
+    def config_version(self) -> int:
+        with self.sync_lock:
+            return int(getattr(self, "_sync_version", 0))
+
+    @property
+    def input_language_epoch(self) -> int:
+        """Monotonic counter incremented ONLY when input language or session history resets.
+
+        Regular settings changes (output_language, oral_polish, intervals, dynamic prompt)
+        do NOT increment this epoch, so an in-flight sentence can still adapt to a new
+        output target while never writing cleared history back into a new input language.
+        """
+        with self.sync_lock:
+            return int(getattr(self, "_input_language_epoch", 0))
+
+    def bump_version(self) -> int:
+        with self.sync_lock:
+            ver = int(getattr(self, "_sync_version", 0)) + 1
+            self._sync_version = ver
+            return ver
+
+    def bump_input_language_epoch(self) -> int:
+        with self.sync_lock:
+            epoch = int(getattr(self, "_input_language_epoch", 0)) + 1
+            self._input_language_epoch = epoch
+            return epoch
+
+    def snapshot(self) -> tuple[int, "AsrConfig"]:
+        """Atomically capture (version, immutable-copy) so multi-field updates are never torn."""
+        with self.sync_lock:
+            ver = int(getattr(self, "_sync_version", 0))
+            return ver, replace(self)
+
+    def snapshot_for_decode(self) -> tuple[int, int, "AsrConfig"]:
+        """Atomically capture (version, input_language_epoch, copy) at decode start."""
+        with self.sync_lock:
+            ver = int(getattr(self, "_sync_version", 0))
+            in_epoch = int(getattr(self, "_input_language_epoch", 0))
+            return ver, in_epoch, replace(self)
 
     def effective_output_language(self) -> str:
         out = self.output_language.strip()

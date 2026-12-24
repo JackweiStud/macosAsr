@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -39,6 +40,9 @@ final class DaemonManager {
     private var pendingWarmUpAfterBackoff = false
     private var warmUpEpoch: UInt64 = 0
     private var pendingSessionContext: String?
+    private var requestedStartLanguageRoute: (language: String, outputLanguage: String)?
+    private var confirmedLanguageRoute: (language: String, outputLanguage: String)?
+    private var pendingLanguageRouteSync = false
     var onInjectionSessionStarted: ((String, TimeInterval?) -> Void)?
     var finishInjectionSession: ((String, @escaping () -> Void) -> Void)?
     var cancelInjection: (() -> Void)?
@@ -66,8 +70,11 @@ final class DaemonManager {
                 guard let self else { return }
                 var extra: [String: Any] = [:]
                 if command == .start {
-                    extra["language"] = ConfigManager.shared.language
-                    extra["output_language"] = ConfigManager.shared.outputLanguage
+                    let lang = ConfigManager.shared.language
+                    let outLang = ConfigManager.shared.outputLanguage
+                    extra["language"] = lang
+                    extra["output_language"] = outLang
+                    self.requestedStartLanguageRoute = (lang, outLang)
                     if let ctx = self.pendingSessionContext, !ctx.isEmpty {
                         extra["session_context"] = ctx
                     }
@@ -89,6 +96,20 @@ final class DaemonManager {
     }()
 
     var desiredListening: Bool { sessionLifecycle.desiredListening }
+
+    /// True while a mid-session language/output-language change has not yet been confirmed by daemon.
+    var isLanguageRouteUnconfirmed: Bool {
+        precondition(Thread.isMainThread)
+        if pendingLanguageRouteSync { return true }
+        if let confirmed = confirmedLanguageRoute {
+            if confirmed.language.caseInsensitiveCompare(ConfigManager.shared.language) != .orderedSame
+                || confirmed.outputLanguage.caseInsensitiveCompare(ConfigManager.shared.outputLanguage) != .orderedSame
+            {
+                return true
+            }
+        }
+        return false
+    }
 
     private(set) var state: DaemonState = .idle {
         didSet {
@@ -138,6 +159,14 @@ final class DaemonManager {
                 }
             }
         }
+    }
+
+    /// 手动点击菜单“Restart ASR Daemon”时重置连续失败锁死计数与退避状态。
+    func resetRestartFailureBudget() {
+        precondition(Thread.isMainThread)
+        consecutiveRestartFailures = 0
+        lastRestartFailureAt = Date.distantPast
+        pendingWarmUpAfterBackoff = false
     }
 
     /// Commands express intent. Only daemon acknowledgements change confirmed session state.
@@ -202,6 +231,12 @@ final class DaemonManager {
         let oralPolish = ConfigManager.shared.oralPolishEnabled
         let language = ConfigManager.shared.language
         let outputLanguage = ConfigManager.shared.outputLanguage
+        if let confirmed = confirmedLanguageRoute,
+           confirmed.language.caseInsensitiveCompare(language) != .orderedSame
+           || confirmed.outputLanguage.caseInsensitiveCompare(outputLanguage) != .orderedSame
+        {
+            pendingLanguageRouteSync = true
+        }
         client.send(
             cmd: "config_update",
             extra: [
@@ -225,6 +260,9 @@ final class DaemonManager {
         warmUpEpoch &+= 1
         warming = false
         pendingWarmUpAfterBackoff = false
+        requestedStartLanguageRoute = nil
+        confirmedLanguageRoute = nil
+        pendingLanguageRouteSync = false
         if state == .listening {
             stopSession()
         }
@@ -251,7 +289,6 @@ final class DaemonManager {
             }
         }
         daemonProcess = nil
-        removeStaleSocket()
         AppLogger.log("daemon_shutdown")
     }
 
@@ -263,6 +300,12 @@ final class DaemonManager {
                 let resumed = event.raw["resumed"] as? Bool == true
                 let cutoff = resumed ? Date().timeIntervalSince1970 : nil
                 if sessionLifecycle.sessionStarted(sessionID, resumedAt: cutoff) {
+                    confirmedLanguageRoute = requestedStartLanguageRoute ?? (
+                        ConfigManager.shared.language,
+                        ConfigManager.shared.outputLanguage
+                    )
+                    requestedStartLanguageRoute = nil
+                    pendingLanguageRouteSync = false
                     if let cutoff {
                         discardCurrentUtterance(sessionID: sessionID, before: cutoff)
                     }
@@ -270,7 +313,19 @@ final class DaemonManager {
                 }
             }
         case "session_stopped":
+            requestedStartLanguageRoute = nil
+            confirmedLanguageRoute = nil
+            pendingLanguageRouteSync = false
             if let sessionID = event.sessionID { sessionLifecycle.sessionStopped(sessionID) }
+        case "config_updated":
+            let inLang = event.inputLanguage ?? confirmedLanguageRoute?.language ?? ConfigManager.shared.language
+            let outLang = event.outputLanguage ?? confirmedLanguageRoute?.outputLanguage ?? ConfigManager.shared.outputLanguage
+            confirmedLanguageRoute = (inLang, outLang)
+            if inLang.caseInsensitiveCompare(ConfigManager.shared.language) == .orderedSame
+                && outLang.caseInsensitiveCompare(ConfigManager.shared.outputLanguage) == .orderedSame
+            {
+                pendingLanguageRouteSync = false
+            }
         case "audio_level":
             if let level = event.audioLevel {
                 onAudioLevel?(level, event.speaking)
@@ -324,14 +379,7 @@ final class DaemonManager {
         else { state = next }
     }
 
-    // MARK: - 内部：spawn + ping 轮询
-
-    private func removeStaleSocket() {
-        let path = ProjectPaths.socketPath.path
-        guard FileManager.default.fileExists(atPath: path) else { return }
-        try? FileManager.default.removeItem(at: ProjectPaths.socketPath)
-        AppLogger.log("removed stale socket", level: "WARN")
-    }
+    // MARK: - 内部：spawn + ping 轮询（Unix socket 生命周期统一由 asr_daemon 在实例文件锁内管理）
 
     private func canAttemptRestartIfNeeded() -> Bool {
         guard case .error = state else { return true }
@@ -369,6 +417,9 @@ final class DaemonManager {
             self.warming = false
             self.loadingStatus = nil
             self.isRecalibratingNoise = false
+            self.requestedStartLanguageRoute = nil
+            self.confirmedLanguageRoute = nil
+            self.pendingLanguageRouteSync = false
             self.clientConnected = false
             self.client.disconnect()
             if let proc = self.daemonProcess, proc.isRunning {
@@ -376,7 +427,6 @@ final class DaemonManager {
                 proc.terminate()
             }
             self.daemonProcess = nil
-            self.removeStaleSocket()
             self.recordRestartFailure(message)
         }
     }
@@ -413,11 +463,14 @@ final class DaemonManager {
         }
 
         let python = ProjectPaths.venvPython
-        if !FileManager.default.fileExists(atPath: python.path) {
-            if let bootstrapScript = ProjectPaths.bundledBootstrapScript() {
-                bootstrapRuntimeAndSpawn(root: root, python: python, script: bootstrapScript, completion: completion)
-                return
-            }
+        let pythonExists = FileManager.default.fileExists(atPath: python.path)
+        if let bootstrapScript = ProjectPaths.bundledBootstrapScript(),
+           !pythonExists || !isRuntimeStampCurrent(venvPython: python, requirementsFile: ProjectPaths.bundledRequirementsFile())
+        {
+            bootstrapRuntimeAndSpawn(root: root, python: python, script: bootstrapScript, completion: completion)
+            return
+        }
+        if !pythonExists {
             completion(NSError(domain: "DaemonManager", code: 10, userInfo: [
                 NSLocalizedDescriptionKey: "Python venv not found. Run ./scripts/setup_env.sh first.",
             ]))
@@ -425,6 +478,19 @@ final class DaemonManager {
         }
 
         spawnPythonDaemon(root: root, python: python, completion: completion)
+    }
+
+    private func isRuntimeStampCurrent(venvPython: URL, requirementsFile: URL?) -> Bool {
+        guard let requirementsFile,
+              let reqData = try? Data(contentsOf: requirementsFile)
+        else { return true }
+        let venvDir = venvPython.deletingLastPathComponent().deletingLastPathComponent()
+        let stampURL = venvDir.appendingPathComponent(".runtime-stamp")
+        guard let stampText = try? String(contentsOf: stampURL, encoding: .utf8) else {
+            return false
+        }
+        let expected = SHA256.hash(data: reqData).map { String(format: "%02x", $0) }.joined()
+        return stampText.trimmingCharacters(in: .whitespacesAndNewlines) == expected
     }
 
     private func bootstrapRuntimeAndSpawn(
@@ -562,11 +628,17 @@ final class DaemonManager {
                 try client.connect(socketPath: ProjectPaths.socketPath)
                 clientConnected = true
             } catch {
-                // socket 文件在但 daemon 已退出 → 清掉残留并重新 spawn
-                AppLogger.log("daemon_connect_failed will respawn", level: "WARN")
-                removeStaleSocket()
                 client.disconnect()
                 clientConnected = false
+                if let proc = daemonProcess, proc.isRunning {
+                    // Child asr_daemon is still booting and replacing any stale socket under its instance lock.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                        self?.waitForSocketThenPing(deadline: deadline, epoch: epoch, completion: completion)
+                    }
+                    return
+                }
+                // Pre-existing stale socket with no child daemon: spawn asr_daemon to reclaim it under lock.
+                AppLogger.log("daemon_connect_failed will respawn", level: "WARN")
                 spawnDaemonAndWait(deadline: deadline, epoch: epoch, completion: completion)
                 return
             }

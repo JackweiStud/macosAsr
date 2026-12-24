@@ -45,10 +45,12 @@ final class GlobalHotkeyMonitor {
     var onUserInput: (() -> Void)?
     var shouldIgnoreMouseEvent: ((CGPoint) -> Bool)?
 
+    private let stateLock = NSLock()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var tapThread: Thread?
     private var tapRunLoop: CFRunLoop?
+    private var _isRunning = false
 
     private var lastTriggerTime: TimeInterval = 0
     private let debounceInterval: TimeInterval = 0.25
@@ -57,7 +59,15 @@ final class GlobalHotkeyMonitor {
     private static let forbiddenCGModifiers: CGEventFlags = [.maskCommand, .maskControl, .maskShift, .maskSecondaryFn]
     private static let zKeyCode: Int64 = 6 // kVK_ANSI_Z
 
-    private(set) var isRunning = false
+    var isRunning: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isRunning
+    }
+
+    deinit {
+        stop()
+    }
 
     var isInputMonitoringGranted: Bool {
         CGPreflightListenEventAccess()
@@ -66,7 +76,9 @@ final class GlobalHotkeyMonitor {
     func start() {
         stop()
         guard canMonitorKeyEvents else {
-            isRunning = false
+            stateLock.lock()
+            _isRunning = false
+            stateLock.unlock()
             AppLogger.log("hotkey_monitor_unavailable — grant Input Monitoring for global ⌥Z", level: "WARN")
             return
         }
@@ -74,20 +86,30 @@ final class GlobalHotkeyMonitor {
     }
 
     func stop() {
-        if let tap = eventTap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let runLoop = tapRunLoop {
-            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
-                CFRunLoopStop(runLoop)
-            }
-            CFRunLoopWakeUp(runLoop)
-        }
+        stateLock.lock()
+        let tap = eventTap
+        let runLoop = tapRunLoop
+        let source = runLoopSource
         tapThread = nil
         tapRunLoop = nil
         runLoopSource = nil
         eventTap = nil
-        isRunning = false
+        _isRunning = false
+        stateLock.unlock()
+
+        if let tap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+        }
+        if let runLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue) {
+                if let source {
+                    CFRunLoopRemoveSource(runLoop, source, .commonModes)
+                }
+                CFRunLoopStop(runLoop)
+            }
+            CFRunLoopWakeUp(runLoop)
+        }
     }
 
     func refresh() {
@@ -122,37 +144,85 @@ final class GlobalHotkeyMonitor {
             callback: Self.eventTapCallback,
             userInfo: userInfo
         ) else {
-            isRunning = false
+            stateLock.lock()
+            _isRunning = false
+            stateLock.unlock()
             AppLogger.log("hotkey_event_tap_create_failed", level: "ERROR")
             return
         }
 
-        eventTap = tap
         guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-            isRunning = false
+            CFMachPortInvalidate(tap)
+            stateLock.lock()
+            _isRunning = false
+            stateLock.unlock()
             AppLogger.log("hotkey_event_tap_source_failed", level: "ERROR")
-            eventTap = nil
             return
         }
-        runLoopSource = source
 
+        stateLock.lock()
+        eventTap = tap
+        runLoopSource = source
+        stateLock.unlock()
+
+        let startupReady = DispatchSemaphore(value: 0)
         let thread = Thread { [weak self] in
-            guard let self else { return }
-            self.tapRunLoop = CFRunLoopGetCurrent()
-            CFRunLoopAddSource(self.tapRunLoop, source, .commonModes)
+            guard let self else {
+                startupReady.signal()
+                return
+            }
+            let currentLoop = CFRunLoopGetCurrent()
+            self.stateLock.lock()
+            let stillActive = (self.eventTap === tap)
+            if stillActive {
+                self.tapRunLoop = currentLoop
+            }
+            self.stateLock.unlock()
+            guard stillActive else {
+                startupReady.signal()
+                return
+            }
+
+            CFRunLoopAddSource(currentLoop, source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             if !CGEvent.tapIsEnabled(tap: tap) {
                 AppLogger.log("hotkey_event_tap_not_enabled", level: "ERROR")
-                self.isRunning = false
+                CFRunLoopRemoveSource(currentLoop, source, .commonModes)
+                CFMachPortInvalidate(tap)
+                self.stateLock.lock()
+                if self.eventTap === tap {
+                    self.eventTap = nil
+                    self.runLoopSource = nil
+                    self.tapRunLoop = nil
+                    self._isRunning = false
+                }
+                self.stateLock.unlock()
+                startupReady.signal()
                 return
             }
-            self.isRunning = true
+            self.stateLock.lock()
+            if self.eventTap === tap {
+                self._isRunning = true
+            }
+            self.stateLock.unlock()
             AppLogger.log("hotkey_event_tap_started ⌥Z")
+            startupReady.signal()
             CFRunLoopRun()
         }
         thread.name = "GlobalHotkeyMonitor"
-        thread.start()
+        stateLock.lock()
         tapThread = thread
+        stateLock.unlock()
+        thread.start()
+        if startupReady.wait(timeout: .now() + 1.0) == .timedOut {
+            AppLogger.log("hotkey_event_tap_startup_wait_timed_out", level: "WARN")
+        }
+    }
+
+    private func currentEventTap() -> CFMachPort? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return eventTap
     }
 
     /// keyDown：满足 ⌥Z 时触发回调并吞事件；keyUp：仅吞事件，避免 ⌥+Z 的 up 抵达前台 App。
@@ -209,7 +279,7 @@ final class GlobalHotkeyMonitor {
         let monitor = Unmanaged<GlobalHotkeyMonitor>.fromOpaque(userInfo).takeUnretainedValue()
 
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = monitor.eventTap {
+            if let tap = monitor.currentEventTap() {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return Unmanaged.passUnretained(event)

@@ -12,17 +12,29 @@ APP="$DIST_DIR/${APP_NAME}.app"
 SRC="$ROOT/MacApp/macosAsrApp"
 
 rm -rf "$DIST_DIR"
-mkdir -p "$DIST_DIR"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/python"
+
+# Expand Info.plist BEFORE swiftc so __TEXT,__info_plist matches the final release bundle metadata.
+APP_PLIST="$APP/Contents/Info.plist"
+cp "$SRC/Info.plist" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $BIN_NAME" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.macosasr.app" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $APP_NAME" "$APP_PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 15.0" "$APP_PLIST"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP_PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "$APP_PLIST"
 
 echo "== [release] Compiling ${APP_NAME} (${VERSION_TAG}) =="
-PLIST="$SRC/Info.plist"
 swiftc -O -whole-module-optimization \
   -target arm64-apple-macosx15.0 \
   -framework Cocoa \
   -framework ApplicationServices \
   -framework Carbon \
   -framework CoreAudio \
-  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PLIST" \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$APP_PLIST" \
   "$SRC/main.swift" \
   "$SRC/AppConfig.swift" \
   "$SRC/ConfigManager.swift" \
@@ -40,14 +52,11 @@ swiftc -O -whole-module-optimization \
   "$SRC/LiveDictationController.swift" \
   "$SRC/GlobalHotkeyMonitor.swift" \
   "$SRC/AppDelegate.swift" \
-  -o "$DIST_DIR/$BIN_NAME"
+  -o "$APP/Contents/MacOS/$BIN_NAME"
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/python"
-"$ROOT/scripts/build_icon.sh"
-
-mv "$DIST_DIR/$BIN_NAME" "$APP/Contents/MacOS/$BIN_NAME"
-cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
-cp "$SRC/macosAsrApp.entitlements" "$APP/Contents/Resources/macosAsrApp.entitlements"
+if [[ ! -f "$ROOT/MacApp/Assets/AppIcon.icns" || "$ROOT/MacApp/Assets/AppIcon.png" -nt "$ROOT/MacApp/Assets/AppIcon.icns" ]]; then
+  "$ROOT/scripts/build_icon.sh"
+fi
 cp "$ROOT/MacApp/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT/scripts/bootstrap_runtime.sh" "$APP/Contents/Resources/bootstrap_runtime.sh"
 chmod +x "$APP/Contents/Resources/bootstrap_runtime.sh"
@@ -55,19 +64,8 @@ cp "$ROOT/requirements.txt" "$APP/Contents/Resources/python/requirements.txt"
 cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 cp "$ROOT/NOTICE" "$APP/Contents/Resources/NOTICE"
 
-rsync -a --exclude='__pycache__' --exclude='*.pyc' "$ROOT/asr/" "$APP/Contents/Resources/python/asr/"
-rsync -a --exclude='__pycache__' --exclude='*.pyc' "$ROOT/asr_daemon/" "$APP/Contents/Resources/python/asr_daemon/"
-
-APP_PLIST="$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $BIN_NAME" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.macosasr.app" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $APP_NAME" "$APP_PLIST" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VERSION" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 15.0" "$APP_PLIST"
-/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$APP_PLIST" 2>/dev/null \
-  || /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "$APP_PLIST"
+rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='phonetics.py' "$ROOT/asr/" "$APP/Contents/Resources/python/asr/"
+rsync -a --exclude='__pycache__' --exclude='*.pyc' --exclude='cli_client.py' "$ROOT/asr_daemon/" "$APP/Contents/Resources/python/asr_daemon/"
 
 chmod +x "$APP/Contents/MacOS/$BIN_NAME"
 

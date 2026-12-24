@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import time
 from typing import Any
+import weakref
 
 import numpy as np
 
@@ -42,22 +43,19 @@ class StreamingStepResult:
     cached_blocks: int
     encoded_blocks: int
     elapsed_ms: float
-    speculative_verified: int = 0
 
 
 @dataclasses.dataclass
 class _PromptKVEntry:
     key: tuple[int, str | None, str]
-    prefix_ids: list[int]
-    suffix_ids: list[int]
     suffix_embeds: Any
     prefix_kv_states: list[tuple[Any, Any]]
 
 
-# Module-level small LRU cache per model so both the active system prompt and the
-# zero-prompt echo-recovery KV entry stay hot on GPU without evicting each other.
+# Module-level bounded LRU cache per model: retains only the active system prompt and
+# the zero-prompt echo-recovery KV entry, and auto-evicts on model garbage collection.
 _PROMPT_KV_CACHE: dict[int, dict[tuple[str | None, str], _PromptKVEntry]] = {}
-_PROMPT_KV_CACHE_MAX_PER_MODEL = 4
+_PROMPT_KV_CACHE_MAX_PER_MODEL = 2
 
 
 def _unwrap_qwen3_model(model: Any) -> Any | None:
@@ -95,8 +93,6 @@ def has_cached_prompt_kv(
     if isinstance(model_cache, dict):
         cached = model_cache.get(sub_key)
         return cached is not None and cached.key == entry_key
-    if isinstance(model_cache, _PromptKVEntry):
-        return model_cache.key == entry_key
     return False
 
 
@@ -239,8 +235,6 @@ def _get_or_build_prompt_kv(
         cached = model_cache.get(sub_key)
         if cached is not None and cached.key == entry_key:
             return cached
-    elif isinstance(model_cache, _PromptKVEntry) and model_cache.key == entry_key:
-        return model_cache
 
     prefix_ids, suffix_ids = _build_prompt_parts(inner, language, system_prompt)
     if not prefix_ids or not suffix_ids:
@@ -258,14 +252,16 @@ def _get_or_build_prompt_kv(
 
     entry = _PromptKVEntry(
         key=entry_key,
-        prefix_ids=prefix_ids,
-        suffix_ids=suffix_ids,
         suffix_embeds=suffix_embeds,
         prefix_kv_states=prefix_states,
     )
     if not isinstance(model_cache, dict):
         model_cache = {}
         _PROMPT_KV_CACHE[model_key] = model_cache
+        try:
+            weakref.finalize(inner, _PROMPT_KV_CACHE.pop, model_key, None)
+        except TypeError:
+            pass
     if len(model_cache) >= _PROMPT_KV_CACHE_MAX_PER_MODEL and sub_key not in model_cache:
         # Preserve the empty-prompt recovery entry when evicting older dynamic prompts.
         evict_key = next((k for k in model_cache if k[1] != ""), next(iter(model_cache)))
@@ -509,10 +505,6 @@ class Qwen3StreamingSession:
             self._inc_mel = None
 
     @property
-    def cached_block_count(self) -> int:
-        return len(self._cached_blocks)
-
-    @property
     def committed_token_count(self) -> int:
         return len(self._committed_token_ids)
 
@@ -657,7 +649,6 @@ class Qwen3StreamingSession:
 
         # 3. Fast 3-layer Decoder KV Cache + 1-Pass Partial-Draft Speculative Verification path.
         prompt_entry = _get_or_build_prompt_kv(inner, config.language, config.system_prompt or None)
-        spec_verified = 0
         aborted_prompt_echo = False
         if prompt_entry is not None:
             # Never exceed available blocks for frozen KV cache (e.g. if final trim shrank num_blocks).
@@ -720,7 +711,6 @@ class Qwen3StreamingSession:
                 if trim > 0:
                     for layer_cache in cache:
                         layer_cache.offset -= trim
-                spec_verified = min(len(draft_tail), len(accepted))
                 generated.extend(accepted)
             else:
                 first_tok = preds[0]
@@ -808,5 +798,4 @@ class Qwen3StreamingSession:
             cached_blocks=cached_hits,
             encoded_blocks=encoded_count,
             elapsed_ms=elapsed_ms,
-            speculative_verified=spec_verified,
         )

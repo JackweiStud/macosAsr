@@ -9,8 +9,7 @@ final class ConfigManager {
     private let configURL: URL
 
     private init() {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = support.appendingPathComponent("macosAsr", isDirectory: true)
+        let dir = ProjectPaths.appSupportDir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         configURL = dir.appendingPathComponent("config.json")
         config = Self.load(from: configURL) ?? AppConfig.defaults

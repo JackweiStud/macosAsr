@@ -21,7 +21,7 @@ Full setup: [README.md](../README.md) (English) · [README.zh-CN.md](../README.z
 | `macosAsrApp/macosAsrApp.entitlements` | Sandbox off (dev/self-build) |
 | `macosAsrApp/GlobalHotkeyMonitor.swift` | Global **⌥Z** toggle (`CGEventTap`) |
 | `Assets/AppIcon.png` | Icon source → `build_icon.sh` → `.icns` |
-| `Tools/p0c_selftest.swift` | Headless injection state machine test |
+| `Tools/*_selftest.swift` | Production Swift unit & integration self-tests (`scripts/test_p0c.sh`, `scripts/test_session_manager.sh`) |
 
 ## Menu bar states
 

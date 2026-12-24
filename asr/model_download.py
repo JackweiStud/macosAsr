@@ -136,13 +136,21 @@ def make_progress_tqdm_class(
     class _ByteProgressTqdm(base_cls):  # type: ignore[misc, valid-type]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._is_bytes_bar = kwargs.get("unit") == "B"
+            self._tracked_n = int(kwargs.get("initial") or 0)
+            # Suppress noisy terminal progress bars in daemon.log while still tracking
+            # bytes independently (tqdm.update() skips self.n when disable=True).
+            kwargs.setdefault("disable", True)
             super().__init__(*args, **kwargs)
+            if not hasattr(self, "total") or self.total is None:
+                self.total = int(kwargs.get("total") or 0)
 
         def update(self, n: int | float | None = 1) -> Any:
+            if n:
+                self._tracked_n += int(n)
             result = super().update(n)
             if self._is_bytes_bar:
                 total = int(getattr(self, "total", 0) or 0)
-                current = int(getattr(self, "n", 0) or 0)
+                current = max(self._tracked_n, int(getattr(self, "n", 0) or 0))
                 _emit(current, total)
             return result
 
@@ -150,7 +158,7 @@ def make_progress_tqdm_class(
             result = super().refresh(*args, **kwargs)
             if self._is_bytes_bar:
                 total = int(getattr(self, "total", 0) or 0)
-                current = int(getattr(self, "n", 0) or 0)
+                current = max(self._tracked_n, int(getattr(self, "n", 0) or 0))
                 _emit(current, total)
             return result
 
@@ -159,6 +167,7 @@ def make_progress_tqdm_class(
             if self._is_bytes_bar and desc and "complete" in desc.lower():
                 total = int(getattr(self, "total", 0) or 0)
                 if total > 0:
+                    self._tracked_n = max(self._tracked_n, total)
                     _emit(total, total, force=True)
             return result
 

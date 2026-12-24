@@ -324,8 +324,11 @@ class Tier1SwiftOptimizationGuardrails(unittest.TestCase):
 class PlanASweetSpotPolishTests(unittest.TestCase):
     def test_single_pass_8s_boundary_kv_freeze_avoids_double_forward(self) -> None:
         import types
-        import mlx.core as mx
-        from mlx_lm.models.cache import KVCache
+        try:
+            import mlx.core as mx
+            from mlx_lm.models.cache import KVCache
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"Metal GPU unavailable for MLX KVCache test: {exc}")
         from asr.streaming_decoder import Qwen3StreamingSession, _PROMPT_KV_CACHE
 
         class _FakeTok:
@@ -621,8 +624,11 @@ class PlanASweetSpotPolishTests(unittest.TestCase):
 
     def test_streaming_decoder_early_aborts_prompt_echo_without_polluting_state(self) -> None:
         import types
-        import mlx.core as mx
-        from mlx_lm.models.cache import KVCache
+        try:
+            import mlx.core as mx
+            from mlx_lm.models.cache import KVCache
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"Metal GPU unavailable for MLX KVCache test: {exc}")
         from asr.streaming_decoder import Qwen3StreamingSession, _PROMPT_KV_CACHE
 
         # Token ids 10..29 decode to an echo of the system_prompt ("常用术语：FastAPI").

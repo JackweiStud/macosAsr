@@ -36,8 +36,24 @@ swiftc -Onone \
   -o /tmp/macosAsrApp_build_check
 echo "PASS compile"
 
-echo "== P0c-2: state machine + log self-test =="
-/usr/bin/swift MacApp/Tools/p0c_selftest.swift
+echo "== P0c-2: production DaemonClient Unix socket & UTF-8/ping self-test =="
+swiftc -Onone \
+  -target arm64-apple-macosx15.0 \
+  -framework Foundation \
+  MacApp/macosAsrApp/DaemonClient.swift \
+  MacApp/Tools/daemon_client_selftest.swift \
+  -o /tmp/macosAsr_daemon_client_selftest
+/tmp/macosAsr_daemon_client_selftest
+
+echo "== P0c-3: production AppLogger async rotation self-test =="
+swiftc -Onone \
+  -target arm64-apple-macosx15.0 \
+  -framework Foundation \
+  MacApp/macosAsrApp/ProjectPaths.swift \
+  MacApp/macosAsrApp/AppLogger.swift \
+  MacApp/Tools/app_logger_selftest.swift \
+  -o /tmp/macosAsr_app_logger_selftest
+/tmp/macosAsr_app_logger_selftest
 
 echo "== P2-3: production injection queue self-test =="
 swiftc -Onone \

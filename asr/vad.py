@@ -111,6 +111,7 @@ def resolve_silero_onnx_path(
     *,
     local_path: str = "",
     download_fn: Callable[..., str] | None = None,
+    hf_endpoint_mode: str | None = None,
 ) -> Path:
     """按「显式本地路径 → 内置资源 → 本地 HF 缓存 → 联网下载(含镜像回退)」顺序解析 Silero ONNX 权重。"""
     explicit = local_path.strip()
@@ -146,7 +147,7 @@ def resolve_silero_onnx_path(
     else:
         from asr.model_download import download_hf_file_with_mirror
 
-        downloaded = download_hf_file_with_mirror(repo_id, filename)
+        downloaded = download_hf_file_with_mirror(repo_id, filename, hf_endpoint_mode=hf_endpoint_mode)
     path = Path(downloaded)
     if not path.is_file():
         raise FileNotFoundError(f"downloaded Silero VAD model missing: {path}")
@@ -213,10 +214,6 @@ class SileroVadDetector:
     @property
     def release_threshold(self) -> float:
         return self._release_threshold
-
-    @property
-    def last_probability(self) -> float:
-        return self._last_probability
 
     def reset(self) -> None:
         """清空 LSTM 隐状态、64 采样点上下文、未满帧缓冲与迟滞状态。"""
@@ -377,6 +374,7 @@ def create_speech_detector(
             config.vad_silero_filename,
             local_path=config.vad_silero_model_path,
             download_fn=download_fn,
+            hf_endpoint_mode=config.hf_endpoint_mode,
         )
         factory = session_factory or _create_onnx_session
         session = factory(model_path)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from typing import Callable
@@ -27,6 +28,9 @@ class SessionController(EventCallback):
         self._engine = engine
         self._config = config
         self._emit = emit
+        # Share the exact same RLock with AsrConfig / DaemonServer so config mutations,
+        # dynamic prompt updates, and snapshots never tear or deadlock.
+        self._lock = config.sync_lock
         self._session_id: str | None = None
         self._base_system_prompt = config.system_prompt
         self._session_context = ""
@@ -34,22 +38,26 @@ class SessionController(EventCallback):
         self._previous_final_text = ""
         self._recent_topics: tuple[tuple[str, ...], ...] = ()
         self._pending_source_final: tuple[int, str] | None = None
+        self._pending_final_route: tuple[int, str, bool, str | None, int | None] | None = None
 
     @property
     def session_id(self) -> str | None:
-        return self._session_id
+        with self._lock:
+            return self._session_id
 
     def update_base_context(self, base_prompt: str | None = None, *, language_changed: bool = False) -> None:
         """Refresh once after all fields of a full or incremental config update."""
-        if base_prompt is not None:
-            self._base_system_prompt = base_prompt.strip()
-            logger.info("base_context_updated chars=%s", len(self._base_system_prompt))
-        if language_changed or self._config.translation_active:
-            self._recent_topics = ()
-        if language_changed:
-            self._previous_final_text = ""
-            self._pending_source_final = None
-        self._apply_dynamic_system_prompt()
+        with self._lock:
+            if base_prompt is not None:
+                self._base_system_prompt = base_prompt.strip()
+                logger.info("base_context_updated chars=%s", len(self._base_system_prompt))
+            if language_changed or self._config.translation_active:
+                self._recent_topics = ()
+            if language_changed:
+                self._previous_final_text = ""
+                self._pending_source_final = None
+                self._config.bump_input_language_epoch()
+            self._apply_dynamic_system_prompt()
 
     def start_session(
         self,
@@ -57,52 +65,68 @@ class SessionController(EventCallback):
         session_context: str | None = None,
         output_language: str | None = None,
     ) -> str:
-        if self._session_id is not None:
-            logger.warning("session already active: %s", self._session_id)
+        with self._lock:
+            existing_sid = self._session_id
+        if existing_sid is not None:
+            logger.warning("session already active: %s", existing_sid)
             # Reconnecting clients still need an acknowledgement. They must discard
             # pre-reconnect audio before accepting results from this resumed session.
             self._emit({
                 "protocol": 1,
                 "type": "session_started",
-                "session_id": self._session_id,
+                "session_id": existing_sid,
                 "resumed": True,
             })
-            return self._session_id
+            return existing_sid
 
         post_processor_changed = False
-        if language:
-            if self._config.language != language:
-                self._config.language = language
-                post_processor_changed = True
-        if output_language is not None:
-            normalized_out = normalize_output_language(output_language)
-            if normalized_out is not None and self._config.output_language != normalized_out:
-                self._config.output_language = normalized_out
-                post_processor_changed = True
+        with self._lock:
+            if language:
+                if self._config.language != language:
+                    self._config.language = language
+                    post_processor_changed = True
+            if output_language is not None:
+                normalized_out = normalize_output_language(output_language)
+                if normalized_out is not None and self._config.output_language != normalized_out:
+                    self._config.output_language = normalized_out
+                    post_processor_changed = True
+
+            self._previous_final_text = ""
+            self._recent_topics = ()
+            self._pending_source_final = None
+            self._pending_final_route = None
+            self._session_context = self._normalize_session_context(session_context)
+            self._session_window_context = self._extract_window_context(self._session_context)
+            self._config.bump_input_language_epoch()
+            self._apply_dynamic_system_prompt()
+            self._config.bump_version()
+            base_ctx_chars = len(self._base_system_prompt)
+            session_ctx_chars = len(self._session_context)
+            lang = self._config.language
+            out_lang = self._config.effective_output_language()
+
         if post_processor_changed:
             sync_fn = getattr(self._engine, "sync_post_processor", None)
             if callable(sync_fn):
                 sync_fn()
 
-        self._previous_final_text = ""
-        self._recent_topics = ()
-        self._pending_source_final = None
-        self._session_context = self._normalize_session_context(session_context)
-        self._session_window_context = self._extract_window_context(self._session_context)
-        self._apply_dynamic_system_prompt()
         try:
             self._engine.start_recording()
         except Exception:
-            self._session_window_context = ""
-            self._reset_previous_final_context()
+            with self._lock:
+                self._session_window_context = ""
+                self._reset_previous_final_context()
             logger.exception("start_recording failed")
             raise
-        self._session_id = f"s-{uuid.uuid4().hex[:8]}"
+
+        sid = f"s-{uuid.uuid4().hex[:8]}"
+        with self._lock:
+            self._session_id = sid
         self._emit(
             {
                 "protocol": 1,
                 "type": "session_started",
-                "session_id": self._session_id,
+                "session_id": sid,
             }
         )
         self._engine.set_listening(True)
@@ -111,32 +135,37 @@ class SessionController(EventCallback):
             warmup_fn()
         logger.info(
             "session_started id=%s lang=%s out_lang=%s base_ctx_chars=%s session_ctx_chars=%s",
-            self._session_id,
-            self._config.language,
-            self._config.effective_output_language(),
-            len(self._base_system_prompt),
-            len(self._session_context),
+            sid,
+            lang,
+            out_lang,
+            base_ctx_chars,
+            session_ctx_chars,
         )
-        return self._session_id
+        return sid
 
     def stop_session(self, *, abandon: bool = False) -> None:
-        if self._session_id is None:
+        with self._lock:
+            sid = self._session_id
+        if sid is None:
             return
 
-        sid = self._session_id
         self._engine.set_listening(False)
         try:
             if abandon:
-                self._session_id = None
+                with self._lock:
+                    self._session_id = None
                 self._engine.abandon_recording()
                 logger.warning("session_abandoned id=%s owner disconnected", sid)
                 return
             complete = self._engine.flush_on_stop() is not False
         finally:
-            self._session_id = None
-            self._session_window_context = ""
-            self._pending_source_final = None
-            self._reset_previous_final_context()
+            with self._lock:
+                self._session_id = None
+                self._session_window_context = ""
+                self._pending_source_final = None
+                self._pending_final_route = None
+                self._config.bump_input_language_epoch()
+                self._reset_previous_final_context()
             if not abandon:
                 self._engine.stop_recording()
         if not complete:
@@ -156,64 +185,116 @@ class SessionController(EventCallback):
         logger.info("session_stopped id=%s", sid)
 
     def discard_utterance(self, session_id: str, before: float) -> bool:
-        if self._session_id is None or session_id != self._session_id:
-            return False
-        self._reset_previous_final_context()
+        with self._lock:
+            if self._session_id is None or session_id != self._session_id:
+                return False
+            self._config.bump_input_language_epoch()
+            self._reset_previous_final_context()
         self._engine.discard_utterance(before)
         return True
 
     def on_partial(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
-        if self._session_id is None:
+        with self._lock:
+            sid = self._session_id
+            lang = self._config.language
+            out_lang = self._config.effective_output_language()
+            translation_active = self._config.translation_active
+        if sid is None:
             return
         now_unix = time.time()
         self._emit(
             {
                 "protocol": 1,
                 "type": "partial",
-                "session_id": self._session_id,
+                "session_id": sid,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
                 "emitted_at": now_unix,
                 "text": text,
-                "translation_active": self._config.translation_active,
+                "language": lang,
+                "output_language": out_lang,
+                "translation_active": translation_active,
                 "ts": now_unix,
             }
         )
 
     def on_source_final(self, utterance_id: int, text: str) -> None:
-        if self._session_id is not None:
-            self._pending_source_final = (utterance_id, text)
+        with self._lock:
+            if self._session_id is not None:
+                self._pending_source_final = (utterance_id, text)
+
+    def on_final_route(
+        self,
+        utterance_id: int,
+        output_language: str,
+        translation_active: bool,
+        *,
+        source_language: str | None = None,
+        input_language_epoch: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._session_id is not None:
+                self._pending_final_route = (
+                    utterance_id,
+                    output_language,
+                    bool(translation_active),
+                    source_language,
+                    input_language_epoch,
+                )
 
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
-        if self._session_id is None:
-            return
+        with self._lock:
+            sid = self._session_id
+            if sid is None:
+                return
+            source_lang: str | None = None
+            source_epoch: int | None = None
+            if self._pending_final_route is not None and self._pending_final_route[0] == utterance_id:
+                _, out_lang, trans_active, source_lang, source_epoch = self._pending_final_route
+            else:
+                out_lang = self._config.effective_output_language()
+                trans_active = self._config.translation_active
+            self._pending_final_route = None
         now_unix = time.time()
         self._emit(
             {
                 "protocol": 1,
                 "type": "final",
-                "session_id": self._session_id,
+                "session_id": sid,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
                 "emitted_at": now_unix,
                 "text": text,
+                "output_language": out_lang,
+                "translation_active": trans_active,
                 "ts": now_unix,
             }
         )
-        context_text = text
-        if self._pending_source_final is not None and self._pending_source_final[0] == utterance_id:
-            context_text = self._pending_source_final[1]
-        self._pending_source_final = None
-        self._update_previous_final_context(context_text)
+        with self._lock:
+            if self._session_id != sid:
+                return
+            context_text = text
+            if self._pending_source_final is not None and self._pending_source_final[0] == utterance_id:
+                context_text = self._pending_source_final[1]
+            self._pending_source_final = None
+            # Never write cleared history from an older input-language epoch back into a new one
+            # (including switching Chinese -> English or Chinese -> English -> Chinese mid-decode).
+            if source_epoch is not None and source_epoch != self._config.input_language_epoch:
+                return
+            if source_lang is not None and source_lang.lower() != self._config.language.lower():
+                return
+            self._update_previous_final_context(context_text)
 
     def on_filtered(self, utterance_id: int, text: str, reason: str, utterance_started_at: float) -> None:
-        if self._session_id is None:
+        with self._lock:
+            sid = self._session_id
+        if sid is None:
             return
         self._emit(
             {
                 "protocol": 1,
                 "type": "filtered",
-                "session_id": self._session_id,
+                "session_id": sid,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,
                 "text": text,
@@ -242,26 +323,30 @@ class SessionController(EventCallback):
         )
 
     def on_audio_level(self, level: float, speaking: bool) -> None:
-        if self._session_id is None:
+        with self._lock:
+            sid = self._session_id
+        if sid is None:
             return
         self._emit(
             {
                 "protocol": 1,
                 "type": "audio_level",
-                "session_id": self._session_id,
+                "session_id": sid,
                 "level": round(max(0.0, min(1.0, float(level))), 3),
                 "speaking": bool(speaking),
             }
         )
 
     def on_polishing(self, utterance_id: int) -> None:
-        if self._session_id is None:
+        with self._lock:
+            sid = self._session_id
+        if sid is None:
             return
         self._emit(
             {
                 "protocol": 1,
                 "type": "polishing",
-                "session_id": self._session_id,
+                "session_id": sid,
                 "utterance_id": utterance_id,
             }
         )
@@ -295,17 +380,22 @@ class SessionController(EventCallback):
         )
 
     def status_payload(self) -> dict:
+        with self._lock:
+            sid = self._session_id
+            model = self._config.model
+            lang = self._config.language
+            out_lang = self._config.effective_output_language()
         return {
             "protocol": 1,
             "type": "status",
             "listening": self._engine.is_listening(),
-            "session_id": self._session_id,
-            "model": self._config.model,
+            "session_id": sid,
+            "model": model,
             "calibrated": self._engine.calibrated,
             "warmed_up": self._engine.warmed_up,
             "recording_active": self._engine.recording_active,
-            "language": self._config.language,
-            "output_language": self._config.effective_output_language(),
+            "language": lang,
+            "output_language": out_lang,
             "noise_floor": round(float(getattr(self._engine, "noise_floor", 0.0)), 5),
             "vad_threshold": round(float(getattr(self._engine, "active_threshold", 0.0)), 5),
             # 1B：透出当前生效的 VAD 后端（"silero" | "rms"），方便诊断确认神经网络 VAD 是否命中。
@@ -363,3 +453,4 @@ class SessionController(EventCallback):
         if self._config.previous_final_context_enabled and self._previous_final_text:
             parts.append(f"前文：{self._previous_final_text}")
         self._config.system_prompt = "\n".join(parts)
+        self._config.bump_version()
