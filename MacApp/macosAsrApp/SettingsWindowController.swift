@@ -25,7 +25,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let asrModelPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let vadEndSilencePopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let partialIntervalPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let hotwordsTextView = NSTextView(frame: .zero)
+    private let hotwordsTextView = EditablePlainTextView(frame: .zero)
     private let hotwordsStatusLabel = NSTextField(labelWithString: "")
     private let oralPolishPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
     private let screenContextCheckbox = NSButton(
@@ -75,8 +75,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     func showWindow() {
         hasPresentedWindow = true
         reloadFromConfig()
-        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     func refreshIfVisible() {
@@ -208,15 +208,33 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         scrollView.borderType = .bezelBorder
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
+        let initialTextWidth = Self.preferredContentWidth - 48
+        hotwordsTextView.frame = NSRect(x: 0, y: 0, width: initialTextWidth, height: 80)
+        hotwordsTextView.minSize = NSSize(width: 0, height: 80)
+        hotwordsTextView.maxSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        hotwordsTextView.isVerticallyResizable = true
+        hotwordsTextView.isHorizontallyResizable = false
         hotwordsTextView.isEditable = true
         hotwordsTextView.isSelectable = true
         hotwordsTextView.isRichText = false
+        hotwordsTextView.importsGraphics = false
         hotwordsTextView.allowsUndo = true
         hotwordsTextView.font = NSFont.systemFont(ofSize: 12)
+        hotwordsTextView.textColor = .textColor
+        hotwordsTextView.drawsBackground = true
+        hotwordsTextView.backgroundColor = .textBackgroundColor
         hotwordsTextView.isAutomaticQuoteSubstitutionEnabled = false
         hotwordsTextView.isAutomaticDashSubstitutionEnabled = false
         hotwordsTextView.isAutomaticTextReplacementEnabled = false
         hotwordsTextView.textContainerInset = NSSize(width: 4, height: 6)
+        hotwordsTextView.textContainer?.containerSize = NSSize(
+            width: initialTextWidth,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        hotwordsTextView.textContainer?.widthTracksTextView = true
         hotwordsTextView.autoresizingMask = [.width]
         hotwordsTextView.delegate = self
         scrollView.documentView = hotwordsTextView
@@ -613,4 +631,117 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
 private final class _FlippedSettingsDocumentView: NSView {
     override var isFlipped: Bool { true }
+}
+
+/// Plain-text editor supporting ⌘V / ⌘C / ⌘X / ⌘A / ⌘Z / ⌘⇧Z and right-click Paste
+/// reliably inside an `.accessory` (LSUIElement) menu-bar app, always stripping rich-text styles.
+final class EditablePlainTextView: NSTextView {
+    /// Isolated pasteboard hook used strictly by automated self-tests so user clipboard is untouched.
+    var pasteboardForTesting: NSPasteboard?
+
+    override func paste(_ sender: Any?) {
+        if let pb = pasteboardForTesting {
+            if let text = pb.string(forType: .string) {
+                insertText(text, replacementRange: selectedRange())
+            }
+            return
+        }
+        super.pasteAsPlainText(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if pasteboardForTesting != nil {
+            paste(sender)
+            return
+        }
+        super.pasteAsPlainText(sender)
+    }
+
+    override func copy(_ sender: Any?) {
+        if let pb = pasteboardForTesting {
+            let range = selectedRange()
+            guard range.length > 0 else { return }
+            let selected = (string as NSString).substring(with: range)
+            pb.clearContents()
+            pb.setString(selected, forType: .string)
+            return
+        }
+        super.copy(sender)
+    }
+
+    override func cut(_ sender: Any?) {
+        if pasteboardForTesting != nil {
+            let range = selectedRange()
+            guard range.length > 0 else { return }
+            copy(sender)
+            insertText("", replacementRange: range)
+            return
+        }
+        super.cut(sender)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              let window,
+              window.firstResponder === self
+        else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        guard let key = Self.commandLetter(for: event) else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        if flags == .command {
+            switch key {
+            case "v" where isEditable:
+                paste(nil)
+                return true
+            case "c":
+                copy(nil)
+                return true
+            case "x" where isEditable:
+                cut(nil)
+                return true
+            case "a":
+                selectAll(nil)
+                return true
+            case "z" where isEditable:
+                undoManager?.undo()
+                return true
+            default:
+                break
+            }
+        } else if (flags == [.command, .shift] || flags == [.command, .option, .shift]),
+                  key == "v",
+                  isEditable
+        {
+            pasteAsPlainText(nil)
+            return true
+        } else if flags == [.command, .shift], key == "z", isEditable {
+            undoManager?.redo()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private static func commandLetter(for event: NSEvent) -> String? {
+        if let chars = event.charactersIgnoringModifiers?.lowercased(),
+           chars.count == 1,
+           let scalar = chars.unicodeScalars.first,
+           scalar.isASCII
+        {
+            return chars
+        }
+        switch event.keyCode {
+        case 0: return "a" // kVK_ANSI_A
+        case 6: return "z" // kVK_ANSI_Z
+        case 7: return "x" // kVK_ANSI_X
+        case 8: return "c" // kVK_ANSI_C
+        case 9: return "v" // kVK_ANSI_V
+        default: return nil
+        }
+    }
 }

@@ -314,6 +314,7 @@ final class DaemonClient {
     private func reportConnectionFailure(_ error: Error, generation: UInt64) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isCurrentConnection(generation) else { return }
+            self.disconnect()
             self.onConnectionFailure?(error)
         }
     }

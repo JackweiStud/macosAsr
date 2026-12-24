@@ -113,6 +113,20 @@ swiftc -Onone \
   -o /tmp/macosAsr_system_audio_muter_selftest
 /tmp/macosAsr_system_audio_muter_selftest
 
+echo "== Settings-1: hotwords EditablePlainTextView copy/paste/undo shortcut self-test =="
+swiftc -Onone \
+  -target arm64-apple-macosx15.0 \
+  -framework Cocoa \
+  MacApp/macosAsrApp/ProjectPaths.swift \
+  MacApp/macosAsrApp/AppLogger.swift \
+  MacApp/macosAsrApp/AppConfig.swift \
+  MacApp/macosAsrApp/ConfigManager.swift \
+  MacApp/macosAsrApp/FloatingHUDController.swift \
+  MacApp/macosAsrApp/SettingsWindowController.swift \
+  MacApp/Tools/settings_editor_selftest.swift \
+  -o /tmp/macosAsr_settings_editor_selftest
+/tmp/macosAsr_settings_editor_selftest
+
 echo ""
 echo "All automated P0c checks passed."
 echo "Build .app: ./scripts/build_macapp.sh"
