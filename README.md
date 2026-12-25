@@ -27,6 +27,22 @@ Most local Mac dictation tools are built around English batch recording (hold, f
 
 ---
 
+## Install with Your AI Agent
+
+Copy and paste this prompt directly to Claude Code, Cursor, or any local AI agent on your Mac.
+
+```text
+Install and verify macosAsr (https://github.com/JackweiStud/macosAsr) on this Mac. Run in order; stop and report if any step fails:
+
+1. Precheck: confirm `uname -m` is `arm64` and `sw_vers -productVersion` >= `15.0`.
+2. Download & verify: fetch `macosAsr-*-arm64.dmg` and `SHA256SUMS.txt` from `https://github.com/JackweiStud/macosAsr/releases/latest` and verify with `shasum -a 256`.
+3. Install & allow: mount the DMG, copy `macosAsr.app` to `/Applications/`, unmount the DMG; after my confirmation, run `xattr -cr /Applications/macosAsr.app`.
+4. Launch: run `open -a macosAsr` and verify the process is running and completes first-launch environment and model setup.
+5. Verify: guide me to enable Microphone, Accessibility, and Input Monitoring in System Settings → Privacy & Security; once enabled, I will press `⌥Z` and speak to confirm text appears at the cursor.
+```
+
+---
+
 ## Honest Comparison
 
 > ✅ Supported ｜ ❌ Not supported ｜ 🟡 Partial / conditional  
