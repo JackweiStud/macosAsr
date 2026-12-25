@@ -221,6 +221,7 @@ struct SessionManagerSelfTest {
         case "stop-while-starting": testStopWhileStarting()
         case "repeated-warmup-failure": testRepeatedWarmUpFailure()
         case "latency-tracker": testLatencyTracker()
+        case "speech-end-latency": testSpeechEndLatency()
         case "mismatched-output-language": testMismatchedOutputLanguageFinalBlocked()
         case "language-switch-draft-safety": testLanguageSwitchDraftSafety()
         default: fatalError("unknown scenario")
@@ -489,6 +490,41 @@ struct SessionManagerSelfTest {
         }
         check(s2.utterances == 0 && s2.noResultCount == 1 && s2.firstWrites == 0,
               "empty session summary mismatch: \(s2)")
+    }
+
+    private static func testSpeechEndLatency() {
+        let backend = FakeAXBackend()
+        let f = ManagerFixture(injector: TextInjector(backend: backend))
+        f.warmUp()
+        f.start("duration")
+        let now = Date().timeIntervalSince1970
+        func emit(_ kind: String, _ id: Int, end: Double? = nil) {
+            var raw: [String: Any] = [
+                "session_id": "duration", "utterance_id": id,
+                "utterance_started_at": now - 10, "text": "测试文字",
+            ]
+            if let end { raw["speech_ended_at"] = end }
+            f.client.emit(kind, raw: raw)
+            _ = f.injection.pendingLen
+        }
+        emit("partial", 1)
+        check(backend.buffer == "测试文字" && AppLogger.finalLogs.isEmpty, "partial logged final latency")
+        emit("final", 1, end: now - 0.75)
+        emit("final", 1, end: now - 0.75)
+        let lines = AppLogger.finalLogs
+        check(lines.count == 1 && !lines[0].contains("测试文字"), "missing, duplicate or unsafe final log")
+        let value = lines[0].components(separatedBy: "speech_end_to_write_ms=").last.flatMap { Double($0) }
+        check((value ?? 0) >= 750 && (value ?? 0) < 5000, "latency must use speech end and milliseconds")
+        emit("final", 2, end: now - 0.5)
+        check(AppLogger.finalLogs.last?.contains("speech_end_to_write_ms=") == true, "final-only latency missing")
+        emit("final", 3)
+        emit("final", 4, end: now + 600)
+        check(AppLogger.finalLogs.count == 4 &&
+              AppLogger.finalLogs.suffix(2).allSatisfy { !$0.contains("speech_end_to_write_ms") },
+              "old or invalid event timing should be omitted")
+        backend.secureEventInput = true
+        emit("final", 5, end: now - 0.5)
+        check(AppLogger.finalLogs.count == 4, "blocked write was reported as successful")
     }
 
     private static func testMismatchedOutputLanguageFinalBlocked() {

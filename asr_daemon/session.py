@@ -38,7 +38,7 @@ class SessionController(EventCallback):
         self._previous_final_text = ""
         self._recent_topics: tuple[tuple[str, ...], ...] = ()
         self._pending_source_final: tuple[int, str] | None = None
-        self._pending_final_route: tuple[int, str, bool, str | None, int | None] | None = None
+        self._pending_final_route: tuple[int, str, bool, str | None, int | None, float | None] | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -231,6 +231,7 @@ class SessionController(EventCallback):
         *,
         source_language: str | None = None,
         input_language_epoch: int | None = None,
+        speech_ended_at: float | None = None,
     ) -> None:
         with self._lock:
             if self._session_id is not None:
@@ -240,6 +241,7 @@ class SessionController(EventCallback):
                     bool(translation_active),
                     source_language,
                     input_language_epoch,
+                    speech_ended_at,
                 )
 
     def on_final(self, utterance_id: int, text: str, utterance_started_at: float) -> None:
@@ -249,8 +251,9 @@ class SessionController(EventCallback):
                 return
             source_lang: str | None = None
             source_epoch: int | None = None
+            speech_ended_at: float | None = None
             if self._pending_final_route is not None and self._pending_final_route[0] == utterance_id:
-                _, out_lang, trans_active, source_lang, source_epoch = self._pending_final_route
+                _, out_lang, trans_active, source_lang, source_epoch, speech_ended_at = self._pending_final_route
             else:
                 out_lang = self._config.effective_output_language()
                 trans_active = self._config.translation_active
@@ -260,6 +263,7 @@ class SessionController(EventCallback):
             {
                 "protocol": 1,
                 "type": "final",
+                **({"speech_ended_at": speech_ended_at} if speech_ended_at is not None else {}),
                 "session_id": sid,
                 "utterance_id": utterance_id,
                 "utterance_started_at": utterance_started_at,

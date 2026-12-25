@@ -401,7 +401,8 @@ class PlanASweetSpotPolishTests(unittest.TestCase):
             # Step 1: 110 frames (>= block_frames=100 + edge margin 4) -> block 0 (10 audio tokens)
             # freezes right here and block 1 (1 audio token) is the active tail.
             blocks_step1 = [AudioBlock(np.zeros(160 * 110, dtype=np.float32), captured_at=0.0)]
-            sess.decode(blocks_step1, cfg, is_final=False)
+            first = sess.decode(blocks_step1, cfg, is_final=False)
+            self.assertEqual((first.encoder_frames, first.reused_frames), (110, 0))
             # Forward #1 builds Layer 1 prompt KV (len=2); Forward #2 is the SINGLE partial pass
             # (10 frozen audio + 1 tail audio + 2 suffix = 13). NO extra freeze forward pass!
             self.assertEqual(inner.model.forward_seq_lens, [2, 13])
@@ -411,8 +412,11 @@ class PlanASweetSpotPolishTests(unittest.TestCase):
 
             # Step 2: 140 frames -> block 0 is skipped from delta_embeds (only 4 tail audio + 2 suffix = 6)!
             blocks_step2 = [AudioBlock(np.zeros(160 * 140, dtype=np.float32), captured_at=0.0)]
-            sess.decode(blocks_step2, cfg, is_final=False)
+            second = sess.decode(blocks_step2, cfg, is_final=False)
+            self.assertEqual((second.encoder_frames, second.reused_frames), (140, 100))
             self.assertEqual(inner.model.forward_seq_lens, [2, 13, 6])
+            final = sess.decode(blocks_step2, cfg, is_final=True, mutate_session=False)
+            self.assertEqual((final.encoder_frames, final.reused_frames), (140, 140))
         finally:
             _PROMPT_KV_CACHE.pop(id(inner), None)
 

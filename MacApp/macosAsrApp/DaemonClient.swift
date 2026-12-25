@@ -8,6 +8,7 @@ struct DaemonEvent {
     var inputLanguage: String? { raw["language"] as? String }
     var outputLanguage: String? { raw["output_language"] as? String }
     var translationActive: Bool? { raw["translation_active"] as? Bool }
+    var speechEndedAt: Double? { raw["speech_ended_at"] as? Double }
     var emittedAt: Double? { raw["emitted_at"] as? Double }
     var message: String? { raw["message"] as? String }
     var code: String? { raw["code"] as? String }

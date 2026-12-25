@@ -57,6 +57,7 @@ class _CallbackBridge(EventCallback):
         *,
         source_language: str | None = None,
         input_language_epoch: int | None = None,
+        speech_ended_at: float | None = None,
     ) -> None:
         if self._target:
             fn = getattr(self._target, "on_final_route", None)
@@ -68,6 +69,7 @@ class _CallbackBridge(EventCallback):
                         translation_active,
                         source_language=source_language,
                         input_language_epoch=input_language_epoch,
+                        speech_ended_at=speech_ended_at,
                     )
                 except TypeError:
                     fn(utterance_id, output_language, translation_active)

@@ -584,7 +584,7 @@ final class LiveDictationController {
                     translationActive: isTranslate,
                     daemonEmittedAt: event.emittedAt
                 )
-                stateMachine.onFinal(text, utterance: utterance)
+                stateMachine.onFinal(text, utterance: utterance, speechEndedAt: event.speechEndedAt)
             } else {
                 clearDraftPreview()
             }

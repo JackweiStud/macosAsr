@@ -15,6 +15,7 @@ from asr.oral_polisher import PolishResult
 from asr.partial_engine import PartialEngine, _UtteranceState
 from asr.streaming_decoder import StreamingStepResult
 from asr_daemon.__main__ import apply_env_overrides
+from asr_daemon.server import _CallbackBridge
 from asr_daemon.session import SessionController
 
 
@@ -229,6 +230,90 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
             self.assertIn("speculative_hit=True", joined)
             self.assertIn("first_emit_ms=", joined)
             self.assertIn("session_utt=1", joined)
+
+    def test_resume_gaps_count_audio_across_finals_but_not_discontinuities(self):
+        cfg = AsrConfig(sample_rate=100, input_block_seconds=.1, vad_start_speech_seconds=.2,
+                        vad_end_silence_seconds=.6, vad_rms_threshold=.05)
+        engine = PartialEngine(cfg, _RecordingCallback())
+        engine.set_listening(True)
+        engine._active_threshold = .05
+        engine._model = object()
+        tick = 0
+
+        def feed(pattern):
+            nonlocal tick
+            for char in pattern:
+                tick += 1
+                engine._audio_queue.put_nowait(AudioBlock(
+                    np.full(10, .2 if char == "v" else 0., dtype=np.float32), tick / 10, gap_before=char == "!"
+                ))
+            engine._drain_audio_blocks()
+
+        with self.assertLogs("asr.partial_engine", "INFO") as logs, patch(
+            "asr.partial_engine.generate_utterance_text", return_value="测试文字"
+        ):
+            feed("...vvv..vv......")
+            engine._process_active_utterance(.6)
+            self.assertIsNone(engine._utterance)
+            feed("..vvv")  # 600 ms before the final plus 200 ms after it.
+            feed("......")
+            engine._process_active_utterance(.6)
+            feed("v.vv")  # The isolated 100 ms burst did not meet the 200 ms start gate.
+            feed(".!.vv")
+            engine._clear_audio_state()
+            feed("...vv")
+            engine._clock_offset = lambda: 0
+            engine._discard_utterance_before(100.)
+            tick = 1000
+            feed("...vv")
+        gaps = [r.getMessage() for r in logs.records if "resume_gap_ms" in r.getMessage()]
+        self.assertEqual(gaps, [
+            "speech_resume u=1 resume_gap_ms=200.0",
+            "speech_resume u=2 resume_gap_ms=800.0",
+            "speech_resume u=3 resume_gap_ms=800.0",
+        ])
+        self.assertNotIn("encoder_reuse_ratio", " ".join(logs.output))
+
+    def test_prefetch_frame_weighting_and_last_voice_reach_final_event(self):
+        cfg = AsrConfig(sample_rate=100, input_block_seconds=.1, vad_end_silence_seconds=1.,
+                        final_audio_trim_enabled=False)
+        bridge = _CallbackBridge()
+        emitted = []
+        engine = PartialEngine(cfg, bridge)
+        session = SessionController(engine, cfg, emitted.append)
+        bridge.bind(session)
+        session._session_id = "test"
+        engine._clock_offset = lambda: 1000.
+        engine._model = object()
+        blocks = [AudioBlock(np.ones(10, dtype=np.float32), i * .1) for i in range(10)]
+        u = _UtteranceState(1, blocks, 0., .5, 0., audio_seconds=1.)
+        engine._utterance = u
+        calls = iter([(100, 0), (150, 100)])
+
+        class FakeSession:
+            def decode(self, *args, **kwargs):
+                frames, reused = next(calls)
+                return StreamingStepResult("测试文字", 0, 4, 0, 1, 10., frames, reused)
+
+            def reset(self, **kwargs):
+                pass
+
+        u.streaming_session = FakeSession()
+        with patch.object(engine, "_use_native_streaming", return_value=True), self.assertLogs(
+            "asr.partial_engine", "INFO"
+        ) as logs:
+            engine._process_active_utterance(1.)
+            u.silence_run_seconds = .4
+            engine._process_active_utterance(1.)
+            u.silence_run_seconds = 1.
+            engine._process_active_utterance(1.)
+        self.assertIn("speculative_hit=True", " ".join(logs.output))
+        self.assertIn("encoder_reuse_ratio=0.4000", " ".join(logs.output))
+        self.assertEqual((u.encoder_frames, u.reused_frames), (250, 100))
+        self.assertEqual([e["speech_ended_at"] for e in emitted if e["type"] == "final"], [1000.5])
+        self.assertTrue(all("speech_ended_at" not in e for e in emitted if e["type"] == "partial"))
+        session.on_final(2, "下一句", 1005.)
+        self.assertNotIn("speech_ended_at", emitted[-1])
 
     def test_session_events_include_emitted_at_and_short_final_records_first_emit(self) -> None:
         emitted: list[dict] = []

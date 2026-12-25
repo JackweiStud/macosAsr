@@ -281,7 +281,7 @@ final class InjectionStateMachine {
         }
     }
 
-    func onFinal(_ text: String, utterance: DictationUtterance) {
+    func onFinal(_ text: String, utterance: DictationUtterance, speechEndedAt: TimeInterval? = nil) {
         guard let (token, sessGen) = captureToken(for: utterance, settles: true) else { return }
         runOnInjectionQueue {
             let wasHUDStaged = (self.stagedInHUDUtterance == utterance)
@@ -301,6 +301,13 @@ final class InjectionStateMachine {
                 self.onFinalSettledPreview?(nil, wasHUDStaged)
                 return
             }
+            // A partial may already have been written. Measure the successful final
+            // settlement independently, including a no-op when the draft matches.
+            let completedAt = Date().timeIntervalSince1970
+            var latency = ""
+            if let end = speechEndedAt, end >= utterance.startedAt, end <= completedAt {
+                latency = String(format: " speech_end_to_write_ms=%.1f", (completedAt - end) * 1000)
+            }
             self.onFinalSettledPreview?(committed, wasHUDStaged)
             if let last = committed.last {
                 self.lastCommittedChar = last
@@ -308,7 +315,7 @@ final class InjectionStateMachine {
             }
             self.clearPending()
             self.clearUtteranceBinding(for: utterance)
-            AppLogger.log("final u=\(utterance.utteranceID) len=\(text.count)")
+            AppLogger.log("final u=\(utterance.utteranceID) len=\(text.count)\(latency)")
         }
     }
 

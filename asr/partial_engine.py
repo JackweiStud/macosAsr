@@ -36,6 +36,7 @@ from asr.oral_polisher import (
 )
 from asr.streaming_decoder import (
     Qwen3StreamingSession,
+    StreamingStepResult,
     has_cached_prompt_kv,
     supports_native_streaming,
     warm_up_session_for_streaming,
@@ -139,6 +140,18 @@ class _UtteranceState:
     prompt_echo_count: int = 0
     suppress_system_prompt: bool = False
     audio_incomplete: bool = False
+    encoder_frames: int = 0
+    reused_frames: int = 0
+
+    def record_encoder(self, step: StreamingStepResult) -> None:
+        # Sum actual decoder calls across seals, retries and speculative passes.
+        # Reading an already computed final does not visit the encoder again.
+        # Decoders without frame telemetry must still be able to emit text.
+        total = getattr(step, "encoder_frames", 0)
+        reused = getattr(step, "reused_frames", None)
+        if isinstance(total, int) and isinstance(reused, int) and 0 <= reused <= total:
+            self.encoder_frames += total
+            self.reused_frames += reused
 
 
 @dataclasses.dataclass(frozen=True)
@@ -213,6 +226,8 @@ class PartialEngine:
         self._pre_roll: Deque[AudioBlock] = deque()
         self._voiced_run_seconds = 0.0
         self._voiced_run_started_at: float | None = None
+        # Retain silence across natural finals, but never across recording boundaries.
+        self._pause_samples: int | None = None
         self._active_threshold = 0.0
         self._measured_noise_floor = 0.0
         # 1B：构造期默认挂接无状态 RMS 检测器（保持既有单元测试在不跑 _worker_loop 时 100% 兼容）；
@@ -331,6 +346,7 @@ class PartialEngine:
                 self._last_signal_at = 0.0
                 self._session_seq += 1
                 self._session_utterance_count = 0
+                self._pause_samples = None
                 self._pending_session_warmup_seq = None
                 self._session_idle_seconds = (
                     max(0.0, now - self._last_asr_activity_at)
@@ -623,6 +639,7 @@ class PartialEngine:
         self._dropped_blocks = self._input_overflows = 0
         self._gap_pending = self._gap_in_run = self._loss_reported = False
         with self._lock:
+            self._pause_samples = None
             old_utterance = self._utterance
             self._utterance = None
             self._pre_roll.clear()
@@ -810,6 +827,7 @@ class PartialEngine:
             if cutoff <= self._discard_before:
                 return
             self._discard_before = cutoff
+            self._pause_samples = None
             utterance = self._utterance
             replay: list[AudioBlock] = []
             if utterance is not None and utterance.speech_started_at <= cutoff:
@@ -1281,6 +1299,7 @@ class PartialEngine:
                 return True
 
             block_rms = audio_rms(block.samples)
+            resume_gap = None
             level_emit: tuple[Callable[[float, bool], None], float, bool] | None = None
             with self._lock:
                 # Stop may have raced with dequeue/RMS calculation. Put this
@@ -1304,6 +1323,7 @@ class PartialEngine:
                     self._last_signal_at = block.captured_at
                 utterance = self._utterance
                 if block.gap_before:
+                    self._pause_samples = None
                     if utterance is not None:
                         utterance.audio_incomplete = True
                     else:
@@ -1339,6 +1359,9 @@ class PartialEngine:
                             self._voiced_run_started_at = None
                             logger.debug("utterance started")
                     else:
+                        # A rejected false start belongs to the gap between accepted runs.
+                        if self._pause_samples is not None and self._voiced_run_seconds:
+                            self._pause_samples += round(self._voiced_run_seconds * cfg.sample_rate)
                         self._gap_in_run = False
                         self._voiced_run_seconds = 0.0
                         self._voiced_run_started_at = None
@@ -1370,6 +1393,16 @@ class PartialEngine:
                             utterance.voiced_seconds += len(block.samples) / float(cfg.sample_rate)
                     else:
                         utterance.silence_run_seconds += len(block.samples) / float(cfg.sample_rate)
+                # Count audio samples, not worker time. A new sentence must pass
+                # the start-of-speech gate, whose voiced frames are not silence.
+                if is_speech and self._utterance is not None:
+                    if self._pause_samples:
+                        resume_gap = (self._utterance.utterance_id, self._pause_samples * 1000 / cfg.sample_rate)
+                    self._pause_samples = 0
+                elif not is_speech and self._pause_samples is not None:
+                    self._pause_samples += len(block.samples)
+            if resume_gap is not None:
+                logger.info("speech_resume u=%s resume_gap_ms=%.1f", *resume_gap)
             # Emit audio level strictly outside self._lock so a slow socket sendall never stalls audio state.
             self._invoke_audio_level_emit(level_emit)
         return False
@@ -1506,6 +1539,7 @@ class PartialEngine:
                 effective_cfg = self._config_for_utterance(utterance)
                 session = self._get_streaming_session(utterance)
                 step = session.decode(utterance.blocks, effective_cfg, is_final=False)
+                utterance.record_encoder(step)
                 self._last_asr_activity_at = time.perf_counter()
                 utterance.last_partial_at = partial_call_at
                 if utterance.first_partial_decode_ms is None:
@@ -1517,7 +1551,7 @@ class PartialEngine:
                         utterance.suppress_system_prompt = True
                     utterance.speculative_final = None
                     rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
-                        session,
+                        utterance, session,
                         utterance.blocks,
                         effective_cfg,
                         is_final=False,
@@ -1602,10 +1636,11 @@ class PartialEngine:
         effective_cfg = self._config_for_utterance(utterance, cfg)
         session = self._get_streaming_session(utterance)
         step = session.decode(utterance.blocks, effective_cfg, is_final=True)
+        utterance.record_encoder(step)
         hypothesis = step.text
         if is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, seconds):
             hypothesis, _, _ = self._recover_prompt_echo(
-                session, utterance.blocks, effective_cfg, is_final=True
+                utterance, session, utterance.blocks, effective_cfg, is_final=True
             )
             if should_drop_final_text(hypothesis, cfg):
                 self._reject_window(utterance)
@@ -1637,6 +1672,7 @@ class PartialEngine:
 
     @staticmethod
     def _recover_prompt_echo(
+        utterance: _UtteranceState,
         session: Qwen3StreamingSession,
         blocks: list[AudioBlock],
         effective_cfg: AsrConfig,
@@ -1650,6 +1686,7 @@ class PartialEngine:
         clear_fn()
         zero_prompt_cfg = dataclasses.replace(effective_cfg, system_prompt="")
         rec_step = session.decode(blocks, zero_prompt_cfg, is_final=is_final, mutate_session=False)
+        utterance.record_encoder(rec_step)
         seconds = sum(len(b.samples) for b in blocks) / float(effective_cfg.sample_rate)
         if is_prompt_echo_hallucination(rec_step.text, effective_cfg.system_prompt, seconds, explicit_only=True):
             return "", rec_step.elapsed_ms, True
@@ -1911,6 +1948,7 @@ class PartialEngine:
             called_at = time.perf_counter()
             session = self._get_streaming_session(utterance)
             step = session.decode(final_blocks, effective_cfg, is_final=True, mutate_session=False)
+            utterance.record_encoder(step)
             self._last_asr_activity_at = time.perf_counter()
             hypothesis = step.text
             asr_ms = step.elapsed_ms
@@ -1921,7 +1959,7 @@ class PartialEngine:
             )
             if is_echo:
                 rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
-                    session,
+                    utterance, session,
                     final_blocks,
                     effective_cfg,
                     is_final=True,
@@ -2149,6 +2187,7 @@ class PartialEngine:
                 if native_streaming:
                     session = self._get_streaming_session(utterance)
                     step = session.decode(final_blocks, effective_cfg, is_final=True)
+                    utterance.record_encoder(step)
                     self._last_asr_activity_at = time.perf_counter()
                     hypothesis = step.text
                     cached_blocks = step.cached_blocks
@@ -2162,7 +2201,7 @@ class PartialEngine:
                 if native_streaming:
                     session = self._get_streaming_session(utterance)
                     rec_text, rec_ms, recovered_ran = self._recover_prompt_echo(
-                        session,
+                        utterance, session,
                         final_blocks,
                         effective_cfg,
                         is_final=True,
@@ -2261,6 +2300,10 @@ class PartialEngine:
             if utterance.max_queue_depth > 0 or utterance.max_backlog_ms > 0.0
             else ""
         )
+        encoder_suffix = (
+            f" encoder_reuse_ratio={utterance.reused_frames / utterance.encoder_frames:.4f}"
+            if utterance.encoder_frames else ""
+        )
         raw_len_suffix = f" raw_len={len(raw_final_text)}" if polish_suffix else ""
         will_emit_final = bool(final_text) and not should_drop_final_text(final_text, emit_cfg)
         if will_emit_final and utterance.first_emit_at is None:
@@ -2308,7 +2351,7 @@ class PartialEngine:
             first_emit_suffix,
             first_partial_suffix,
             session_suffix,
-            queue_suffix,
+            queue_suffix + encoder_suffix,
         )
 
         if translation_failed:
@@ -2333,6 +2376,7 @@ class PartialEngine:
                         emitted_translation,
                         source_language=decoded_lang,
                         input_language_epoch=decode_input_epoch,
+                        speech_ended_at=utterance.last_voice_at + self._clock_offset(),
                     )
                 except TypeError:
                     on_final_route(uid, emitted_out_lang, emitted_translation)

@@ -43,6 +43,8 @@ class StreamingStepResult:
     cached_blocks: int
     encoded_blocks: int
     elapsed_ms: float
+    encoder_frames: int = 0
+    reused_frames: int = 0
 
 
 @dataclasses.dataclass
@@ -594,6 +596,7 @@ class Qwen3StreamingSession:
         # 2. Block-cached AudioEncoder (8s disjoint blocks + exact tail reuse on final).
         audio_parts: list[Any] = []
         cached_hits = 0
+        reused_frames = 0
         encoded_count = 0
         num_blocks = (total_frames + self._block_frames - 1) // self._block_frames
         contiguous_frozen_blocks = 0
@@ -606,6 +609,7 @@ class Qwen3StreamingSession:
             if is_full_block and block_idx in self._cached_blocks:
                 audio_parts.append(self._cached_blocks[block_idx])
                 cached_hits += 1
+                reused_frames += seg_frames
                 if block_idx == contiguous_frozen_blocks:
                     contiguous_frozen_blocks += 1
                 continue
@@ -622,6 +626,7 @@ class Qwen3StreamingSession:
             ):
                 audio_parts.append(self._last_tail_audio[4])
                 cached_hits += 1
+                reused_frames += seg_frames
                 continue
 
             if raw_log_mel is not None:
@@ -808,5 +813,7 @@ class Qwen3StreamingSession:
             generated_tokens=len(generated),
             cached_blocks=cached_hits,
             encoded_blocks=encoded_count,
+            encoder_frames=total_frames,
+            reused_frames=reused_frames,
             elapsed_ms=elapsed_ms,
         )

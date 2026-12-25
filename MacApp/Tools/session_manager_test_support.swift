@@ -3,7 +3,20 @@ import Foundation
 // Compile-time boundaries for the Manager integration self-test. No live socket,
 // configuration file, application log, microphone, or CGEvent is accessed.
 enum AppLogger {
-    static func log(_ message: String, level: String = "INFO") {}
+    private static let lock = NSLock()
+    private static var captured: [String] = []
+    static var finalLogs: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return captured
+    }
+
+    static func log(_ message: String, level: String = "INFO") {
+        guard message.hasPrefix("final u=") else { return }
+        lock.lock()
+        captured.append(message)
+        lock.unlock()
+    }
 }
 
 final class ConfigManager {
