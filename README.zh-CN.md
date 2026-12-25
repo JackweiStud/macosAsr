@@ -6,9 +6,9 @@
 
 > 基于 `Qwen3-ASR` + `Qwen3-1.7B`（Apple MLX），100% 端侧离线运行。**MIT 免费开源、免装 Xcode、无订阅、无云端 API Key**，一行命令直接装好。
 
-![macosAsr 实机演示：说中文零退格直出英文](docs/assets/demo-zh-to-en.gif)
+![macosAsr v2.0.0 实机演示：中文真流式听写与无缝热切 ZH → EN](docs/assets/demo-zh-to-en.gif)
 
-*真机实录：按一下 `⌥Z` 用中文口述，灵动岛实时滚动中文草稿，停嘴瞬间在光标处零退格直接落成地道英文。*
+*真机实录（1.5× 节奏）：中文真流式边说边出 → 无缝热切 `ZH → EN`，说中文在光标处零退格直出地道英文（[观看/下载高清 MP4](https://github.com/JackweiStud/macosAsr/releases/download/v2.0.0/macosAsr-v2.0.0-demo.mp4)）。*
 
 规格文档：`docs/SDD/` · 开发进度：`docs/dev/PROGRESS.md` · 🐛 遇到问题或建议？[点此提交 GitHub Issue](https://github.com/JackweiStud/macosAsr/issues)
 
@@ -19,11 +19,11 @@
 市面上很多 Mac 本地听写工具主打英文批处理（录完松手等粘贴），中文支持和跨语种工作流往往是凑合的。`macosAsr` 从底层就是为 **中文 / 中英混说 + 写英文 Prompt / PR / Slack** 设计的：
 
 1. **纯本地真流式，连续说不用「说一句按一次」**：按一下 `⌥Z` 就能连续口述长段，`300–450 ms` 实时刷新；内置**语义标点双速断句**（完整句 `~0.65s` 干脆落字，思考停顿不抢切），停嘴几乎零等待落盘。
-2. **原生 `Qwen3-ASR` 中文与中英混说底盘**：不同于主打英文的 `Parakeet`（原生不支持中文）或容易幻觉的批处理 `Whisper`，原生支持中英技术词混说 + 自定义热词即时热生效 + 可选读取光标前 120 字本地纠偏。
+2. **原生 `Qwen3-ASR` 中文与中英混说底盘 + 技术单位自动规范**：不同于主打英文的 `Parakeet`（原生不支持中文）或容易幻觉的批处理 `Whisper`，原生支持中英技术词混说 + 自定义热词与动态主题提示；内置**中文技术单位定稿自动规范化**（`一百兆赫兹` → `100 MHz`、`两个G` → `2 GB`、`比特每秒` → `bps`，同时严格保护 `5G`/`5G-A` 及引号/代码），并支持可选读取光标前 120 字本地纠偏。
 3. **开箱即用的端侧「中说英/法出」工作流**：
    - **目标框零退格污染**：跨语种听写时，中文草稿只在灵动岛悬浮窗 2 行平滑滚动预览，目标输入框只落最终纯净译文；
    - **防大模型抢答护栏 + IDE 术语感知**：对着 ChatGPT / Claude / Cursor 用中文提问，它严格逐句直译为英文提问、**绝不自己抢答或吞字**；在 IDE/终端窗口自动切入技术术语译域。
-4. **抗噪与细节拉满，且 100% 免费开源**：内置 2.1 MB 纯 CPU `Silero ONNX` 神经 VAD（过滤敲键盘/风扇声、零 GPU 竞争），支持听写期 CoreAudio 自动静音外放并精准还原，国内网络自动切换 `hf-mirror.com` 镜像。
+4. **全应用防残留兼容、抗噪与隐私到位，100% 免费开源**：自动适配原生输入框与 Electron / WebView / Muse（悬浮预览 + 定稿单次干净落字，绝不残留脏草稿），密码框与密码管理器全链路零缓存拦截；内置 2.1 MB 纯 CPU `Silero ONNX` 神经 VAD（过滤敲键盘/风扇声、零 GPU 竞争），支持听写期 CoreAudio 自动静音外放并精准还原，国内网络自动切换 `hf-mirror.com` 镜像。
 
 ---
 
@@ -35,7 +35,7 @@
 | 对比维度 | **macosAsr（本项目）** | **VoiceInk** | **Superwhisper** | **豆包输入法（Mac）** | **Typeless** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **本地「真流式」边说边出** *(免录完等粘贴)* | ✅ **端侧实时流式 + 语义自动分句** | ❌ 本地为录完松手批处理 *(流式需云端)* | ❌ 录完松手批处理 | ✅ 云端实时流式 | ❌ 录完松手批处理 |
-| **中文 & 中英混说本地引擎** | ✅ **原生 `Qwen3-ASR` + 热词** | 🟡 Parakeet 不支持中文；需用 Whisper | 🟡 英文强于中文 | ✅ 云端中文/方言极强 | ✅ 云端多语种强 |
+| **中文 & 中英混说本地引擎** | ✅ **原生 `Qwen3-ASR` + 热词 + 单位规范** | 🟡 Parakeet 不支持中文；需用 Whisper | 🟡 英文强于中文 | ✅ 云端中文/方言极强 | ✅ 云端多语种强 |
 | **本地实时「中说英/法出」** | ✅ **开箱内置 `Qwen3-1.7B` + 防抢答 + 零退格** | 🟡 需另配本地 LLM 或接云端 API | 🟡 仅 Whisper 译英或 Pro 模式 | ❌ 以转写与云端润色为主 | ❌ 依赖云端翻译 |
 | **100% 纯本地零上传** | ✅ Qwen3 + MLX 全本地 | ✅ 本地模型支持 | ✅ 免费版支持本地 | ❌ 主力靠云端 *(含基础离线包)* | ❌ 云端处理 |
 | **开源 & 现成包免费** | ✅ **MIT 开源，一行命令免 Xcode 装** | 🟡 GPL *(免费需装 Xcode 自编译；成品包 $25 起)* | ❌ $85/年 或 $250 买断 | ❌ 闭源免费 | ❌ 闭源 *(免费限量，Pro $12–$30/月)* |
@@ -86,7 +86,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 
 ### 方式二：去 GitHub Releases 手动下载 `.dmg` / `.zip`
 
-1. 前往 [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) 下载 **`macosAsr-v0.2.0-arm64.dmg`**（或 `.zip`），将 `macosAsr.app` 拖入「应用程序」。
+1. 前往 [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) 下载 **`macosAsr-v2.0.0-arm64.dmg`**（或 `.zip`），将 `macosAsr.app` 拖入「应用程序」。
 2. **macOS 15 首次打开提示说明**（当前为免 \$99 苹果公证的社区版）：若系统提示“无法验证恶意软件”，在终端执行一行即可放行：
    ```bash
    xattr -cr /Applications/macosAsr.app
@@ -113,14 +113,6 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 - 不愿授予 **辅助功能**（将文字注入到光标处）或 **输入监控**（全局 **⌥Z** 快捷键）
 
 分发方式：**MIT 开源 + GitHub Releases 独立安装包**（见 [LICENSE](LICENSE)）。
-
----
-
-## 为什么不是别的方案
-
-- **不是云端听写**：音频不上传第三方，隐私和离线可用性更稳。
-- **不是录完再粘贴**：文字直接落到你正在编辑的 App，少一次复制/切换/粘贴。
-- **不是黑箱产品**：你能自己构建、看日志、调语言和模型，而不是被固定流程绑死。
 
 ---
 
@@ -158,7 +150,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 ### 1. 克隆并进入目录
 
 ```bash
-git clone https://github.com/<your-org>/macosAsr.git
+git clone https://github.com/JackweiStud/macosAsr.git
 cd macosAsr
 ```
 
@@ -230,7 +222,7 @@ brew install portaudio
 3. 对着麦克风说话（中文或英文 — 在 **Settings…** 中选择语言）
 4. 再按 **⌥Z** 结束（或 **Stop Live Dictation**）
 
-听写中菜单栏显示 **`🟢 Dictating…`**（开启跨语种翻译时显示 **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`**），同时在当前鼠标指针正上方弹出极简非抢焦黑曜石悬浮 HUD 胶囊（主副多屏自动跟随，贴近屏幕顶部自动翻转至鼠标下方；展示 7 柱实时麦克风声波、`Listening` / `Speaking` / `Polishing…` / `Translating…` 状态；跨语种听写时自动锚定底边向上展开为固定宽度 2 行逐行平滑上滚草稿窗，停嘴收拢回小胶囊，目标输入框只落纯净译文、零退格残留；支持跨主副屏自由拖动、双击回到鼠标上方，绝不抢焦点也不打断当前听写）。
+听写中菜单栏显示 **`🟢 Dictating…`**（开启跨语种翻译时显示 **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`**），同时在当前鼠标指针正上方弹出极简非抢焦黑曜石悬浮 HUD 胶囊（主副多屏自动跟随，贴近屏幕顶部自动翻转至鼠标下方；统一显示 `Listening` 标题与低噪音 7 柱声波，原生输入框保持紧凑胶囊，非 AX 应用与跨语种模式会话内锁死固定 2 行框不来回伸缩跳动；定稿后原位淡化显示已提交内容并在 5 秒后自动淡出归空；支持跨主副屏自由拖动、双击回到鼠标上方，绝不抢焦点也不打断当前听写）。
 
 **停止和手动编辑**　按 ⌥Z 或点菜单里的 **Stop Live Dictation** 都会先关麦，再处理停止前录到的末句。等菜单恢复就绪再编辑。如果你在编辑器里敲键或点击，App 会取消当前句尚未执行的写入，保护你刚输入的文字。停止超时会提示检查末句。
 
@@ -317,11 +309,10 @@ cd /path/to/macosAsr
 - **Format technical units in Chinese dictation（中文技术单位规范化，默认开启）** 在中文定稿时将 `一百兆赫兹`、`两个G`、`十到二十毫秒`、`负八十五分贝毫瓦` 写为 `100 MHz`、`2 GB`、`10-20 ms`、`-85 dBm`。实时草稿保持原样。设置立即保存生效，旧配置缺少该项时默认开启。规则在顺稿或翻译前执行，无需加载模型。
   - 支持频率、比特与字节速率、帧率、存储、电学、信号和毫秒至纳秒的时间单位。无数字时仅处理独立单位或明确的单位说明，如“单位是比特每秒”。
   - 保留 `5G-A`、`500兆`、已有英文单位，以及识别出的引号、代码、路径、命令和“原样保留”片段。裸 `G` 需要明确的容量语境，`2G` 至 `6G` 优先保留。仅用本地文本判断，遇到歧义可能跳过。
-- **顺稿与纠错**：顺稿模型接收单位处理和基础清理后的文本。短句只做规则清理，模型失败或关键内容被改动时回退。拼音候选仅用于[离线评测](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测)，不写入输入框。
-- **Custom hotwords / terms**：预置常用开发与项目术语，支持自由增删改并点击 **Save & Apply** 即时生效，显著提升中英混说与专有名词识别率
-- **Oral polish（两档，即时热切换）**：
+- **Custom hotwords / terms**：预置常用开发与项目术语，支持自由增删改（支持 `⌘V/⌘C/⌘X/⌘A/⌘Z` 与右键纯文本粘贴）并点击 **Save & Apply** 即时生效，显著提升中英混说与专有名词识别率
+- **Oral polish（顺稿与纠错，两档即时热切换）**：
   - `Off (default)` 关闭顺稿。若需原始中文听写，同时关闭技术单位规范化并选择中文输出。
-  - `Local LLM (rules + Qwen3 1.7B)`：句末本地顺稿（规则预清理 + 本地 `mlx-community/Qwen3-1.7B-4bit` + Prefix KV Cache 复用 + 无损 Prompt-Lookup Copy-Speculative 推测解码 + 强数学守卫防截断/防扩写/保英文与数字），单句顺稿 `~85–330 ms` 且在句末静音等待期内由后台预跑隐藏，按需加载（~1 GB 内存），切回 `Off` 立即卸载释放内存
+  - `Local LLM (rules + Qwen3 1.7B)`：接收单位规范化与基础清理后的文本，句末本地顺稿（短句仅跑 0 ms 确定性规则；长句启用本地 `mlx-community/Qwen3-1.7B-4bit` + Prefix KV Cache 复用 + 无损 Prompt-Lookup Copy-Speculative 推测解码 + 强数学守卫防截断/防扩写/保英文、数字、单位与否定语义，异常或被拒时安全回退清洗后原文），单句顺稿 `~85–330 ms` 藏入句末静音等待期，按需加载（~1 GB 内存），切回 `Off` 立即卸载释放内存。拼音候选仅用于[离线评测](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测)，不写入输入框。
 - **Read active window & cursor context（默认关闭）**：按需勾选后，在按 `⌥Z` 时本地读取当前窗口标题与光标前最多 120 字辅助纠偏（不出本机、不记日志、自动跳过密码框与密码管理器）
 - **Show floating status HUD capsule while dictating（默认开启）**：控制非抢焦悬浮状态胶囊的显隐，即时生效
 - **Mute system audio output while dictating（默认关闭，可选）**：按需勾选后，在听写期间通过原生 CoreAudio 临时静音 Mac 系统音频输出（防止音乐/视频外放串入麦克风），结束、异常或退出时精准还原原有静音状态（若听写前本就静音或设备不支持则自动跳过）
@@ -378,10 +369,8 @@ tail -20 log/daemon.log
 | 出现 ⚠️ ASR | daemon 异常退出或 IPC 断开；点菜单 **Restart ASR Daemon**，或按 **⌥Z** 触发重启；看 `log/macapp.log` |
 | Live 无文字 | 确认 `trusted=true`（macapp.log）；备忘录在前台再点 Start |
 | **⌥Z** 无反应（菜单可用） | 开启 **输入监控**；Quit 后重启；查看 macapp.log 是否有 `hotkey_event_tap_started` |
-| 按 **⌥Z** 出现 **Ω** | rebuild 最新版（会吞掉 ⌥Z）；确认辅助功能已 ON |
 | codesign 卡住 | 运行 `./scripts/setup_codesign_acl.sh` |
-| Quit 灰色无法退出 | 已修复：Quit 需指向 App 自身 action；请 rebuild 后重试 |
-| 退出后 daemon 仍占内存 | rebuild 最新版；Quit 会短等后终止卡住的 daemon。若异常残留仍存在，可 `pkill -f asr_daemon` |
+| 退出后 daemon 异常残留 | Quit 会短等后自动终止卡住的 daemon；若极端情况仍有残留，可执行 `pkill -f asr_daemon` |
 | 桌面快捷方式移动仓库后失效 | 在新路径重新运行 `./scripts/install_desktop_shortcut.sh` |
 
 ---

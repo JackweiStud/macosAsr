@@ -6,9 +6,9 @@
 
 > Powered by `Qwen3-ASR` + `Qwen3-1.7B` (Apple MLX), 100% offline on-device. **MIT open source, free, no Xcode required, no subscriptions, no cloud API keys** — one-line install.
 
-![macosAsr live demo: speak Chinese, land clean English at cursor with zero backspaces](docs/assets/demo-zh-to-en.gif)
+![macosAsr v2.0.0 live demo: streaming Chinese dictation & hot-switch ZH → EN](docs/assets/demo-zh-to-en.gif)
 
-*Live screen recording: press `⌥Z` once and speak Chinese — drafts scroll inside the Dynamic Island HUD, then land cleanly at the cursor in natural English with zero backspaces.*
+*Live screen recording (1.5×): real-time Chinese streaming dictation → instant hot-switch to `ZH → EN`, landing clean English at the cursor with zero backspaces ([Download HD MP4](https://github.com/JackweiStud/macosAsr/releases/download/v2.0.0/macosAsr-v2.0.0-demo.mp4)).*
 
 Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md` · 🐛 Found a bug or have feedback? [Open a GitHub Issue](https://github.com/JackweiStud/macosAsr/issues)
 
@@ -19,11 +19,11 @@ Specs: `docs/SDD/` · Progress: `docs/dev/PROGRESS.md` · 🐛 Found a bug or ha
 Most local Mac dictation tools are built around English batch recording (hold, finish speaking, wait, paste), leaving Chinese code-switching and cross-language workflows as afterthoughts. `macosAsr` is built from the ground up for **Chinese / bilingual tech dictation and writing English Prompts, PRs, and Slack messages**:
 
 1. **True On-Device Streaming — Speak Continuously Without Re-Triggering**: Press `⌥Z` once and speak for minutes; live partials refresh in `300–450 ms` with semantic dual-speed endpointing (~`0.65s` snappy commits on complete sentences without cutting off mid-thought) and near-zero wait after you stop.
-2. **Native `Qwen3-ASR` for Chinese & Code-Switching**: Unlike English-first `Parakeet` (no native Chinese support) or batch `Whisper`, `macosAsr` handles Mandarin mixed with English technical terms out of the box, with live-applied custom hotwords and optional local context from the 120 chars before your cursor.
+2. **Native `Qwen3-ASR` for Chinese & Code-Switching + Automatic Technical Unit Formatting**: Unlike English-first `Parakeet` (no native Chinese support) or batch `Whisper`, `macosAsr` handles Mandarin mixed with English technical terms out of the box, with hot-reloaded custom hotwords, dynamic topic hints, and **automatic Chinese technical unit formatting** (`一百兆赫兹` → `100 MHz`, `两个G` → `2 GB`, `比特每秒` → `bps`, while preserving `5G`/`5G-A` and quoted/code literals), plus optional local context from the 120 chars before your cursor.
 3. **Out-of-the-Box Local "Speak Chinese → Output English/French"**:
    - **Zero Backspace Pollution**: Source drafts scroll smoothly inside the 2-line Dynamic Island HUD while only the clean final translation lands in your target app;
    - **Anti-Hijack Guardrails & IDE Technical Domain**: Speaking questions to ChatGPT / Claude / Cursor in Chinese translates sentence-by-sentence into English prompts **without the LLM answering your question itself**, and automatically switches to technical terminology inside IDEs and terminals.
-4. **Noise-Immune & Thoughtful, 100% Free & Open Source**: Bundles a 2.1 MB CPU-only `Silero ONNX` neural VAD (filters keyboard/mouse/fan noise with zero MLX GPU contention), optional CoreAudio system audio auto-mute/restore during dictation, and automatic `hf-mirror.com` fallback.
+4. **Cross-App Safe Injection, Noise-Immune & Privacy-First — 100% Free & Open Source**: Adapts automatically to native AX controls and Electron / WebView / Muse fields (HUD preview + clean single final commit with zero leftover drafts), blocks password fields and credential managers with zero caching, bundles a 2.1 MB CPU-only `Silero ONNX` neural VAD (filters keyboard/mouse/fan noise with zero MLX GPU contention), includes optional CoreAudio system audio auto-mute/restore, and auto-falls back to `hf-mirror.com`.
 
 ---
 
@@ -35,7 +35,7 @@ Most local Mac dictation tools are built around English batch recording (hold, f
 | Feature | **macosAsr (This Repo)** | **VoiceInk** | **Superwhisper** | **Doubao Input (Mac)** | **Typeless** |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Local True Streaming** *(no wait-after-stop paste)* | ✅ **On-device streaming + semantic endpointing** | ❌ Local is batch after stop *(streaming requires cloud)* | ❌ Batch after stop | ✅ Cloud streaming | ❌ Batch after stop |
-| **Chinese & Bilingual Local Engine** | ✅ **Native `Qwen3-ASR` + hotwords** | 🟡 Parakeet lacks Chinese; falls back to Whisper | 🟡 Stronger in English | ✅ Strong cloud Chinese/dialects | ✅ Strong cloud multilingual |
+| **Chinese & Bilingual Local Engine** | ✅ **Native `Qwen3-ASR` + hotwords + unit formatting** | 🟡 Parakeet lacks Chinese; falls back to Whisper | 🟡 Stronger in English | ✅ Strong cloud Chinese/dialects | ✅ Strong cloud multilingual |
 | **Local Real-Time Translation** *(ZH → EN/FR)* | ✅ **Built-in `Qwen3-1.7B` + anti-hijack + 0 backspace** | 🟡 Requires external local LLM or cloud API | 🟡 Whisper EN-only or Pro mode | ❌ Focused on transcription/polish | ❌ Cloud translation |
 | **100% Offline, Zero Upload** | ✅ Qwen3 + MLX on-device | ✅ Local models supported | ✅ Free tier supports local | ❌ Cloud-first *(basic offline pack)* | ❌ Cloud processing |
 | **Open Source & Free Pre-Built App** | ✅ **MIT, 1-line install without Xcode** | 🟡 GPL *(free requires Xcode build; notarized app from $25)* | ❌ $85/yr or $250 lifetime | ❌ Closed-source free | ❌ Closed-source *(capped free; Pro $12–$30/mo)* |
@@ -88,7 +88,7 @@ What this does automatically:
 
 ### Option 2: Download `.dmg` / `.zip` from GitHub Releases
 
-1. Download **`macosAsr-v0.2.0-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) and drag `macosAsr.app` to **Applications**.
+1. Download **`macosAsr-v2.0.0-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) and drag `macosAsr.app` to **Applications**.
 2. **First launch on macOS 15 Sequoia** (currently ad-hoc signed while pre-notarization): if macOS blocks the downloaded app, either run once in Terminal:
    ```bash
    xattr -cr /Applications/macosAsr.app
@@ -115,14 +115,6 @@ Once **`🎤 ASR`** appears in the menu bar:
 - Won’t grant **Accessibility** (required to inject text at the cursor) or **Input Monitoring** (required for the global **⌥Z** shortcut)
 
 Distribution: **MIT open source on GitHub** ([LICENSE](LICENSE)).
-
----
-
-## Why not another dictation tool?
-
-- **Not cloud dictation**: your audio stays local, which is better for privacy and offline use.
-- **Not a record-then-paste workflow**: text is injected directly into the active app instead of leaving you with a transcript to move around.
-- **Not a black-box consumer app**: you can build it, inspect logs, switch language and model settings, and control the behavior yourself.
 
 ---
 
@@ -160,7 +152,7 @@ Model weights are **not** shipped in this repo. First launch downloads ~**3 GB**
 ### 1. Clone
 
 ```bash
-git clone https://github.com/<your-org>/macosAsr.git
+git clone https://github.com/JackweiStud/macosAsr.git
 cd macosAsr
 ```
 
@@ -234,7 +226,7 @@ Without this, the menu still works; **⌥Z** only works globally after authoriza
 3. Speak (Chinese or English — set language under **Settings…**)
 4. Press **⌥Z** again to stop (or **Stop Live Dictation**)
 
-While dictating, the menu bar shows **`🟢 Dictating…`** (or **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`** when cross-language output translation is active) alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a live 7-bar mic waveform and `Listening` / `Speaking` / `Polishing…` / `Translating…` status; in cross-language mode, smoothly expands upward into a 2-line vertical line-by-line rolling draft preview so the target input box receives only clean final translations with zero backspaces; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
+While dictating, the menu bar shows **`🟢 Dictating…`** (or **`🟢 → EN` / `🟢 → FR` / `🟢 → ZH`** when cross-language output translation is active) alongside a minimal non-activating floating HUD capsule anchored slightly above your mouse cursor on whichever display you start from (auto-flips below near the top edge, shows a steady `Listening` title with a damped 7-bar mic waveform; stays compact for native AX fields and locks to a fixed 2-line preview box for non-AX apps and cross-language translation so it never jumps in size; committed text gently fades in place and clears after 5 seconds; drag freely across displays, double-click to re-anchor near the cursor, never steals focus or interrupts dictation).
 
 **Stopping and editing.** Press ⌥Z or choose **Stop Live Dictation** to close the microphone and finish the last sentence from buffered audio. Wait for Ready before editing. Typing or clicking in the editor cancels pending writes for the current sentence. If stopping times out, check the last sentence.
 
@@ -320,11 +312,10 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 - **Chinese dictation terms** add up to eight ASR hints from specific topics in the last three utterances and the optional window title. User terms take priority. Only the last sentence is kept verbatim. Changing input language or ending the session clears history. Translation skips these hints.
 - **Format technical units in Chinese dictation** is on by default, including for older settings files. Local rules format Chinese finals before optional polishing or translation, leaving live previews untouched. Examples include `一百兆赫兹` → `100 MHz`, `两个G` → `2 GB`, and `十到二十毫秒` → `10-20 ms`. The setting takes effect without restarting or loading another model.
   - Covers frequency, data and frame rates, storage, signal and electrical quantities, and subsecond timing. Standalone labels such as `单位是比特每秒` are supported. Ambiguous `500兆`, mobile generations such as `5G-A`, existing symbols, and recognized literals are left alone.
-- **Oral polish** receives the cleaned source after optional unit formatting. Short inputs use rules only. Model failures and rejected edits fall back to the cleaned source. Phonetic suggestions are limited to [offline evaluation](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测).
-- **Custom hotwords / terms**: pre-populated with common developer terms, editable and hot-applied via **Save & Apply** to improve mixed-language technical terminology accuracy
+- **Custom hotwords / terms**: pre-populated with common developer terms, editable (with standard `⌘V/⌘C/⌘X/⌘A/⌘Z` shortcuts and plain-text right-click paste) and hot-applied via **Save & Apply** to improve mixed-language technical terminology accuracy
 - **Oral polish (2 modes, hot-switched without restart)**:
   - `Off (default)` disables polishing. For raw Chinese dictation, also disable technical unit formatting and select Chinese output.
-  - `Local LLM (rules + Qwen3 1.7B)`: end-of-utterance local smoothing (deterministic filler/stutter rules + lazy-loaded `mlx-community/Qwen3-1.7B-4bit` with Prefix KV Cache reuse + bit-exact Prompt-Lookup Copy-Speculative decoding + strict anti-truncation/anti-expansion/term-preservation guardrails; ~85–330 ms hidden inside the end-of-speech silence window via speculative prefetch, ~1 GB RAM loaded on demand and freed immediately when switched back to `Off`)
+  - `Local LLM (rules + Qwen3 1.7B)`: receives the source after optional unit formatting and runs end-of-utterance local smoothing (short inputs use 0 ms deterministic rules only; longer inputs use lazy-loaded `mlx-community/Qwen3-1.7B-4bit` with Prefix KV Cache reuse, bit-exact Prompt-Lookup Copy-Speculative decoding, and strict guardrails protecting numbers, units, technical terms, and negations — falling back safely to the cleaned source if rejected or unavailable; ~85–330 ms hidden inside the end-of-speech silence window, ~1 GB RAM loaded on demand and freed immediately when switched back to `Off`). Phonetic suggestions are limited to [offline evaluation](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测).
 - **Read active window & cursor context (off by default)**: opt-in local-only context capture at `⌥Z` start (reads active window title and up to 120 chars before the cursor; never logged; automatically skips password fields and credential managers)
 - **Show floating status HUD capsule while dictating (on by default)**: toggles the draggable non-activating HUD capsule immediately
 - **Mute system audio output while dictating (off by default, optional)**: uses native CoreAudio to mute Mac speaker/output playback during dictation (preventing media bleed) and restores your exact previous mute state when dictation stops or exits (skips if already muted or unsupported)
@@ -379,10 +370,8 @@ tail -20 log/daemon.log
 | ⚠️ ASR appears | The daemon exited or IPC broke; click **Restart ASR Daemon**, or press **⌥Z** to respawn; check `log/macapp.log` |
 | Live but no text | Check `trusted=true` in macapp.log; bring Notes to front before Start |
 | **⌥Z** does nothing (menu works) | Grant **Input Monitoring**; Quit and relaunch; check `hotkey_event_tap_started` in macapp.log |
-| **Ω** appears when pressing ⌥Z | Rebuild latest app (tap should consume ⌥Z); confirm Accessibility is ON |
 | codesign hangs | Run `./scripts/setup_codesign_acl.sh` |
-| Quit greyed out | Rebuild (Quit must target the app action) |
-| Daemon still in memory after quit | Rebuild the latest app; Quit now waits briefly and terminates a stuck daemon. If a stale process remains, run `pkill -f asr_daemon` |
+| Stale daemon process after quit | Quit waits briefly and terminates a stuck daemon automatically; if a stale process still remains, run `pkill -f asr_daemon` |
 | Desktop shortcut fails after moving repo | Re-run `./scripts/install_desktop_shortcut.sh` from the new clone path |
 
 ---

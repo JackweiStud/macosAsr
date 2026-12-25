@@ -2,7 +2,7 @@
 # One-line installer for macosAsr (Apple Silicon macOS 15.0+ only)
 set -euo pipefail
 
-VERSION="${MACOSASR_VERSION:-v0.2.0}"
+VERSION="${MACOSASR_VERSION:-v2.0.0}"
 REPO="JackweiStud/macosAsr"
 ZIP_NAME="macosAsr-${VERSION}-arm64.zip"
 

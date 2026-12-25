@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION_TAG="${1:-v0.2.0}"
+VERSION_TAG="${1:-v2.0.0}"
 SHORT_VERSION="${VERSION_TAG#v}"
 APP_NAME="macosAsr"
 BIN_NAME="macosAsrApp"
