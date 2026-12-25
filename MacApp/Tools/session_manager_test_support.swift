@@ -18,6 +18,7 @@ final class ConfigManager {
     let vadEndSilenceSeconds = 1.5
     let customHotwords = ""
     let screenContextEnabled = false
+    let unitNormalizationEnabled = true
     let oralPolishEnabled = false
     let hudEnabled = true
     let hfEndpointMode = "auto"

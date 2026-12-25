@@ -541,6 +541,8 @@ class DaemonServer:
                 self._config.language = new_language
             if new_output is not None:
                 self._config.output_language = new_output
+            if isinstance(msg.get("unit_normalization_enabled"), bool):
+                self._config.unit_normalization_enabled = msg["unit_normalization_enabled"]
             if new_polish is not None:
                 self._config.oral_polish_enabled = new_polish
             if new_hf_mode is not None:
@@ -628,6 +630,7 @@ class DaemonServer:
                     "partial_interval_seconds": snap.partial_interval_seconds,
                     "vad_end_silence_seconds": snap.vad_end_silence_seconds,
                     "context_chars": len(snap.system_prompt),
+                    "unit_normalization_enabled": snap.unit_normalization_enabled,
                     "oral_polish_enabled": snap.oral_polish_enabled,
                     "output_language": snap.effective_output_language(),
                 }

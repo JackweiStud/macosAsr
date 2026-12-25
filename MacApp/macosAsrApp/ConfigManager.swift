@@ -39,6 +39,7 @@ final class ConfigManager {
     var vadEndSilenceSeconds: Double { config.vadEndSilenceSeconds }
     var customHotwords: String { config.customHotwords }
     var screenContextEnabled: Bool { config.screenContextEnabled }
+    var unitNormalizationEnabled: Bool { config.unitNormalizationEnabled }
     var oralPolishEnabled: Bool { config.oralPolishEnabled }
     var hudEnabled: Bool { config.hudEnabled }
     var muteOutputWhileDictating: Bool { config.muteOutputWhileDictating }
@@ -98,6 +99,17 @@ final class ConfigManager {
         config.screenContextEnabled = enabled
         try save()
         AppLogger.log("config_saved screen_context_enabled=\(enabled) path=\(configURL.path)")
+    }
+
+    func saveUnitNormalizationEnabled(_ enabled: Bool) throws {
+        let previous = config.unitNormalizationEnabled
+        config.unitNormalizationEnabled = enabled
+        do {
+            try save()
+        } catch {
+            config.unitNormalizationEnabled = previous
+            throw error
+        }
     }
 
     func saveOralPolishEnabled(_ enabled: Bool) throws {

@@ -23,6 +23,7 @@ from typing import Any, Callable
 from asr.asr_core import compact_text, normalize_text
 from asr.config import AsrConfig
 from asr.dictation_safety import validate_edits
+from asr.unit_normalizer import SYMBOLS, UNIT_NAMES
 
 logger = logging.getLogger(__name__)
 
@@ -572,7 +573,7 @@ def validate_polished_output(
     reason = validate_edits(original, candidate, brands)
     if reason:
         return False, reason
-    if not _quantities_preserved(original, candidate, "", ""):
+    if _missing_unit_labels(original, candidate) or not _quantities_preserved(original, candidate, "", ""):
         return False, "changed_quantity"
     if cand_compact.startswith(orig_compact) and cand_len > orig_len:
         return False, "appended_text"
@@ -638,16 +639,17 @@ def _extract_translation_protected_tokens(
 
 
 _UNIT_NAMES = {
-    "赫兹": "Hz", "千赫兹": "kHz", "兆赫兹": "MHz", "吉赫兹": "GHz",
-    "毫秒": "ms", "微秒": "μs", "分贝": "dB",
+    **UNIT_NAMES,
     "hertz": "Hz", "kilohertz": "kHz", "megahertz": "MHz", "gigahertz": "GHz",
     "millisecond": "ms", "milliseconds": "ms", "milliseconde": "ms", "millisecondes": "ms",
     "microsecond": "μs", "microseconds": "μs", "decibel": "dB", "decibels": "dB",
     "percent": "%", "pour cent": "%", "％": "%", "µs": "μs", "us": "μs",
 }
+_SYMBOL_PATTERN = "|".join(sorted(SYMBOLS, key=len, reverse=True))
+_STANDALONE_UNIT = re.compile(r"(?<![a-zA-Z0-9_/])(?:" + _SYMBOL_PATTERN + r")(?![a-zA-Z0-9_/])")
 _UNIT = re.compile(
     r"\s*(" + "|".join(sorted(_UNIT_NAMES, key=len, reverse=True))
-    + r"|%|[kmgt]?hz|dbm?|[kmgt]?bps|ms|μs|[kmgt]?b)(?![a-z])",
+    + "|" + _SYMBOL_PATTERN + r"|%|[kmgt]?hz|dbm?|[kmgt]?bps|ms|μs|[kmgt]?b)(?![a-z/])",
     re.IGNORECASE,
 )
 _NUMBER = re.compile(r"(?:[<>]=?|[+\-−±~×÷])?\d+(?:\.\d+)?")
@@ -712,12 +714,22 @@ def _quantities_preserved(source: str, candidate: str, source_lang: str, target:
     return pos == len(actual)
 
 
+def _missing_unit_labels(source: str, candidate: str) -> list[str]:
+    """Guard standalone symbols separately from numbered quantities."""
+    def labels(text: str) -> Counter[str]:
+        return Counter(m[0] for m in _STANDALONE_UNIT.finditer(text)
+                       if not text[:m.start()].rstrip()[-1:].isdigit())
+
+    expected = labels(source)
+    return list((expected - labels(candidate)).elements()) if expected else []
+
+
 def _missing_translation_tokens(
     source: str, candidate: str, source_lang: str, target: str, extra_terms: frozenset[str] | None,
 ) -> list[str]:
     protected = _extract_translation_protected_tokens(source, source_lang, extra_protected_terms=extra_terms)
     received = Counter(t.rstrip(".-").lower() for t in _ASCII_TOKEN_RE.findall(candidate))
-    missing = []
+    missing = _missing_unit_labels(source, candidate)
     for match in _ASCII_TOKEN_RE.finditer(source):
         term = match[0].rstrip(".-")
         key = term.lower()

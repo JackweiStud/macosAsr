@@ -3,7 +3,8 @@ import Cocoa
 // Minimal stub so SettingsWindowController compiles standalone without IPC/DaemonClient.
 final class DaemonManager {
     static let shared = DaemonManager()
-    func pushRuntimeDictationSettings() {}
+    private(set) var pushes = 0
+    func pushRuntimeDictationSettings() { pushes += 1 }
 }
 
 private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -47,6 +48,41 @@ private func keyEvent(
 struct SettingsEditorSelfTest {
     static func main() {
         _ = NSApplication.shared
+        let legacy = try! JSONDecoder().decode(AppConfig.self, from: Data("{}".utf8))
+        check(legacy.unitNormalizationEnabled && AppConfig.defaults.unitNormalizationEnabled, "unit defaults")
+        var changed = legacy
+        changed.unitNormalizationEnabled = false
+        let saved = try! JSONEncoder().encode(changed)
+        let restored = try! JSONDecoder().decode(AppConfig.self, from: saved)
+        check(restored == changed, "unit opt-out did not persist")
+        // Exercise the real settings action without touching the user's preferences.
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        setenv("MACOSASR_APP_SUPPORT_DIR", temp.path, 1)
+        check(ProjectPaths.appSupportDir.path == temp.path, "settings test needs an isolated config")
+        let root = SettingsWindowController.shared.window!.contentView!
+        root.layoutSubtreeIfNeeded()
+        func unitButton(_ view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title.hasPrefix("Format technical units") {
+                return button
+            }
+            for child in view.subviews {
+                if let found = unitButton(child) { return found }
+            }
+            return nil
+        }
+        guard let button = unitButton(root) else { fatalError("missing unit setting") }
+        check(button.state == .on && !button.isHidden && button.frame.width >= button.intrinsicContentSize.width,
+              "unit checkbox should default on and fit the settings window")
+        for expected in [false, true] {
+            button.performClick(nil)
+            let data = try! Data(contentsOf: temp.appendingPathComponent("config.json"))
+            let config = try! JSONDecoder().decode(AppConfig.self, from: data)
+            check(config.unitNormalizationEnabled == expected && !config.oralPolishEnabled,
+                  "unit checkbox should save independently")
+        }
+        check(DaemonManager.shared.pushes == 2, "each click must push runtime settings")
+        print("PASS: Technical unit checkbox, legacy defaults, persistence and runtime update requests")
         let pb = NSPasteboard.withUniqueName()
         defer { pb.releaseGlobally() }
 

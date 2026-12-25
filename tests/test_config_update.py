@@ -183,6 +183,19 @@ class HotwordsAndScreenContextTests(unittest.TestCase):
         self.assertIn("oralPolishPopUp", settings)
         self.assertIn("static let defaultOralPolishEnabled = false", app_config)
 
+    def test_unit_normalization_default_env_and_hot_update(self):
+        from asr_daemon.__main__ import apply_env_overrides
+        config = AsrConfig()
+        self.assertTrue(config.unit_normalization_enabled)
+        apply_env_overrides(config, {"MACOSASR_UNIT_NORMALIZATION": "0"})
+        self.assertFalse(config.unit_normalization_enabled)
+        server = DaemonServer(Path("/tmp/macosasr-unit-test.sock"), config, skip_model=True)
+        for value, expected in [(True, True), ("false", True), (False, False), (1, False)]:
+            events = server._dispatch({"protocol": 1, "cmd": "config_update", "unit_normalization_enabled": value})
+            self.assertIs(config.unit_normalization_enabled, expected)
+            self.assertIs(events[0]["unit_normalization_enabled"], expected)
+            self.assertFalse(config.requires_post_processor_llm)
+
     def test_config_update_toggles_oral_polish_enabled(self) -> None:
         config = AsrConfig(oral_polish_enabled=False)
         server = DaemonServer(Path("/tmp/macosasr-polish-test.sock"), config, skip_model=True)

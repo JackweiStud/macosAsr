@@ -28,6 +28,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let hotwordsTextView = EditablePlainTextView(frame: .zero)
     private let hotwordsStatusLabel = NSTextField(labelWithString: "")
     private let oralPolishPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let unitCheckbox = NSButton(
+        checkboxWithTitle: "Format technical units in Chinese dictation (一百兆赫兹 → 100 MHz)",
+        target: nil,
+        action: nil
+    )
     private let screenContextCheckbox = NSButton(
         checkboxWithTitle: "Read active window & cursor context (optional)",
         target: nil,
@@ -46,7 +51,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let hfEndpointPopUp = NSPopUpButton(frame: .zero, pullsDown: false)
 
     private static let preferredContentWidth: CGFloat = 560
-    private static let fullContentHeight: CGFloat = 820
+    private static let fullContentHeight: CGFloat = 854
 
     private init() {
         let visibleHeight = NSScreen.main?.visibleFrame.height ?? 900
@@ -269,6 +274,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         oralPolishHint.textColor = .secondaryLabelColor
         oralPolishHint.translatesAutoresizingMaskIntoConstraints = false
 
+        unitCheckbox.target = self
+        unitCheckbox.action = #selector(unitNormalizationToggled(_:))
+        unitCheckbox.toolTip = "Applies at sentence end, even with oral polish off. Leaves live previews unchanged."
+        unitCheckbox.translatesAutoresizingMaskIntoConstraints = false
+
         screenContextCheckbox.target = self
         screenContextCheckbox.action = #selector(screenContextToggled(_:))
         screenContextCheckbox.translatesAutoresizingMaskIntoConstraints = false
@@ -320,7 +330,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             vadLabel, vadEndSilencePopUp, partialLabel, partialIntervalPopUp, hint,
             contextTitle, hotwordsLabel, scrollView, applyHotwordsButton,
             resetHotwordsButton, hotwordsStatusLabel, oralPolishLabel, oralPolishPopUp,
-            oralPolishHint, screenContextCheckbox, screenContextHint, hudCheckbox, hudHint,
+            oralPolishHint, unitCheckbox, screenContextCheckbox, screenContextHint, hudCheckbox, hudHint,
             muteOutputCheckbox, muteOutputHint, hfEndpointLabel, hfEndpointPopUp,
         ] {
             contentView.addSubview(view)
@@ -412,7 +422,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             oralPolishHint.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
             oralPolishHint.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
 
-            screenContextCheckbox.topAnchor.constraint(equalTo: oralPolishHint.bottomAnchor, constant: 14),
+            unitCheckbox.topAnchor.constraint(equalTo: oralPolishHint.bottomAnchor, constant: 14),
+            unitCheckbox.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            unitCheckbox.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -24),
+
+            screenContextCheckbox.topAnchor.constraint(equalTo: unitCheckbox.bottomAnchor, constant: 14),
             screenContextCheckbox.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
 
             screenContextHint.topAnchor.constraint(equalTo: screenContextCheckbox.bottomAnchor, constant: 4),
@@ -469,6 +483,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             oralPolishPopUp,
             value: ConfigManager.shared.oralPolishEnabled ? OralPolishPreset.localLLM.rawValue : OralPolishPreset.off.rawValue
         )
+        unitCheckbox.state = ConfigManager.shared.unitNormalizationEnabled ? .on : .off
         screenContextCheckbox.state = ConfigManager.shared.screenContextEnabled ? .on : .off
         hudCheckbox.state = ConfigManager.shared.hudEnabled ? .on : .off
         muteOutputCheckbox.state = ConfigManager.shared.muteOutputWhileDictating ? .on : .off
@@ -535,6 +550,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         } catch {
             AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
             reloadFromConfig()
+        }
+    }
+
+    @objc private func unitNormalizationToggled(_ sender: NSButton) {
+        do {
+            try ConfigManager.shared.saveUnitNormalizationEnabled(sender.state == .on)
+            DaemonManager.shared.pushRuntimeDictationSettings()
+        } catch {
+            AppLogger.log("config_save_failed \(error.localizedDescription)", level: "ERROR")
+            sender.state = ConfigManager.shared.unitNormalizationEnabled ? .on : .off
         }
     }
 

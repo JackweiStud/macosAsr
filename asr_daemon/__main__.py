@@ -115,6 +115,9 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
     if semantic_fast_min_env:
         config.semantic_fast_min_silence_seconds = max(0.2, float(semantic_fast_min_env))
 
+    if "MACOSASR_UNIT_NORMALIZATION" in environ:
+        config.unit_normalization_enabled = _env_flag_enabled(environ["MACOSASR_UNIT_NORMALIZATION"])
+
     oral_polish_env = environ.get("MACOSASR_ORAL_POLISH")
     if oral_polish_env is not None:
         config.oral_polish_enabled = _env_flag_enabled(oral_polish_env)

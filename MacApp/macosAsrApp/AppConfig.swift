@@ -9,6 +9,7 @@ struct AppConfig: Codable, Equatable {
     var vadEndSilenceSeconds: Double
     var customHotwords: String
     var screenContextEnabled: Bool
+    var unitNormalizationEnabled: Bool
     var oralPolishEnabled: Bool
     var hudEnabled: Bool
     /// 1B 可选能力：听写期间自动静音系统音频输出，结束后精准还原（默认关闭，零干扰）。
@@ -23,6 +24,7 @@ struct AppConfig: Codable, Equatable {
     static let defaultVadEndSilenceSeconds = 1.5
     static let defaultCustomHotwords = "macosAsr, Qwen3-ASR, MLX, FastAPI, PostgreSQL, Redis, WebSocket, REST API, TypeScript, Python, Swift, Git, GitHub, Git Commit, Pull Request, Docker, Kubernetes, Cursor, Codex, PartialEngine, VAD"
     static let defaultScreenContextEnabled = false
+    static let defaultUnitNormalizationEnabled = true
     static let defaultOralPolishEnabled = false
     static let defaultHudEnabled = true
     static let defaultMuteOutputWhileDictating = false
@@ -37,6 +39,7 @@ struct AppConfig: Codable, Equatable {
             vadEndSilenceSeconds: defaultVadEndSilenceSeconds,
             customHotwords: defaultCustomHotwords,
             screenContextEnabled: defaultScreenContextEnabled,
+            unitNormalizationEnabled: defaultUnitNormalizationEnabled,
             oralPolishEnabled: defaultOralPolishEnabled,
             hudEnabled: defaultHudEnabled,
             muteOutputWhileDictating: defaultMuteOutputWhileDictating,
@@ -52,6 +55,7 @@ struct AppConfig: Codable, Equatable {
         vadEndSilenceSeconds: Double = defaultVadEndSilenceSeconds,
         customHotwords: String = defaultCustomHotwords,
         screenContextEnabled: Bool = defaultScreenContextEnabled,
+        unitNormalizationEnabled: Bool = defaultUnitNormalizationEnabled,
         oralPolishEnabled: Bool = defaultOralPolishEnabled,
         hudEnabled: Bool = defaultHudEnabled,
         muteOutputWhileDictating: Bool = defaultMuteOutputWhileDictating,
@@ -64,6 +68,7 @@ struct AppConfig: Codable, Equatable {
         self.vadEndSilenceSeconds = vadEndSilenceSeconds
         self.customHotwords = customHotwords
         self.screenContextEnabled = screenContextEnabled
+        self.unitNormalizationEnabled = unitNormalizationEnabled
         self.oralPolishEnabled = oralPolishEnabled
         self.hudEnabled = hudEnabled
         self.muteOutputWhileDictating = muteOutputWhileDictating
@@ -78,6 +83,7 @@ struct AppConfig: Codable, Equatable {
         case vadEndSilenceSeconds
         case customHotwords
         case screenContextEnabled
+        case unitNormalizationEnabled
         case oralPolishEnabled
         case hudEnabled
         case muteOutputWhileDictating
@@ -103,6 +109,8 @@ struct AppConfig: Codable, Equatable {
             ?? Self.defaultCustomHotwords
         screenContextEnabled = try container.decodeIfPresent(Bool.self, forKey: .screenContextEnabled)
             ?? Self.defaultScreenContextEnabled
+        unitNormalizationEnabled = try container.decodeIfPresent(Bool.self, forKey: .unitNormalizationEnabled)
+            ?? Self.defaultUnitNormalizationEnabled
         oralPolishEnabled = try container.decodeIfPresent(Bool.self, forKey: .oralPolishEnabled)
             ?? Self.defaultOralPolishEnabled
         hudEnabled = try container.decodeIfPresent(Bool.self, forKey: .hudEnabled)
@@ -218,7 +226,7 @@ enum OralPolishPreset: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .off: return "Off (default, raw dictation)"
+        case .off: return "Off (default)"
         case .localLLM: return "Local LLM (rules + Qwen3 1.7B)"
         }
     }

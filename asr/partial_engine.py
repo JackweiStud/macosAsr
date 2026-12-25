@@ -41,6 +41,7 @@ from asr.streaming_decoder import (
     warm_up_session_for_streaming,
 )
 from asr.transcript import RollingTranscript
+from asr.unit_normalizer import normalize_units
 from asr.vad import RmsSpeechDetector, SpeechActivityDetector, create_speech_detector
 
 try:
@@ -49,6 +50,12 @@ except ImportError:  # pragma: no cover
     sd = None
 
 logger = logging.getLogger(__name__)
+
+
+def _prepare_final(text: str, cfg: AsrConfig) -> str:
+    if cfg.unit_normalization_enabled and cfg.language == "Chinese":
+        return normalize_units(text)
+    return text
 
 
 class EventCallback(Protocol):
@@ -75,6 +82,7 @@ class _SpeculativeFinal:
     input_language: str = ""
     input_language_epoch: int | None = None
     polish_source: str | None = None
+    unit_normalization_enabled: bool = True
 
     def matches_config(
         self,
@@ -87,6 +95,7 @@ class _SpeculativeFinal:
         return (
             self.system_prompt == prompt
             and self.oral_polish_enabled == cfg.oral_polish_enabled
+            and self.unit_normalization_enabled == cfg.unit_normalization_enabled
             and (not self.input_language or self.input_language == cfg.language)
             and (
                 input_language_epoch is None
@@ -1968,7 +1977,8 @@ class PartialEngine:
                     return
             candidate_final = utterance.transcript.preview_finish(hypothesis)
             if candidate_final and not should_drop_final_text(candidate_final, cfg):
-                polish_source = candidate_final
+                polish_source = candidate_final  # Cache identity uses the unmodified transcript.
+                candidate_final = _prepare_final(candidate_final, cfg)
                 process_fn = getattr(self._polisher, "process_final", None)
                 polish_result = (
                     process_fn(candidate_final, cfg)
@@ -1991,6 +2001,7 @@ class PartialEngine:
             input_language=cfg.language,
             input_language_epoch=decode_input_epoch,
             polish_source=polish_source,
+            unit_normalization_enabled=cfg.unit_normalization_enabled,
         )
         logger.debug(
             "speculative_prefetch u=%s stage2=%s asr_ms=%.1f polish_ms=%.1f",
@@ -2022,6 +2033,8 @@ class PartialEngine:
         )
         if not raw_final_text or should_drop_final_text(raw_final_text, effective_post_cfg):
             return raw_final_text, False, "", desired_out, needs_translation
+        if cached_polish is None:
+            raw_final_text = _prepare_final(raw_final_text, effective_post_cfg)
         if not effective_post_cfg.requires_post_processor_llm:
             return raw_final_text, False, "", desired_out, False
 
@@ -2191,6 +2204,7 @@ class PartialEngine:
                 and (spec.polish_source if spec.polish_source is not None else spec.hypothesis) == raw_final_text
                 and (not spec.output_language or spec.output_language.lower() == desired_out.lower())
                 and spec.oral_polish_enabled == post_cfg.oral_polish_enabled
+                and spec.unit_normalization_enabled == post_cfg.unit_normalization_enabled
                 and (not post_domain or not spec.translation_domain or spec.translation_domain == post_domain)
             )
             if spec_matches_post:
@@ -2214,7 +2228,8 @@ class PartialEngine:
 
         # Re-check one final time right before emit in case output_language changed during LLM post-processing.
         _, emit_cfg = self._config.snapshot()
-        if emit_cfg.effective_output_language().lower() != emitted_out_lang.lower():
+        if (emit_cfg.effective_output_language().lower() != emitted_out_lang.lower()
+                or emit_cfg.unit_normalization_enabled != post_cfg.unit_normalization_enabled):
             speculative_hit = False
             spec_miss_reason = "config_changed"
             final_text, translation_failed, polish_suffix, emitted_out_lang, emitted_translation = (

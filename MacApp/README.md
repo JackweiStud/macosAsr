@@ -47,7 +47,9 @@ Full setup: [README.md](../README.md) (English) · [README.zh-CN.md](../README.z
 **Settings…** (⌘,) — recognition language (Chinese / English), stored in  
 `~/Library/Application Support/macosAsr/config.json`.
 
-Default partial interval: **0.5s** (`asr/config.py`; not in Settings UI).
+Default partial interval: **0.5s** (`asr/config.py`).
+
+**Format technical units in Chinese dictation** defaults to on. It formats final Chinese quantities such as `一百兆赫兹` → `100 MHz` independently of oral polish. Changes are saved and sent to the running daemon.
 
 ## Logs
 

@@ -245,6 +245,7 @@ final class DaemonManager {
                 "partial_interval_seconds": ConfigManager.shared.partialIntervalSeconds,
                 "vad_end_silence_seconds": ConfigManager.shared.vadEndSilenceSeconds,
                 "custom_hotwords": hotwords,
+                "unit_normalization_enabled": ConfigManager.shared.unitNormalizationEnabled,
                 "oral_polish_enabled": oralPolish,
                 "hf_endpoint_mode": ConfigManager.shared.hfEndpointMode,
             ]
@@ -565,6 +566,7 @@ final class DaemonManager {
         if !ConfigManager.shared.customHotwords.isEmpty && env["MACOSASR_CONTEXT"] == nil {
             env["MACOSASR_CONTEXT"] = ConfigManager.shared.customHotwords
         }
+        env["MACOSASR_UNIT_NORMALIZATION"] = ConfigManager.shared.unitNormalizationEnabled ? "1" : "0"
         if env["MACOSASR_ORAL_POLISH"] == nil {
             env["MACOSASR_ORAL_POLISH"] = ConfigManager.shared.oralPolishEnabled ? "1" : "0"
         }

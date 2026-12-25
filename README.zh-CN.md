@@ -314,10 +314,13 @@ cd /path/to/macosAsr
 - **ASR model**：默认 `mlx-community/Qwen3-ASR-0.6B-8bit`（最低延迟推荐），可选 `Qwen3-ASR-1.7B-8bit`（更高专有名词与中英混说准确率，实测流式峰值 `~300–360 ms`，推荐搭配 `0.5s` 刷新间隔；切换模型需重启 App）
 - **Sentence end wait / Live text refresh**：即时热更新，无需重启（默认 `1.5s` / `0.5s`，也支持启动前用 `MACOSASR_PARTIAL_INTERVAL`、`MACOSASR_VAD_END_SILENCE` 覆盖）
 - **中文听写术语**：根据可选窗口标题和最近三句的主题，从明确的开发、语音或通信语境中选取最多 8 个提示词，与自定义热词合并去重。只将上一句原文作为前文。切换输入语言或结束听写会清空历史。跨语种翻译不会附加这些主题词。
-- **顺稿与纠错**：顺稿模型只接收基础清理后的原句。短句只做规则清理，模型失败或关键内容被改动时回退。拼音候选仅用于[离线评测](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测)，不写入输入框。
+- **Format technical units in Chinese dictation（中文技术单位规范化，默认开启）** 在中文定稿时将 `一百兆赫兹`、`两个G`、`十到二十毫秒`、`负八十五分贝毫瓦` 写为 `100 MHz`、`2 GB`、`10-20 ms`、`-85 dBm`。实时草稿保持原样。设置立即保存生效，旧配置缺少该项时默认开启。规则在顺稿或翻译前执行，无需加载模型。
+  - 支持频率、比特与字节速率、帧率、存储、电学、信号和毫秒至纳秒的时间单位。无数字时仅处理独立单位或明确的单位说明，如“单位是比特每秒”。
+  - 保留 `5G-A`、`500兆`、已有英文单位，以及识别出的引号、代码、路径、命令和“原样保留”片段。裸 `G` 需要明确的容量语境，`2G` 至 `6G` 优先保留。仅用本地文本判断，遇到歧义可能跳过。
+- **顺稿与纠错**：顺稿模型接收单位处理和基础清理后的文本。短句只做规则清理，模型失败或关键内容被改动时回退。拼音候选仅用于[离线评测](docs/fix/asr-term-correction-retrospective.md#复核后的实现与评测)，不写入输入框。
 - **Custom hotwords / terms**：预置常用开发与项目术语，支持自由增删改并点击 **Save & Apply** 即时生效，显著提升中英混说与专有名词识别率
 - **Oral polish（两档，即时热切换）**：
-  - `Off (default, raw dictation)`：默认关闭，0 额外内存、0 额外延迟，纯原始听写
+  - `Off (default)` 关闭顺稿。若需原始中文听写，同时关闭技术单位规范化并选择中文输出。
   - `Local LLM (rules + Qwen3 1.7B)`：句末本地顺稿（规则预清理 + 本地 `mlx-community/Qwen3-1.7B-4bit` + Prefix KV Cache 复用 + 无损 Prompt-Lookup Copy-Speculative 推测解码 + 强数学守卫防截断/防扩写/保英文与数字），单句顺稿 `~85–330 ms` 且在句末静音等待期内由后台预跑隐藏，按需加载（~1 GB 内存），切回 `Off` 立即卸载释放内存
 - **Read active window & cursor context（默认关闭）**：按需勾选后，在按 `⌥Z` 时本地读取当前窗口标题与光标前最多 120 字辅助纠偏（不出本机、不记日志、自动跳过密码框与密码管理器）
 - **Show floating status HUD capsule while dictating（默认开启）**：控制非抢焦悬浮状态胶囊的显隐，即时生效

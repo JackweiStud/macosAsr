@@ -6,6 +6,8 @@
 
 ## Current phase
 
+中文技术单位规范化默认开启，可在 Settings 独立关闭。普通定稿和静音预跑在拼接整句后共用 [unit_normalizer.py](../../asr/unit_normalizer.py)。顺稿和翻译使用规范化后的文本校验量值。见[转换、保护区和预取回归测试](../../tests/test_unit_normalizer.py)。
+
 **v0.3.x 流式、顺稿与原生 HUD 体验** — 已完成全局 **⌥Z Toggle**、设置页热更新、后台注入、按需开麦、四项 ASR 核心突破，以及 Top 1 & Top 2 产品级体验升级：
 1. 修复 `partial` 逐 BPE Token 吞空格 Bug，补齐句内跨窗 `committed` 前文接力与打断脏上下文清理
 2. 落地 **Qwen3-ASR 原生 8s `AudioEncoder` 块缓存 + Assistant Prefix Rollback 流式引擎**（`asr/streaming_decoder.py`），32s 长句实测 `max_partial_ms=374ms`、0 次切窗对齐失败
