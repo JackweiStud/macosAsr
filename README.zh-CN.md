@@ -27,6 +27,22 @@
 
 ---
 
+## 用 AI Agent 一键安装
+
+将以下提示词复制后，直接粘贴给 Claude Code、Cursor 或任意本地 AI Agent。
+
+```text
+在当前 Mac 上安装并验证 macosAsr（https://github.com/JackweiStud/macosAsr），按序执行，任一步不通过则停止并报错：
+
+1. 预检：`uname -m` 为 `arm64` 且 `sw_vers -productVersion` >= `15.0`。
+2. 下载校验：从 `https://github.com/JackweiStud/macosAsr/releases/latest` 下载 `macosAsr-*-arm64.dmg` 与 `SHA256SUMS.txt`，用 `shasum -a 256` 校验一致。
+3. 安装放行：挂载 DMG，将 `macosAsr.app` 复制到 `/Applications/` 并卸载 DMG；向我确认后执行 `xattr -cr /Applications/macosAsr.app`。
+4. 启动：执行 `open -a macosAsr`，确认进程存活并完成首次环境与模型初始化。
+5. 验收：引导我在「系统设置 → 隐私与安全性」开启麦克风、辅助功能、输入监控；授权后由我按 `⌥Z` 说话测试，文字上屏即完成。
+```
+
+---
+
 ## 同类产品诚实对比
 
 > ✅ 支持 ｜ ❌ 不支持 ｜ 🟡 部分支持 / 有前提条件  
