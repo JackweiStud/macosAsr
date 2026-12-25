@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from asr.asr_core import compact_text, normalize_text
 from asr.config import AsrConfig
-from asr.dictation_safety import literals, validate_edits
+from asr.dictation_safety import validate_edits
 
 logger = logging.getLogger(__name__)
 
@@ -306,7 +306,14 @@ TRANSLATION_PROMPTS: dict[str, tuple[str, tuple[dict[str, str], ...]]] = {
 
 _LEADING_FILLER_RE = re.compile(r"^(?:嗯+|啊+|呃+|额+|诶+|哦+)[，、。！？,\.\s]+")
 _MID_FILLER_RE = re.compile(r"([，。！？；：、])\s*(?:嗯+|啊+|呃+|额+|诶+|哦+)\s*([，、。！？])")
-_PUNCT_STUTTER_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{2,6})(?:[，、\s]+\1)+")
+# Only collapse complete Chinese repeats. A shared prefix is not a restart
+# ("北京、北京东站", "5G、5G-A", "10、100"), nor are repeated measurements.
+_PUNCT_STUTTER_RE = re.compile(
+    r"([\u4e00-\u9fff]{2,6})(?:[，、\s]+\1)+(?=$|[\s，、。！？；：,.!?;:])"
+)
+_ENGLISH_RESTART_RE = re.compile(
+    r"\b(please|the|this|that|we|you|can|could|would)(?:[,\s]+\1)+\b", re.IGNORECASE
+)
 _MULTI_PUNCT_RE = re.compile(r"([，、；：])\1+")
 _COMMA_BEFORE_PERIOD_RE = re.compile(r"[，、]+([。！？])")
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -315,7 +322,7 @@ _WRAPPER_PREFIX_RE = re.compile(
     r"Translation|Translated|English|French|Chinese|Traduction|Français)\s*[：:]\s*",
     re.IGNORECASE,
 )
-_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.\-+#]*|\d+(?:\.\d+)?")
+_ASCII_TOKEN_RE = re.compile(r"\d+[Gg](?:-[A-Za-z0-9]+)?(?![A-Za-z0-9])|[A-Za-z][A-Za-z0-9_.\-+#]*|\d+(?:\.\d+)?")
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_CHAR_RE = re.compile(r"[A-Za-zÀ-ÿ]")
 _META_PREFIXES = (
@@ -447,11 +454,15 @@ def clean_oral_rules(text: str) -> str:
         cleaned = updated
 
     # Deduplicate punctuated immediate stutters ("增删、增删" -> "增删").
-    cleaned = _PUNCT_STUTTER_RE.sub(r"\1", cleaned)
+    cleaned = _PUNCT_STUTTER_RE.sub(
+        lambda m: m[0] if re.search(r"[零〇一二三四五六七八九十百千万亿两]", m[1]) else m[1],
+        cleaned,
+    )
+    cleaned = _ENGLISH_RESTART_RE.sub(r"\1", cleaned)
     cleaned = _MULTI_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = _COMMA_BEFORE_PERIOD_RE.sub(r"\1", cleaned)
     cleaned = normalize_text(cleaned)
-    if cleaned != text and literals(text) != literals(cleaned):
+    if cleaned != text and validate_edits(text, cleaned, _CORE_PROTECTED_BRANDS):
         return text
     return cleaned
 
@@ -561,6 +572,8 @@ def validate_polished_output(
     reason = validate_edits(original, candidate, brands)
     if reason:
         return False, reason
+    if not _quantities_preserved(original, candidate, "", ""):
+        return False, "changed_quantity"
     if cand_compact.startswith(orig_compact) and cand_len > orig_len:
         return False, "appended_text"
 
@@ -624,28 +637,102 @@ def _extract_translation_protected_tokens(
     return tokens
 
 
-def _extract_surface_token_map(text: str) -> dict[str, str]:
-    """Map lowercased ASCII token -> original surface casing from ``text`` for repair prompts."""
-    mapping: dict[str, str] = {}
-    for raw_match in _ASCII_TOKEN_RE.findall(text):
-        match = raw_match.rstrip(".-")
-        if match:
-            mapping.setdefault(match.lower(), match)
-    return mapping
+_UNIT_NAMES = {
+    "赫兹": "Hz", "千赫兹": "kHz", "兆赫兹": "MHz", "吉赫兹": "GHz",
+    "毫秒": "ms", "微秒": "μs", "分贝": "dB",
+    "hertz": "Hz", "kilohertz": "kHz", "megahertz": "MHz", "gigahertz": "GHz",
+    "millisecond": "ms", "milliseconds": "ms", "milliseconde": "ms", "millisecondes": "ms",
+    "microsecond": "μs", "microseconds": "μs", "decibel": "dB", "decibels": "dB",
+    "percent": "%", "pour cent": "%", "％": "%", "µs": "μs", "us": "μs",
+}
+_UNIT = re.compile(
+    r"\s*(" + "|".join(sorted(_UNIT_NAMES, key=len, reverse=True))
+    + r"|%|[kmgt]?hz|dbm?|[kmgt]?bps|ms|μs|[kmgt]?b)(?![a-z])",
+    re.IGNORECASE,
+)
+_NUMBER = re.compile(r"(?:[<>]=?|[+\-−±~×÷])?\d+(?:\.\d+)?")
 
 
-def _token_present_in_translation(token: str, cand_lower: str, cand_compact_lower: str) -> bool:
-    token_compact = compact_text(token).lower()
-    if token in cand_lower or (token_compact and token_compact in cand_compact_lower):
+def _numeric_text(text: str, language: str) -> str:
+    # A dash between two values is a range, not a negative sign.
+    text = re.sub(r"(?<=\d)\s*(?:[-–—~～至到]|to|à)\s*(?=\d)", "~", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<=\d)\s*[xX*]\s*(?=\d)", "×", text)
+    text = text.replace("−", "-").replace("≤", "<=").replace("≥", ">=")
+    text = re.sub(r"([<>]=?|[±×÷])\s*(?=\d)", r"\1", text)
+    if language == "French":
+        text = re.sub(r"(?<=\d),(?=\d)", ".", text)
+    return text
+
+
+def _unit_at(text: str, start: int) -> str:
+    match = _UNIT.match(text, start)
+    if not match:
+        return ""
+    unit = match[1]
+    # Byte vs bit (MB/Mb) and milli vs mega (mHz/MHz) are significant.
+    return _UNIT_NAMES.get(unit, _UNIT_NAMES.get(unit.lower(), unit))
+
+
+def _quantities_preserved(source: str, candidate: str, source_lang: str, target: str) -> bool:
+    """Keep signed values, units, order and multiplicity. Never compare punctuation-stripped digits."""
+    source = _numeric_text(source, source_lang)
+    candidate = _numeric_text(candidate, target)
+    expected = list(_NUMBER.finditer(source))
+    if not expected:
         return True
-    small_num = _SMALL_NUMBER_PATTERNS.get(token)
-    if small_num is not None:
-        latin_patterns, cjk_words = small_num
-        if any(pat.search(cand_lower) for pat in latin_patterns):
-            return True
-        if any(word in cand_lower for word in cjk_words):
-            return True
-    return False
+    actual = list(_NUMBER.finditer(candidate))
+    if len(actual) > len(expected):
+        return False
+    # Allow natural small-number translations ("twice", "trois", "五").
+    # A word can replace only one missing bare number, never an altered digit.
+    lower = candidate.lower()
+    pos = 0
+    cursor = 0
+    for item in expected:
+        number = item[0]
+        unit = _unit_at(source, item.end())
+        digit = actual[pos] if pos < len(actual) else None
+        if digit and digit[0] == number and _unit_at(candidate, digit.end()) == unit:
+            cursor = digit.end()
+            pos += 1
+            continue
+        if len(actual) == len(expected) or number not in _SMALL_NUMBER_PATTERNS:
+            return False
+        remaining = lower[cursor:digit.start() if digit else len(lower)]
+        latin, cjk = _SMALL_NUMBER_PATTERNS[number]
+        matches = [m for pat in latin for m in pat.finditer(remaining)]
+        matches.extend(m for word in cjk if (m := re.search(
+            rf"(?<![零〇一二三四五六七八九十百千万亿]){word}(?![零〇一二三四五六七八九十百千万亿])", remaining
+        )))
+        ends = [cursor + m.end() for m in matches
+                if _unit_at(candidate, cursor + m.end()) == unit]
+        if not ends:
+            return False
+        cursor = min(ends)
+    return pos == len(actual)
+
+
+def _missing_translation_tokens(
+    source: str, candidate: str, source_lang: str, target: str, extra_terms: frozenset[str] | None,
+) -> list[str]:
+    protected = _extract_translation_protected_tokens(source, source_lang, extra_protected_terms=extra_terms)
+    received = Counter(t.rstrip(".-").lower() for t in _ASCII_TOKEN_RE.findall(candidate))
+    missing = []
+    for match in _ASCII_TOKEN_RE.finditer(source):
+        term = match[0].rstrip(".-")
+        key = term.lower()
+        if key not in protected or re.fullmatch(r"\d+(?:\.\d+)?", key):
+            continue
+        # Units attached to a number are checked together with that value,
+        # including in translations such as "30 MHz" -> "30 兆赫兹".
+        if _UNIT.fullmatch(term) and source[:match.start()].rstrip()[-1:].isdigit():
+            continue
+        if received[key] <= 0:
+            missing.append(term)
+        received[key] -= 1
+    if not _quantities_preserved(source, candidate, source_lang, target):
+        missing.extend(m[0] + _unit_at(source, m.end()) for m in _NUMBER.finditer(source))
+    return missing
 
 
 def _classify_protected_token_kind(token: str) -> str:
@@ -755,6 +842,23 @@ def _looks_like_answered_question(original: str, candidate: str) -> bool:
     return False
 
 
+def _lost_prohibition(source: str, candidate: str, target: str) -> bool:
+    """Conservative check for explicit prohibitions, not general sentiment."""
+    if not re.search(
+        r"(?<!要)不要|不得(?!不)|(?<!能)不能(?!不)|(?<!可)不可(?:以)?(?!能|不)|不应|不准|不允许|禁止|严禁|请勿|请别"
+        r"|(?:^|[，。！])别(?!人)|\b(?:do not|don't|must not|never|cannot|can't)\b"
+        r"|\b(?:ne |n')[^.!?]{1,64}\b(?:pas|jamais)\b",
+        source.replace("’", "'"), re.IGNORECASE,
+    ):
+        return False
+    markers = {
+        "English": r"\b(?:not|never|no|cannot|avoid|without|forbid\w*|prohibit\w*)\b|n['’]t\b",
+        "French": r"\b(?:pas|jamais|aucun\w*|sans|interdit\w*|évite\w*)\b",
+        "Chinese": r"不|禁止|严禁|勿|别|避免|杜绝",
+    }
+    return target in markers and not re.search(markers[target], candidate, re.IGNORECASE)
+
+
 def validate_translated_output(
     original: str,
     candidate: str,
@@ -778,22 +882,23 @@ def validate_translated_output(
     if _looks_like_answered_question(original, candidate):
         return False, "answered_question"
 
-    cand_compact_lower = cand_compact.lower()
-    for token in _extract_translation_protected_tokens(
-        original,
-        source_language,
-        extra_protected_terms=extra_protected_terms,
-    ):
-        if not _token_present_in_translation(token, cand_lower, cand_compact_lower):
-            return False, "lost_protected_token"
+    target_norm = normalize_output_language(target_language) or target_language
+    if _missing_translation_tokens(original, candidate, source_language, target_norm, extra_protected_terms):
+        return False, "lost_protected_token"
+    # A full English sentence copied verbatim is not a French translation.
+    # Keep names and short, shared expressions eligible.
+    if (target_norm == "French" and source_language.lower() == "english"
+            and cand_compact.lower() == orig_compact.lower()
+            and len(re.findall(r"[A-Za-z]+", original)) >= 4):
+        return False, "untranslated_source"
+    if _lost_prohibition(original, candidate, target_norm):
+        return False, "lost_negation"
 
     orig_len = len(orig_compact)
     cand_len = len(cand_compact)
     orig_cjk = len(_CJK_CHAR_RE.findall(orig_compact))
     cand_cjk = len(_CJK_CHAR_RE.findall(cand_compact))
     cand_latin = len(_LATIN_CHAR_RE.findall(cand_compact))
-    target_norm = normalize_output_language(target_language) or target_language
-
     if target_norm in ("English", "French"):
         if orig_cjk > 0 or len(_LATIN_CHAR_RE.findall(orig_compact)) > 0:
             if cand_latin == 0:
@@ -1519,7 +1624,7 @@ class OralPolisher:
         extra_terms = _extract_hotword_terms(getattr(config, "system_prompt", ""))
         candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
         ok, reason = validate_translated_output(
-            rule_cleaned,
+            text,
             candidate,
             norm_target,
             source_language=config.language,
@@ -1530,20 +1635,9 @@ class OralPolisher:
             first_reason = reason
             missing_surface: list[str] = []
             if reason == "lost_protected_token":
-                cand_lower = candidate.lower()
-                cand_compact_lower = compact_text(candidate).lower()
-                surface_map = _extract_surface_token_map(rule_cleaned)
-                missing_surface = [
-                    surface_map.get(tok, tok)
-                    for tok in sorted(
-                        _extract_translation_protected_tokens(
-                            rule_cleaned,
-                            config.language,
-                            extra_protected_terms=extra_terms,
-                        )
-                    )
-                    if not _token_present_in_translation(tok, cand_lower, cand_compact_lower)
-                ]
+                missing_surface = _missing_translation_tokens(
+                    text, candidate, config.language, norm_target, extra_terms
+                )
             try:
                 repair_raw = self._generate_translation_repair(
                     rule_cleaned,
@@ -1554,7 +1648,7 @@ class OralPolisher:
                 )
                 repair_candidate = _strip_llm_wrappers(rule_cleaned, repair_raw)
                 repair_ok, repair_reason = validate_translated_output(
-                    rule_cleaned,
+                    text,
                     repair_candidate,
                     norm_target,
                     source_language=config.language,
@@ -1582,16 +1676,11 @@ class OralPolisher:
             final_cand = repair_candidate
             detail = final_reason
             if final_reason == "lost_protected_token":
-                cand_lower = final_cand.lower()
-                cand_compact_lower = compact_text(final_cand).lower()
                 missing_kinds = sorted({
                     _classify_protected_token_kind(tok)
-                    for tok in _extract_translation_protected_tokens(
-                        rule_cleaned,
-                        config.language,
-                        extra_protected_terms=extra_terms,
+                    for tok in _missing_translation_tokens(
+                        text, final_cand, config.language, norm_target, extra_terms
                     )
-                    if not _token_present_in_translation(tok, cand_lower, cand_compact_lower)
                 })
                 if missing_kinds:
                     detail = f"{final_reason}({','.join(missing_kinds)})"
@@ -1668,6 +1757,10 @@ class OralPolisher:
         candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
         extra_brands = _extract_hotword_terms(getattr(config, "system_prompt", ""))
         ok, reason = validate_polished_output(rule_cleaned, candidate, extra_brands=extra_brands)
+        if ok and text != rule_cleaned:
+            raw_violation = validate_edits(text, candidate, _CORE_PROTECTED_BRANDS | extra_brands)
+            if raw_violation:
+                ok, reason = False, raw_violation
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         if not ok:
             logger.warning("oral_polisher rejected reason=%s elapsed_ms=%.1f", reason, elapsed_ms)

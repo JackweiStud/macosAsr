@@ -91,7 +91,9 @@ HOTWORDS_PREFIX_MARKER = "常用术语："
 _PROMPT_ECHO_MARKERS = ("当前窗口：", "光标前文：", "常用术语：", "前文：")
 
 
-def is_prompt_echo_hallucination(text: str, system_prompt: str, audio_seconds: float) -> bool:
+def is_prompt_echo_hallucination(
+    text: str, system_prompt: str, audio_seconds: float, *, explicit_only: bool = False,
+) -> bool:
     """Detect Qwen3-ASR hallucinations that echo system_prompt on brief noise/silence."""
     if not text or not system_prompt:
         return False
@@ -125,6 +127,10 @@ def is_prompt_echo_hallucination(text: str, system_prompt: str, audio_seconds: f
                 return True
     if matched_markers >= 2:
         return True
+    # After an independent prompt-free decode, repeating a previous sentence
+    # is legitimate. Still reject explicit prompt headers and their payload.
+    if explicit_only:
+        return False
 
     compact_out = compact_text(norm_text)
     compact_prompt = compact_text(norm_prompt)

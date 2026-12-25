@@ -303,6 +303,11 @@ class _IncrementalWhisperMel:
             and self._block_count > 0
         ):
             if len(blocks) > self._block_count:
+                # New speech replaces synthetic zeros even when the padded
+                # frame count stays constant. Only the short first window
+                # needs a full recompute, including the step across 1 s.
+                if len(self._wave_buf) < self._wave_len:
+                    self._raw_log_mel = None
                 new_samples = np.concatenate([b.samples for b in blocks[self._block_count :]]).astype(
                     np.float32, copy=False
                 )
@@ -314,7 +319,9 @@ class _IncrementalWhisperMel:
             if len(blocks) < self._block_count and self._first_block_id == first_id and self._raw_log_mel is not None:
                 # Trailing-silence trim on final: strictly shorter prefix of already-computed mel!
                 target_len = max(min_samples, len(wave))
-                if target_len <= self._wave_len:
+                # A shorter, padded final must not inherit the removed
+                # samples where its own zero padding should start.
+                if len(wave) >= min_samples and target_len <= self._wave_len:
                     target_frames = target_len // _WHISPER_HOP
                     if 0 < target_frames <= self._raw_log_mel.shape[1]:
                         trimmed = self._raw_log_mel[:, :target_frames]
@@ -487,7 +494,8 @@ class Qwen3StreamingSession:
         self._cached_blocks: dict[int, Any] = {}
         self._committed_token_ids: list[int] = []
         self._last_tail_tokens: list[int] = []
-        self._last_tail_audio: tuple[int, int, Any] | None = None  # (block_idx, seg_frames, encoded)
+        # Blocks are appended, or trimmed to a prefix, within one session.
+        self._last_tail_audio: tuple[int, int, int, AudioBlock, Any] | None = None
         self._frozen_prompt_key: tuple[int, str | None, str] | None = None
         self._frozen_audio_block_count: int = 0
         self._frozen_kv_states: list[tuple[Any, Any]] | None = None
@@ -556,7 +564,8 @@ class Qwen3StreamingSession:
         inner = self._inner
 
         min_samples = int(max(0.0, config.stream_min_chunk_duration) * config.sample_rate)
-        audio_seconds = sum(len(b.samples) for b in blocks) / float(config.sample_rate)
+        sample_count = sum(len(b.samples) for b in blocks)
+        audio_seconds = sample_count / float(config.sample_rate)
 
         # 1. Incremental Mel extraction (fallback to HF feature_extractor for non-Whisper stubs).
         if self._inc_mel is not None:
@@ -601,15 +610,17 @@ class Qwen3StreamingSession:
                     contiguous_frozen_blocks += 1
                 continue
 
-            # Reuse last partial's encoded active tail block on final or read-only retry when frames match exactly.
+            # Equal frame counts alone are ambiguous for padded short clips.
             if (
                 (is_final or not mutate_session)
                 and block_idx == num_blocks - 1
                 and self._last_tail_audio is not None
                 and self._last_tail_audio[0] == block_idx
                 and self._last_tail_audio[1] == seg_frames
+                and self._last_tail_audio[2] == sample_count
+                and self._last_tail_audio[3] is blocks[-1]
             ):
-                audio_parts.append(self._last_tail_audio[2])
+                audio_parts.append(self._last_tail_audio[4])
                 cached_hits += 1
                 continue
 
@@ -634,7 +645,7 @@ class Qwen3StreamingSession:
                 if block_idx == contiguous_frozen_blocks:
                     contiguous_frozen_blocks += 1
             elif mutate_session and not is_final and block_idx == num_blocks - 1:
-                self._last_tail_audio = (block_idx, seg_frames, encoded)
+                self._last_tail_audio = (block_idx, seg_frames, sample_count, blocks[-1], encoded)
             audio_parts.append(encoded)
 
         use_prefix = (

@@ -111,7 +111,15 @@ class RollingTranscript:
             return self.text
         if _content_positions(hypothesis)[0]:
             return self._compose(hypothesis)
-        return self._committed
+        # An ordinary empty decode retains the visible draft (e.g. a short
+        # stop). Explicitly rejected hypotheses go through discard_draft().
+        return self._text
+
+    def discard_draft(self) -> None:
+        """Keep only confirmed windows when the active window was rejected."""
+        if not self._finished:
+            self._text = self._committed
+            self._checkpoint_signature = None
 
     def can_anchor_overlap(self, hypothesis: str, overlap_hypothesis: str) -> bool:
         """Return True when overlap_hypothesis is a non-empty content suffix of hypothesis."""
@@ -190,8 +198,7 @@ class RollingTranscript:
         """Confirm a natural/explicit end; repeated finalization is idempotent."""
         if self._finished:
             return self.text
-        if _content_positions(hypothesis)[0]:
-            self._text = self._compose(hypothesis)
+        self._text = self.preview_finish(hypothesis)
         self._committed = self._text
         self._finished = True
         self._checkpoint_signature = None

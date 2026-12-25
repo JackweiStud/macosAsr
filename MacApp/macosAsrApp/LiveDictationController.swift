@@ -611,6 +611,7 @@ final class LiveDictationController {
             case "mic_silent", "mic_switching": onRecoveryNotice?("Reconnecting mic · Check last words", false)
             case "mic_recovered": onRecoveryNotice?("Mic signal restored", false)
             case "audio_loss": onRecoveryNotice?("Audio gap · Please repeat the sentence", false)
+            case "unconfirmed_segment": onRecoveryNotice?("Check last segment · Speech unclear", false)
             case "translation_failed":
                 if pendingTranslationFailureWarnings > 0 {
                     pendingTranslationFailureWarnings -= 1

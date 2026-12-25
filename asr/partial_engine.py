@@ -74,6 +74,7 @@ class _SpeculativeFinal:
     translation_domain: str = ""
     input_language: str = ""
     input_language_epoch: int | None = None
+    polish_source: str | None = None
 
     def matches_config(
         self,
@@ -1588,10 +1589,19 @@ class PartialEngine:
         utterance.audio_seconds = max(utterance.audio_seconds, seconds)
         reason = self._native_seal_reason(seconds, utterance) or "streaming_max_audio"
         called_at = time.perf_counter()
-        effective_cfg = self._config_for_utterance(utterance)
+        _, _, cfg = self._config.snapshot_for_decode()
+        effective_cfg = self._config_for_utterance(utterance, cfg)
         session = self._get_streaming_session(utterance)
         step = session.decode(utterance.blocks, effective_cfg, is_final=True)
-        visible = utterance.transcript.seal_window(step.text)
+        hypothesis = step.text
+        if is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, seconds):
+            hypothesis, _, _ = self._recover_prompt_echo(
+                session, utterance.blocks, effective_cfg, is_final=True
+            )
+            if should_drop_final_text(hypothesis, cfg):
+                self._reject_window(utterance)
+                hypothesis = ""
+        visible = utterance.transcript.seal_window(hypothesis)
         self._reset_streaming_session(session, clear_gpu_cache=not self.is_listening())
         utterance.blocks = []
         utterance.window_has_voice = False
@@ -1610,6 +1620,12 @@ class PartialEngine:
             step.cached_blocks,
         )
 
+    def _reject_window(self, utterance: _UtteranceState) -> None:
+        # A failed retry is not an ordinary blank final. Never promote the
+        # previous partial from the rejected window to a confirmed sentence.
+        utterance.transcript.discard_draft()
+        self._callback.on_warning("Could not confirm a speech segment.", "unconfirmed_segment")
+
     @staticmethod
     def _recover_prompt_echo(
         session: Qwen3StreamingSession,
@@ -1625,6 +1641,9 @@ class PartialEngine:
         clear_fn()
         zero_prompt_cfg = dataclasses.replace(effective_cfg, system_prompt="")
         rec_step = session.decode(blocks, zero_prompt_cfg, is_final=is_final, mutate_session=False)
+        seconds = sum(len(b.samples) for b in blocks) / float(effective_cfg.sample_rate)
+        if is_prompt_echo_hallucination(rec_step.text, effective_cfg.system_prompt, seconds, explicit_only=True):
+            return "", rec_step.elapsed_ms, True
         return rec_step.text, rec_step.elapsed_ms, True
 
     def _config_for_utterance(self, utterance: _UtteranceState, cfg: AsrConfig | None = None) -> AsrConfig:
@@ -1705,8 +1724,22 @@ class PartialEngine:
         reason = self._utterance_roll_reason(seconds, utterance) or "resource_limit"
         called_at = time.perf_counter()
         voice_snapshot = utterance.last_voice_at
-        effective_cfg = self._config_for_utterance(utterance)
+        _, _, cfg = self._config.snapshot_for_decode()
+        effective_cfg = self._config_for_utterance(utterance, cfg)
         hypothesis = generate_utterance_text(self._model, utterance.blocks, effective_cfg)
+        if is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, seconds):
+            hypothesis = generate_utterance_text(
+                self._model, utterance.blocks, dataclasses.replace(effective_cfg, system_prompt="")
+            )
+            if (should_drop_final_text(hypothesis, cfg)
+                    or is_prompt_echo_hallucination(hypothesis, effective_cfg.system_prompt, seconds, explicit_only=True)):
+                # At a soft checkpoint the original audio is still available.
+                # Defer; only discard when the hard memory limit forces a cut.
+                if seconds < max(cfg.input_block_seconds, cfg.rolling_max_audio_seconds) - 1e-9:
+                    utterance.last_checkpoint_audio_seconds = seconds
+                    return
+                self._reject_window(utterance)
+                hypothesis = ""
         visible = utterance.transcript.update(hypothesis)
         utterance.last_partial_at = called_at
         utterance.last_partial_voice_at = voice_snapshot
@@ -1857,12 +1890,14 @@ class PartialEngine:
             )
         )
 
+        polish_source = None
         if reuse_stage1 and existing is not None:
             hypothesis = existing.hypothesis
             is_echo = existing.is_prompt_echo
             asr_ms = existing.asr_ms
             cached_blocks = existing.cached_blocks
             polish_result = existing.polish_result
+            polish_source = existing.polish_source
         else:
             called_at = time.perf_counter()
             session = self._get_streaming_session(utterance)
@@ -1933,6 +1968,7 @@ class PartialEngine:
                     return
             candidate_final = utterance.transcript.preview_finish(hypothesis)
             if candidate_final and not should_drop_final_text(candidate_final, cfg):
+                polish_source = candidate_final
                 process_fn = getattr(self._polisher, "process_final", None)
                 polish_result = (
                     process_fn(candidate_final, cfg)
@@ -1954,6 +1990,7 @@ class PartialEngine:
             translation_domain=current_domain,
             input_language=cfg.language,
             input_language_epoch=decode_input_epoch,
+            polish_source=polish_source,
         )
         logger.debug(
             "speculative_prefetch u=%s stage2=%s asr_ms=%.1f polish_ms=%.1f",
@@ -2090,6 +2127,7 @@ class PartialEngine:
                     self._callback.on_filtered(utterance.utterance_id, "", "prompt_echo", self._utterance_timestamp(utterance))
                     self._reset_streaming_session(utterance.streaming_session, clear_gpu_cache=not self.is_listening())
                     return
+                self._reject_window(utterance)
                 hypothesis = ""
             else:
                 hypothesis = spec.hypothesis
@@ -2136,6 +2174,7 @@ class PartialEngine:
                             clear_gpu_cache=not self.is_listening(),
                         )
                         return
+                    self._reject_window(utterance)
         # Re-read the confirmed output route atomically AFTER ASR decode so hot-switching
         # output_language during decode never leaks untranslated source text into final.
         raw_final_text = utterance.transcript.finish(hypothesis)
@@ -2146,7 +2185,11 @@ class PartialEngine:
         cached_polish: PolishResult | None = None
         if spec_asr_hit and spec is not None and spec.polish_result is not None:
             spec_matches_post = (
-                (not spec.output_language or spec.output_language.lower() == desired_out.lower())
+                not spec.is_prompt_echo
+                # A single-window result can be identified by the hypothesis
+                # itself. After a seal the entire composed source must match.
+                and (spec.polish_source if spec.polish_source is not None else spec.hypothesis) == raw_final_text
+                and (not spec.output_language or spec.output_language.lower() == desired_out.lower())
                 and spec.oral_polish_enabled == post_cfg.oral_polish_enabled
                 and (not post_domain or not spec.translation_domain or spec.translation_domain == post_domain)
             )
