@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ from asr.config import AsrConfig
 from asr.oral_polisher import (
     OralPolisher,
     PolishResult,
+    _evaluate_translation_length,
     normalize_output_language,
     validate_translated_output,
 )
@@ -127,6 +130,169 @@ class TranslationGuardrailTests(unittest.TestCase):
         ]:
             ok_case, r_case = validate_translated_output(src, cand, target)
             self.assertTrue(ok_case, f"{src!r} -> {cand!r} ({target}) failed: {r_case}")
+
+    def test_concise_long_chinese_passes_without_keyword_patches(self) -> None:
+        # Spoken fillers + framing: passes Pass 1 immediately (>= 0.95x of cleaned text).
+        source = "嗯，嗯，我想问一下，你明天上午有没有时间见个面？"
+        self.assertEqual(validate_translated_output(source, "Can we meet tomorrow morning?", "English"), (True, "ok"))
+        # Below 0.95x soft threshold on Pass 1 triggers soft retry, but passes post-retry allow_concise (>= 0.60x).
+        self.assertEqual(validate_translated_output(source, "Tomorrow morning?", "English"), (False, "truncated"))
+        self.assertEqual(
+            validate_translated_output(source, "Tomorrow morning?", "English", allow_concise=True),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_translated_output(
+                "嗯，嗯，嗯，嗯，嗯，我们明天上午再接着讨论一下这个问题吧。",
+                "Let’s revisit this tomorrow morning.",
+                "English",
+            ),
+            (True, "ok"),
+        )
+        spoken = "我想问一下，就是说，你明天上午有没有时间，我们能不能找个时间见个面，聊一聊这个事情？"
+        complete = "Are you free tomorrow morning to meet and discuss this?"
+        self.assertEqual(validate_translated_output(spoken, complete, "English"), (True, "ok"))
+
+        # Normal 60+ char Chinese WITHOUT any fixed preamble keywords ("我想问一下"/"就是说")
+        # must also pass Pass 1 directly when translated into natural concise English or French (~1.05x-1.25x).
+        long_plain_zh = "刚才我把这个语音听写和跨应用自动翻译的几个常见场景全都实际跑了一遍，整体响应速度非常流畅，切换窗口之后也能正常落字。"
+        concise_en = "I tested common voice dictation and cross-app translation cases; it felt smooth and followed window switches."
+        concise_fr = "J'ai testé la dictée vocale et la traduction inter-apps ; tout est fluide et suit bien les fenêtres."
+        self.assertEqual(validate_translated_output(long_plain_zh, concise_en, "English"), (True, "ok"))
+        self.assertEqual(validate_translated_output(long_plain_zh, concise_fr, "French"), (True, "ok"))
+
+    def test_mechanical_truncation_and_hard_safety_invariants(self) -> None:
+        spoken = "我想问一下，就是说，你明天上午有没有时间，我们能不能找个时间见个面，聊一聊这个事情？"
+        # Mechanical cut-offs (missing EOS or dangling trailing token/punctuation) must fail even with allow_concise=True.
+        for cut_cand, hit_eos, target in [
+            ("Are you free tomorrow morning to meet and", True, "English"),
+            ("Are you free tomorrow morning to check the", True, "English"),
+            ("Are you free tomorrow morning for a", True, "English"),
+            ("Are you free tomorrow morning,", True, "English"),
+            ("Are you free tomorrow morning...", True, "English"),
+            ("Are you free tomorrow morning to meet and discuss this?", False, "English"),
+            ("Es-tu disponible demain matin pour discuter et", True, "French"),
+        ]:
+            with self.subTest(cut_cand=cut_cand, hit_eos=hit_eos):
+                self.assertEqual(
+                    validate_translated_output(spoken, cut_cand, target, hit_eos=hit_eos, allow_concise=False),
+                    (False, "truncated"),
+                )
+                self.assertEqual(
+                    validate_translated_output(spoken, cut_cand, target, hit_eos=hit_eos, allow_concise=True),
+                    (False, "truncated"),
+                )
+
+        # Valid stranded prepositions, uppercase "Option A", and faithful source ellipsis must NOT false-reject.
+        self.assertEqual(
+            validate_translated_output("这个工具到底是用来做什么的？", "What is this tool for?", "English"),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_translated_output("我们先选方案 A。", "Let's choose Option A.", "English"),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_translated_output("支持频率、速率、存储等等……", "Supports frequency, rate, storage, etc...", "English"),
+            (True, "ok"),
+        )
+
+        # Catastrophic collapse (< 0.60x) must still fail even after retry (allow_concise=True).
+        self.assertEqual(
+            validate_translated_output(spoken, "Free tomorrow?", "English", allow_concise=True),
+            (False, "truncated"),
+        )
+
+        # All 4 hard safety invariants must still block even when allow_concise=True.
+        for source, candidate, reason in [
+            ("嗯，嗯，我想问一下，能不能把端口 8080 改成 8081？",
+             "Could we change port 8080 to 8082?", "lost_protected_token"),
+            ("嗯，嗯，我想问一下，能不能把带宽设为 100 MHz？",
+             "Could we set bandwidth to 100 GHz?", "lost_protected_token"),
+            ("我想问一下，请不要删除这份原始的配置文件。",
+             "Please delete the original config file.", "lost_negation"),
+            ("我想问一下，能不能帮忙检查一下 PostgreSQL 的配置？",
+             "Can you check the database config?", "lost_protected_token"),
+            ("请检查一下设置窗口里面的热词配置是否正确。",
+             "Please check the 设置 hotword config.", "untranslated_cjk"),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    validate_translated_output(source, candidate, "English", allow_concise=True),
+                    (False, reason),
+                )
+
+    def test_integer_thresholds_do_not_round_down(self):
+        # 12/21 and 19/21 previously crossed the hard and soft thresholds.
+        for size, floor, soft in [(16, 10, 16), (20, 12, 19), (21, 13, 20), (37, 23, 36), (100, 60, 95)]:
+            source = "文" * size
+            for count, tier, retry_tier in [
+                (floor - 1, "below_floor", "below_floor"),
+                (floor, "soft_short", "concise_ok"),
+                (soft - 1, "soft_short", "concise_ok"),
+                (soft, "normal", "normal"),
+            ]:
+                for retry in (False, True):
+                    with self.subTest(size=size, count=count, retry=retry):
+                        check = _evaluate_translation_length(
+                            source, source, "x" * count, "English", allow_concise=retry,
+                        )
+                        self.assertEqual((check.floor, check.soft), (floor, soft))
+                        self.assertEqual(check.tier, retry_tier if retry else tier)
+        mixed = "文" * 20 + "API"
+        check = _evaluate_translation_length(mixed, mixed, "x" * 20, "French")
+        self.assertEqual((check.floor, check.soft, check.tier), (14, 21, "soft_short"))
+
+    def test_terminal_punctuation_cannot_hide_a_cut(self):
+        for text, target in [
+            ("Please check the.", "English"), ("We should meet and!", "English"),
+            ("Please check (the report.", "English"), ("Check [the file).", "English"),
+            ("Please review “the report.", "English"), ('Check "the report.', "English"),
+            ("Vérifiez le rapport et.", "French"),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(validate_translated_output(
+                    "请检查报告。", text, target, allow_concise=True), (False, "truncated"))
+        for text in ["What is it for?", "Choose Option A.", "Check (the report).",
+                     "Don't change it.", "Select [A].", 'Type "and".', "Check “the report”.",]:
+            with self.subTest(text=text):
+                self.assertEqual(validate_translated_output("请检查报告。", text, "English"), (True, "ok"))
+        for fr_text in ["Vérifie le son.", "Coupe le son.", "C'est le leur."]:
+            with self.subTest(fr_text=fr_text):
+                self.assertEqual(validate_translated_output("检查一下声音。", fr_text, "French"), (True, "ok"))
+
+    def test_multiple_prohibitions_require_coverage_of_each_instruction(self):
+        source = "请不要删除备份，也不要修改配置。"
+        for candidate in [
+            "Delete the backup, but do not change the configuration.",
+            "Do not delete the backup. Change the configuration.",
+            "Delete the backup, but never change or replace the configuration.",
+            "Don't delete the backup, but change the configuration.",
+            "Delete the backup, but do not change the configuration without permission.",
+        ]:
+            for retry in (False, True):
+                with self.subTest(candidate=candidate, retry=retry):
+                    self.assertEqual(validate_translated_output(source, candidate, "English",
+                        allow_concise=retry), (False, "lost_negation"))
+        for candidate in [
+            "Don't delete the backup, and don't change the configuration.",
+            "Do not delete the backup or change the configuration.",
+            "When upgrading, do not delete the backup or change the configuration.",
+            "Neither delete the backup nor change the configuration.",
+            "Never delete the backup. Never change the configuration.",
+        ]:
+            self.assertEqual(validate_translated_output(source, candidate, "English"), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "不要删除备份，也别修改配置。", "Delete the backup but don't change the configuration.",
+            "English"), (False, "lost_negation"))
+        self.assertEqual(validate_translated_output(source,
+            "Supprime la sauvegarde, mais ne modifie pas la configuration.", "French"),
+            (False, "lost_negation"))
+        self.assertEqual(validate_translated_output(source,
+            "Ne supprime pas la sauvegarde et ne modifie pas la configuration.", "French"), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "不要删除，也不要修改，更不要上传。", "Do not delete or modify it. Upload it.", "English"),
+            (False, "lost_negation"))
 
     def test_invalid_translations_are_rejected(self) -> None:
         # Lost protected technical term.
@@ -342,6 +508,86 @@ class OralPolisherTranslationDispatchTests(unittest.TestCase):
         self.assertEqual(res.reason, "translate_rejected:lost_negation")
         self.assertEqual(len(prompts), 2)
         self.assertIn("Preserve each prohibition", prompts[1])
+
+    def test_stream_requires_explicit_eos_and_does_not_reuse_last_stop(self):
+        polisher = OralPolisher()
+        fake_sample_utils = SimpleNamespace(make_sampler=lambda **_kw: object())
+        for reason in ["stop", None, "unknown", "length", "stop"]:
+            responses = [SimpleNamespace(text="Hello", finish_reason=None),
+                         SimpleNamespace(text=".", finish_reason=reason)]
+            fake_mlx_lm = SimpleNamespace(stream_generate=lambda *_a, **_kw: iter(responses))
+            with patch.dict(
+                sys.modules,
+                {"mlx_lm": fake_mlx_lm, "mlx_lm.sample_utils": fake_sample_utils},
+            ):
+                self.assertEqual(polisher._lm_generate_with_eos("prompt", max_tokens=16), "Hello.")
+                self.assertEqual(polisher._last_hit_eos, reason == "stop")
+
+    def test_negation_failure_is_not_an_eligible_concise_fallback(self):
+        cfg = AsrConfig(language="Chinese", output_language="English")
+        source = "请不要删除我们昨天完成的原始备份文件，也不要修改现有的系统启动配置。"
+        wrong = "Delete, but don't edit config."
+        correct = "Do not delete yesterday's original backup and do not change the existing startup configuration."
+        for retry in (wrong, correct):
+            polisher, prompts = self._make_polisher(wrong)
+            with patch.object(polisher, "_generate_translation_repair", return_value=retry) as repair:
+                result = polisher.process_final(source, cfg)
+            self.assertEqual((len(prompts), repair.call_count), (1, 1))
+            self.assertEqual(result.translation_checks[0].tier, "soft_short")
+            self.assertEqual(result.translation_checks[0].reason, "lost_negation")
+            self.assertEqual(result.reason, "ok_retry" if retry == correct else "translate_rejected:lost_negation")
+
+    def test_soft_retry_accepts_concise_pass2_keeps_safe_pass1_and_blocks_no_eos_or_collapse(self) -> None:
+        cfg = AsrConfig(language="Chinese", output_language="English")
+        # 40 cleaned CJK chars -> floor = 24 (0.60x), soft = 38 (0.95x).
+        source = "其实我觉得吧，就是说我们今天讨论的这个方案整体方向是没有什么大问题的，可以先推进试试看。"
+        concise_valid = "Our plan looks solid; let's try it."  # compact=28 (0.70x: between 24 and 38)
+        full_valid = "I think the overall direction of the plan we discussed today is fine, so let's try moving forward."
+        collapsed = "Looks fine."  # compact=9 (< 24 floor)
+        cjk_leak = "Our 方案 looks solid; let's try it."
+
+        # 1) Pass 1 in 0.60x-0.95x triggers 1 soft retry; if Pass 2 is also concise (>= 0.60x, EOS=True), accept it!
+        polisher, prompts = self._make_polisher(concise_valid)
+        with patch.object(polisher, "_generate_translation_repair", return_value=concise_valid) as repair:
+            res = polisher.process_final(source, cfg)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(repair.call_count, 1)
+        self.assertEqual((res.text, res.reason), (concise_valid, "ok_retry"))
+        self.assertEqual([c.tier for c in res.translation_checks], ["soft_short", "concise_ok"])
+        self.assertEqual([c.reason for c in res.translation_checks], ["truncated", "ok"])
+
+        # 2) If Pass 1 was already safe & concise (soft_short) and Pass 2 glitches (leaks CJK), keep safe Pass 1!
+        polisher, _ = self._make_polisher(concise_valid)
+        with patch.object(polisher, "_generate_translation_repair", return_value=cjk_leak):
+            res_fallback = polisher.process_final(source, cfg)
+        self.assertEqual((res_fallback.text, res_fallback.reason), (concise_valid, "ok_concise"))
+        self.assertEqual([c.reason for c in res_fallback.translation_checks], ["truncated", "untranslated_cjk"])
+
+        # 3) Catastrophic collapse (< 0.60x) on both passes is rejected.
+        polisher, _ = self._make_polisher(collapsed)
+        with patch.object(polisher, "_generate_translation_repair", return_value=collapsed):
+            res_collapsed = polisher.process_final(source, cfg)
+        self.assertEqual(res_collapsed.mode, "fallback_rules")
+        self.assertEqual(res_collapsed.reason, "translate_rejected:truncated")
+        self.assertEqual([c.tier for c in res_collapsed.translation_checks], ["below_floor", "below_floor"])
+
+        # 4) Missing EOS (hit max_tokens) rejects Pass 1, expands max_tokens on retry, and rejects if Pass 2 also misses EOS.
+        polisher, _ = self._make_polisher(full_valid)
+
+        def _gen_no_eos(*_args, **_kwargs):
+            polisher._last_hit_eos = False
+            return full_valid
+
+        with (
+            patch.object(polisher, "_generate_translation", side_effect=_gen_no_eos),
+            patch.object(polisher, "_generate_translation_repair", side_effect=_gen_no_eos) as repair_no_eos,
+        ):
+            res_no_eos = polisher.process_final(source, cfg)
+        self.assertEqual(res_no_eos.mode, "fallback_rules")
+        self.assertEqual(res_no_eos.reason, "translate_rejected:truncated")
+        self.assertEqual([c.tier for c in res_no_eos.translation_checks], ["no_eos", "no_eos"])
+        self.assertIn("tr_eos=0", res_no_eos.translation_checks[0].log_fields("tr_"))
+        self.assertGreater(repair_no_eos.call_args.kwargs["max_tokens"], int(len(source) * 2.6) + 24)
 
     def test_process_final_recovers_on_one_shot_repair_retry(self) -> None:
         outputs = iter([

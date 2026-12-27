@@ -364,6 +364,66 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual([e["reason"] for e in self.events_of("filtered")], ["translation_failed"] * 2)
         self.assertNotIn(source, str(self.events))
 
+    def test_concise_final_retry_is_private_and_emits_once_or_not_at_all(self):
+        self.cfg.output_language = "English"
+        self.cfg.previous_final_context_enabled = False
+        self.s.start_session()
+        source = "我想问一下，就是说，你明天上午有没有时间，我们能不能找个时间见个面，聊一聊这个事情？"
+        good = "Are you free tomorrow morning to meet and discuss this?"  # compact=45 >= soft=36 -> Pass 1 ok
+        concise = "Can we meet tomorrow morning to chat?"  # compact=31 in [floor=23, soft=36) -> soft retry then concise_ok
+        cut_off = "Are you free tomorrow morning to meet and"  # dangling tail -> unfinished -> rejected
+        self.e._polisher = OralPolisher(loader=lambda _: (object(), object()))
+        for cached in (False, True):
+            for first, retry, expected in [
+                (good, None, [good]),
+                (concise, concise, [concise]),
+                (concise, cut_off, [concise]),
+                (cut_off, good, [good]),
+                (cut_off, cut_off, []),
+            ]:
+                self.feed(110)
+                self.e._drain_audio_blocks()
+                u = self.e._utterance
+                count = len(self.events)
+                with (patch("asr.partial_engine.generate_utterance_text", return_value=source),
+                      patch.object(self.e._polisher, "_generate_translation", return_value=first) as generate,
+                      patch.object(self.e._polisher, "_generate_translation_repair", return_value=retry) as repair,
+                      self.assertLogs("asr", level="INFO") as logs):
+                    if cached:
+                        result = self.e._polisher.process_final(source, self.cfg)
+                        u.speculative_final = _SpeculativeFinal(
+                            u.last_voice_at, len(u.blocks), self.cfg.system_prompt, False, source,
+                            False, result, 1, 0, output_language="English",
+                        )
+                    self.e._finalize_utterance(u)
+                self.e._release_utterance()
+                self.assertEqual(generate.call_count, 1, (cached, first, retry, logs.output))
+                self.assertEqual(repair.call_count, int(retry is not None))
+                emitted = self.events[count:]
+                finals = [e["text"] for e in emitted if e["type"] == "final"]
+                self.assertEqual(finals, expected)
+                filtered = [e for e in emitted if e["type"] == "filtered"]
+                self.assertEqual(len(filtered), int(not expected))
+                metrics = [line for line in logs.output if "final_metrics " in line]
+                self.assertEqual(len(metrics), 1)
+                self.assertIn("tr_src=37", metrics[0])
+                self.assertIn("tr_floor=23 tr_soft=36", metrics[0])
+                self.assertEqual("tr_retry_src=" in metrics[0], retry is not None)
+                if retry == concise:
+                    self.assertIn("tr_tier=soft_short", metrics[0])
+                    self.assertIn("tr_retry_tier=concise_ok tr_retry_result=ok", metrics[0])
+                elif retry == cut_off:
+                    if first == concise:
+                        self.assertIn("tr_tier=soft_short", metrics[0])
+                        self.assertIn("ok_concise", metrics[0])
+                    else:
+                        self.assertIn("tr_tier=unfinished", metrics[0])
+                    self.assertIn("tr_retry_tier=unfinished tr_retry_result=truncated", metrics[0])
+                for fragment in ("明天上午", "这个事情", "tomorrow", "meeting"):
+                    self.assertNotIn(fragment, "\n".join(logs.output))
+                self.assertNotIn(source, str(emitted))
+                self.assertNotIn(cut_off, finals)
+
     def test_cold_model_download_is_coalesced_and_does_not_hold_worker(self):
         started, release = threading.Event(), threading.Event()
 

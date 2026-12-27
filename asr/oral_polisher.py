@@ -427,11 +427,33 @@ _SMALL_NUMBER_PATTERNS: dict[str, tuple[tuple[re.Pattern[str], ...], tuple[str, 
 
 
 @dataclasses.dataclass(frozen=True)
+class _TranslationLength:
+    """Counts only. Safe to carry through speculative caches and final_metrics."""
+    source: int
+    candidate: int
+    floor: int
+    soft: int
+    tier: str
+    hit_eos: bool = True
+    reason: str = ""
+
+    def log_fields(self, prefix: str) -> str:
+        ratio = self.candidate / max(1, self.source)
+        eos_part = "" if self.hit_eos else f" {prefix}eos=0"
+        return (
+            f" {prefix}src={self.source} {prefix}cand={self.candidate} {prefix}ratio={ratio:.3f}"
+            f" {prefix}floor={self.floor} {prefix}soft={self.soft} {prefix}tier={self.tier}"
+            f"{eos_part} {prefix}result={self.reason}"
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class PolishResult:
     text: str
     mode: str  # "disabled" | "rules_only" | "llm" | "fallback_rules"
     reason: str
     elapsed_ms: float
+    translation_checks: tuple[_TranslationLength, ...] = ()
 
 
 def clean_oral_rules(text: str) -> str:
@@ -862,19 +884,148 @@ def _lost_prohibition(source: str, candidate: str, target: str) -> bool:
         r"必不可少|(?:不要紧|不得了)(?=$|[\s，。！？、,.!?；;]|[啊呀吧呢啦嘛的了])",
         " ", source,
     )
-    if not re.search(
+    required = len(re.findall(
         r"(?<!要)不要|不得(?!不)|(?<!能)不能(?!不)|(?<!可)不可(?:以)?(?!能|不)|不应|不准|不允许|禁止|严禁|请勿|请别"
-        r"|(?:^|[，。！])别(?!人)|\b(?:do not|don't|must not|never|cannot|can't)\b"
-        r"|\b(?:ne |n')[^.!?]{1,64}\b(?:pas|jamais)\b",
+        r"|(?:^|[，。！；、,;])(?:也|更)?别(?!人)|\b(?:do not|don't|must not|never|cannot|can't)\b"
+        r"|\b(?:ne |n')[^.!?]{1,64}?\b(?:pas|jamais)\b",
         source.replace("’", "'"), re.IGNORECASE,
-    ):
+    ))
+    if not required:
         return False
     markers = {
-        "English": r"\b(?:not|never|no|cannot|unable|avoid|without|forbid\w*|prohibit\w*|disallow\w*)\b|n['’]t\b",
+        "English": r"\b(?:not|never|neither|no|cannot|unable|avoid|without|forbid\w*|prohibit\w*|disallow\w*)\b|n['’]t\b",
         "French": r"\b(?:pas|jamais|aucun\w*|sans|interdit\w*|évite\w*)\b",
         "Chinese": r"不|禁止|严禁|勿|别|避免|杜绝",
     }
-    return target in markers and not re.search(markers[target], candidate, re.IGNORECASE)
+    if target not in markers:
+        return False
+    if required == 1:
+        return not re.search(markers[target], candidate, re.I)
+
+    # Count independently negated clauses, not marker words: "do not change
+    # it without approval" covers one instruction, not two.
+    separators = {
+        "English": r"[,;.!?\n]|\b(?:but|and|yet)\b",
+        "French": r"[,;.!?\n]|\b(?:mais|et)\b",
+        "Chinese": r"[，。！；、,;!? \n]|(?:也|并且|但是)",
+    }
+    clauses = re.split(separators[target], candidate, flags=re.I)
+    covered = sum(bool(re.search(markers[target], part, re.I)) for part in clauses)
+
+    # One leading prohibition (optionally after a temporal/locative framing phrase)
+    # can govern a coordinated list. Never let an "or" after an affirmative clause compensate.
+    norm_cand = candidate.replace("’", "'")
+    lead = re.match(
+        r"^\s*(?:(?:when|while|before|after|during|if|in|on|for|upon)\b[^,;.!?\n]*,\s*)?"
+        r"(?:please\s+)?(?:do not|don't|never|neither|(?:you|we)\s+must not)\b",
+        norm_cand, re.I,
+    )
+    if target == "English" and covered == 1 and lead:
+        neg_clause = next((p for p in clauses if re.search(markers[target], p, re.I)), "")
+        covered += len(re.findall(r"\b(?:or|nor)\s+(?=\w)", neg_clause, re.I))
+    return covered < required
+
+
+_OPEN_PAIRS = {"(": ")", "[": "]", "{": "}", "“": "”", "「": "」", "『": "』",
+               "（": "）", "【": "】", "《": "》", "«": "»"}
+
+
+def _unclosed_delimiter(text: str) -> bool:
+    stack: list[str] = []
+    for char in text:
+        if char in _OPEN_PAIRS:
+            stack.append(_OPEN_PAIRS[char])
+        elif stack and char == stack[-1]:
+            stack.pop()
+    return bool(stack) or text.count('"') % 2 != 0
+
+
+_UNFINISHED_PUNCT_RE = re.compile(r"[,;:\-–—/(\[“‘「『（【《，、；：]\s*$")
+_ELLIPSIS_END_RE = re.compile(r"(?:\.{2,}|…)\s*$")
+_EN_DANGLING_TAIL_RE = re.compile(
+    r"(?:(?i:\b(?:and|or|but|nor|because|although|unless|the|an|my|your|our|their))|(?<!-)\ba)\s*$"
+)
+_FR_DANGLING_TAIL_RE = re.compile(
+    r"(?<!-)\b(?:et|ou|mais|donc|ni|que|mon)\s*$",
+    re.IGNORECASE,
+)
+_ZH_DANGLING_TAIL_RE = re.compile(r"(?:以及|并且|而且|或者|但是|如果|因为|所以)\s*$")
+
+
+def _has_unfinished_tail(original: str, candidate: str, target_norm: str) -> bool:
+    """Detect mechanical mid-sentence cut-offs without guessing phrasing semantics."""
+    stripped = candidate.strip()
+    if not stripped:
+        return True
+    orig_stripped = original.strip()
+    if _unclosed_delimiter(stripped) and not _unclosed_delimiter(orig_stripped):
+        return True
+    if _ELLIPSIS_END_RE.search(stripped) and not _ELLIPSIS_END_RE.search(orig_stripped):
+        return True
+    if _UNFINISHED_PUNCT_RE.search(stripped):
+        if not orig_stripped or stripped[-1] != orig_stripped[-1]:
+            return True
+    # A generated period does not complete a trailing conjunction or article.
+    tail = stripped.rstrip(".!?。！？").rstrip()
+    if target_norm == "English" and _EN_DANGLING_TAIL_RE.search(tail):
+        return True
+    if target_norm == "French" and _FR_DANGLING_TAIL_RE.search(tail):
+        return True
+    if target_norm == "Chinese" and _ZH_DANGLING_TAIL_RE.search(tail):
+        return True
+    return False
+
+
+def _evaluate_translation_length(
+    original: str,
+    cleaned: str,
+    candidate: str,
+    target_norm: str,
+    *,
+    hit_eos: bool = True,
+    allow_concise: bool = False,
+) -> _TranslationLength:
+    raw = compact_text(original)
+    effective = compact_text(cleaned) or raw
+    size = len(effective)
+    cand_len = len(compact_text(candidate))
+    raw_cjk = len(_CJK_CHAR_RE.findall(raw))
+    cjk = len(_CJK_CHAR_RE.findall(effective))
+    other = size - cjk
+
+    if target_norm == "Chinese":
+        floor = soft = max(1, int(size * 0.12))
+        short_branch = True
+    elif raw_cjk < max(1, len(raw) // 2):
+        floor = soft = max(2, int(size * 0.45))
+        short_branch = True
+    elif raw_cjk < 20 and cjk < 16:
+        floor = soft = max(2, int(size * 0.55))
+        short_branch = True
+    else:
+        # Catastrophic collapse floor (0.60x) vs soft-retry threshold (0.95x).
+        # Minimum integer counts must round up, including fractional mixed-text weights.
+        floor = max(2, (60 * size + 99) // 100)
+        soft = max(floor, (95 * cjk + 65 * other + 99) // 100)
+        short_branch = False
+
+    if not cand_len:
+        tier = "empty"
+    elif not hit_eos:
+        tier = "no_eos"
+    elif _has_unfinished_tail(original, candidate, target_norm):
+        tier = "unfinished"
+    elif cand_len < floor:
+        tier = "below_floor"
+    elif short_branch:
+        tier = "short"
+    elif cand_len >= soft:
+        tier = "normal"
+    elif allow_concise:
+        tier = "concise_ok"
+    else:
+        tier = "soft_short"
+    return _TranslationLength(size, cand_len, floor, soft, tier, hit_eos=hit_eos)
 
 
 def validate_translated_output(
@@ -884,33 +1035,72 @@ def validate_translated_output(
     *,
     source_language: str = "Chinese",
     extra_protected_terms: frozenset[str] | None = None,
+    hit_eos: bool = True,
+    allow_concise: bool = False,
 ) -> tuple[bool, str]:
-    """Hard invariant check for cross-language translation (anti-truncation, anti-hallucination, term preservation)."""
+    """Validate hard safety invariants plus mechanical truncation / catastrophic collapse."""
+    target = normalize_output_language(target_language) or target_language
+    cleaned = clean_oral_rules(original)
+    ok, reason, _ = _validate_candidate(
+        original,
+        cleaned,
+        candidate,
+        target,
+        source_language,
+        extra_protected_terms,
+        hit_eos=hit_eos,
+        allow_concise=allow_concise,
+    )
+    return ok, reason
+
+
+def _validate_candidate(
+    original: str,
+    cleaned: str,
+    candidate: str,
+    target_norm: str,
+    source_language: str,
+    extra_protected_terms: frozenset[str] | None,
+    *,
+    hit_eos: bool = True,
+    allow_concise: bool = False,
+) -> tuple[bool, str, _TranslationLength]:
+    length = _evaluate_translation_length(
+        original,
+        cleaned,
+        candidate,
+        target_norm,
+        hit_eos=hit_eos,
+        allow_concise=allow_concise,
+    )
+
+    def finish(ok: bool, reason: str) -> tuple[bool, str, _TranslationLength]:
+        return ok, reason, dataclasses.replace(length, reason=reason)
+
     orig_compact = compact_text(original)
     cand_compact = compact_text(candidate)
     if not cand_compact:
-        return False, "empty"
+        return finish(False, "empty")
 
     cand_lower = candidate.lower()
     orig_lower = original.lower()
     for meta in _TRANSLATION_META_PREFIXES:
         if cand_lower.startswith(meta) and not orig_lower.startswith(meta):
-            return False, "meta_prefix"
+            return finish(False, "meta_prefix")
 
     if _looks_like_answered_question(original, candidate):
-        return False, "answered_question"
+        return finish(False, "answered_question")
 
-    target_norm = normalize_output_language(target_language) or target_language
     if _missing_translation_tokens(original, candidate, source_language, target_norm, extra_protected_terms):
-        return False, "lost_protected_token"
+        return finish(False, "lost_protected_token")
     # A full English sentence copied verbatim is not a French translation.
     # Keep names and short, shared expressions eligible.
     if (target_norm == "French" and source_language.lower() == "english"
             and cand_compact.lower() == orig_compact.lower()
             and len(re.findall(r"[A-Za-z]+", original)) >= 4):
-        return False, "untranslated_source"
+        return finish(False, "untranslated_source")
     if _lost_prohibition(original, candidate, target_norm):
-        return False, "lost_negation"
+        return finish(False, "lost_negation")
 
     orig_len = len(orig_compact)
     cand_len = len(cand_compact)
@@ -920,36 +1110,23 @@ def validate_translated_output(
     if target_norm in ("English", "French"):
         if orig_cjk > 0 or len(_LATIN_CHAR_RE.findall(orig_compact)) > 0:
             if cand_latin == 0:
-                return False, "wrong_script"
+                return finish(False, "wrong_script")
             if cand_cjk > 0:
-                return False, "untranslated_cjk"
-        if orig_cjk >= max(1, orig_len // 2):
-            # Chinese -> English/French character expansion ratio.
-            # Guard medium/long Chinese utterances against silent summarization while keeping short idioms permissive.
-            if orig_cjk >= 20:
-                orig_non_cjk = orig_len - orig_cjk
-                min_expected = max(2, int(orig_cjk * 1.40 + orig_non_cjk * 0.65))
-            else:
-                min_expected = max(2, int(orig_len * 0.55))
-            if cand_len < min_expected:
-                return False, "truncated"
-            if cand_len > max(48, int(orig_len * 7.5) + 28):
-                return False, "expanded"
-        else:
-            # English -> French or mixed-Latin expansion ratio.
-            if cand_len < max(2, int(orig_len * 0.45)):
-                return False, "truncated"
-            if cand_len > max(48, int(orig_len * 2.4) + 28):
-                return False, "expanded"
+                return finish(False, "untranslated_cjk")
+        expansion = 7.5 if orig_cjk >= max(1, orig_len // 2) else 2.4
+        if cand_len > max(48, int(orig_len * expansion) + 28):
+            return finish(False, "expanded")
+        if length.tier not in ("short", "normal", "concise_ok"):
+            return finish(False, "truncated")
     elif target_norm == "Chinese":
         if len(_LATIN_CHAR_RE.findall(orig_compact)) > 0 and cand_cjk == 0:
-            return False, "wrong_script"
-        if cand_len < max(1, int(orig_len * 0.12)):
-            return False, "truncated"
+            return finish(False, "wrong_script")
         if cand_len > max(24, int(orig_len * 1.4) + 16):
-            return False, "expanded"
+            return finish(False, "expanded")
+        if length.tier not in ("short", "normal", "concise_ok"):
+            return finish(False, "truncated")
 
-    return True, "ok"
+    return finish(True, "ok")
 
 
 class OralPolisher:
@@ -975,6 +1152,7 @@ class OralPolisher:
         self._prompt_suffix: str | None = None
         self._mode_prefix_caches: dict[str, tuple[list[tuple[Any, Any]], str]] = {}
         self._last_activity_at: float | None = None
+        self._last_hit_eos: bool = True
 
     @property
     def is_loaded(self) -> bool:
@@ -1302,6 +1480,8 @@ class OralPolisher:
             )
             if failure_reason == "answered_question":
                 sys_prompt += " Le texte source est une question : traduis la question fidèlement avec « ? » sans y répondre."
+            elif failure_reason == "lost_negation":
+                sys_prompt += " Répète explicitement la négation pour chaque action interdite."
             elif failure_reason == "truncated":
                 sys_prompt += " Traduis absolument CHAQUE phrase et chaque proposition intégralement."
             if missing_tokens:
@@ -1313,6 +1493,8 @@ class OralPolisher:
             )
             if failure_reason == "answered_question":
                 sys_prompt += " 原文是疑问句，请原样译成疑问句并以“？”结尾，绝不要回答它。"
+            elif failure_reason == "lost_negation":
+                sys_prompt += " 每一项禁止的动作都要明确保留否定词。"
             elif failure_reason == "truncated":
                 sys_prompt += " 必须完整翻译每一句和每一个分句。"
             if missing_tokens:
@@ -1326,12 +1508,39 @@ class OralPolisher:
             if failure_reason == "answered_question":
                 sys_prompt += " The source text is a question addressed to 'you': translate it faithfully as a question ending with '?' instead of answering it."
             elif failure_reason == "lost_negation":
-                sys_prompt += " Preserve each prohibition or inability explicitly with 'do not', 'must not' or 'cannot' as appropriate. Keep questions as questions."
+                sys_prompt += " Preserve each prohibition or inability explicitly. Repeat 'do not', 'must not' or 'cannot' for each prohibited action. Keep questions as questions."
             elif failure_reason == "truncated":
                 sys_prompt += " Translate EVERY single sentence and clause in full without condensing or dropping details."
             if missing_tokens:
                 sys_prompt += f" Keep these exact terms/numbers verbatim: {', '.join(missing_tokens)}."
         return self._build_chat_prompt(sys_prompt, (), _wrap_translation_input(text, norm_target))
+
+    def _lm_generate_with_eos(
+        self,
+        prompt: Any,
+        *,
+        max_tokens: int,
+        prompt_cache: Any = None,
+    ) -> str:
+        from mlx_lm import stream_generate
+        from mlx_lm.sample_utils import make_sampler
+
+        kwargs: dict[str, Any] = {
+            "max_tokens": max_tokens,
+            "sampler": make_sampler(temp=0.0),
+        }
+        if prompt_cache is not None:
+            kwargs["prompt_cache"] = prompt_cache
+        pieces: list[str] = []
+        finish_reason: str | None = None
+        for response in stream_generate(self._model, self._tokenizer, prompt, **kwargs):
+            if response.text:
+                pieces.append(response.text)
+            finish_reason = getattr(response, "finish_reason", None)
+        # MLX reports "stop" only for EOS. Unknown or incomplete streams
+        # must not inherit success from an earlier decode.
+        self._last_hit_eos = finish_reason == "stop"
+        return "".join(pieces)
 
     def _generate_translation_repair(
         self,
@@ -1350,17 +1559,7 @@ class OralPolisher:
         )
         if self._generator is not None:
             return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
-        from mlx_lm import generate as lm_generate
-        from mlx_lm.sample_utils import make_sampler
-
-        return lm_generate(
-            self._model,
-            self._tokenizer,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            sampler=make_sampler(temp=0.0),
-            verbose=False,
-        )
+        return self._lm_generate_with_eos(prompt, max_tokens=max_tokens)
 
     def _eos_token_ids(self) -> set[int]:
         tok = self._tokenizer
@@ -1405,6 +1604,7 @@ class OralPolisher:
             step_logits = _project_tail_logits(model, step_hidden)
             next_tok = int(mx.argmax(step_logits[0, -1, :]).item())
 
+        self._last_hit_eos = next_tok in eos_ids
         self._last_activity_at = time.perf_counter()
         return tok.decode(generated, skip_special_tokens=True)
 
@@ -1546,9 +1746,6 @@ class OralPolisher:
             prompt = self._build_translation_prompt(text, target_language, domain=domain)
             return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
 
-        from mlx_lm import generate as lm_generate
-        from mlx_lm.sample_utils import make_sampler
-
         mode_key = self._translation_mode_key(target_language, domain)
         cached = self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
         if cached is not None:
@@ -1561,27 +1758,16 @@ class OralPolisher:
                     prompt_suffix=prompt_suffix,
                 )
             except Exception:
-                logger.debug("cached greedy translation fell back to lm_generate", exc_info=True)
+                logger.debug("cached greedy translation fell back to stream_generate", exc_info=True)
             user_tokens = self._tokenizer.encode(text + prompt_suffix, add_special_tokens=False)
-            return lm_generate(
-                self._model,
-                self._tokenizer,
-                prompt=user_tokens,
+            return self._lm_generate_with_eos(
+                user_tokens,
                 max_tokens=max_tokens,
-                sampler=make_sampler(temp=0.0),
                 prompt_cache=self._clone_prefix_cache(prefix_states),
-                verbose=False,
             )
 
         prompt = self._build_translation_prompt(text, target_language, domain=domain)
-        return lm_generate(
-            self._model,
-            self._tokenizer,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            sampler=make_sampler(temp=0.0),
-            verbose=False,
-        )
+        return self._lm_generate_with_eos(prompt, max_tokens=max_tokens)
 
     def translate(
         self,
@@ -1626,12 +1812,14 @@ class OralPolisher:
             # English/French translations expand ~1.8-2.5x in tokens relative to Chinese characters.
             scale = 2.6 if norm_target in ("English", "French") else 1.5
             max_tokens = min(768, max(64, int(len(rule_cleaned) * scale) + 24))
+            self._last_hit_eos = True
             raw_out = self._generate_translation(
                 rule_cleaned,
                 norm_target,
                 max_tokens=max_tokens,
                 domain=resolved_domain,
             )
+            first_hit_eos = self._last_hit_eos
         except Exception:
             logger.exception("oral_polisher translation failed target=%s; falling back to rules", norm_target)
             return PolishResult(
@@ -1642,37 +1830,53 @@ class OralPolisher:
             )
 
         extra_terms = _extract_hotword_terms(getattr(config, "system_prompt", ""))
+        checks: list[_TranslationLength] = []
+
+        def validate(output: str, *, hit_eos: bool, allow_concise: bool) -> tuple[bool, str, _TranslationLength]:
+            ok_val, reason_val, check = _validate_candidate(
+                text,
+                rule_cleaned,
+                output,
+                norm_target,
+                config.language,
+                extra_terms,
+                hit_eos=hit_eos,
+                allow_concise=allow_concise,
+            )
+            checks.append(check)
+            return ok_val, reason_val, check
+
         candidate = _strip_llm_wrappers(rule_cleaned, raw_out)
-        ok, reason = validate_translated_output(
-            text,
-            candidate,
-            norm_target,
-            source_language=config.language,
-            extra_protected_terms=extra_terms,
-        )
+        ok, reason, first_check = validate(candidate, hit_eos=first_hit_eos, allow_concise=False)
         mode_label = f"translate_{norm_target}_tech" if resolved_domain == "technical" else f"translate_{norm_target}"
         if not ok:
             first_reason = reason
+            first_concise_safe = first_reason == "truncated" and first_check.tier == "soft_short"
             missing_surface: list[str] = []
             if reason == "lost_protected_token":
                 missing_surface = _missing_translation_tokens(
                     text, candidate, config.language, norm_target, extra_terms
                 )
+            repair_max_tokens = (
+                min(1024, max(max_tokens + 64, int(max_tokens * 1.4)))
+                if not first_hit_eos
+                else max_tokens
+            )
             try:
+                self._last_hit_eos = True
                 repair_raw = self._generate_translation_repair(
                     rule_cleaned,
                     norm_target,
-                    max_tokens=max_tokens,
+                    max_tokens=repair_max_tokens,
                     missing_tokens=missing_surface,
                     failure_reason=first_reason,
                 )
+                repair_hit_eos = self._last_hit_eos
                 repair_candidate = _strip_llm_wrappers(rule_cleaned, repair_raw)
-                repair_ok, repair_reason = validate_translated_output(
-                    text,
+                repair_ok, repair_reason, _ = validate(
                     repair_candidate,
-                    norm_target,
-                    source_language=config.language,
-                    extra_protected_terms=extra_terms,
+                    hit_eos=repair_hit_eos,
+                    allow_concise=True,
                 )
             except Exception:
                 repair_ok, repair_reason, repair_candidate = False, reason, candidate
@@ -1690,6 +1894,21 @@ class OralPolisher:
                     mode=mode_label,
                     reason="ok_retry",
                     elapsed_ms=elapsed_ms,
+                    translation_checks=tuple(checks),
+                )
+            if first_concise_safe:
+                logger.info(
+                    "oral_polisher translation kept_concise_pass1 target=%s retry_reason=%s elapsed_ms=%.1f",
+                    norm_target,
+                    repair_reason,
+                    elapsed_ms,
+                )
+                return PolishResult(
+                    text=candidate,
+                    mode=mode_label,
+                    reason="ok_concise",
+                    elapsed_ms=elapsed_ms,
+                    translation_checks=tuple(checks),
                 )
 
             final_reason = repair_reason
@@ -1716,10 +1935,11 @@ class OralPolisher:
                 mode="fallback_rules",
                 reason=f"translate_rejected:{final_reason}",
                 elapsed_ms=elapsed_ms,
+                translation_checks=tuple(checks),
             )
 
         elapsed_ms = (time.perf_counter() - start) * 1000.0
-        return PolishResult(text=candidate, mode=mode_label, reason="ok", elapsed_ms=elapsed_ms)
+        return PolishResult(candidate, mode_label, "ok", elapsed_ms, translation_checks=tuple(checks))
 
     def process_final(self, text: str, config: AsrConfig) -> PolishResult:
         """Dispatch end-of-utterance post-processing: cross-language translation OR same-language oral polish."""

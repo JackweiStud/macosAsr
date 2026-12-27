@@ -2105,6 +2105,9 @@ class PartialEngine:
             translation_failed = polish_res.mode not in (target_mode, target_mode + "_tech")
         final_text = "" if translation_failed else polish_res.text
         polish_suffix = f" polish={polish_res.mode}({polish_res.reason},{polish_res.elapsed_ms:.0f}ms)"
+        # Only log the attempts for the selected final (including prefetch hits).
+        for prefix, check in zip(("tr_", "tr_retry_"), getattr(polish_res, "translation_checks", ())):
+            polish_suffix += check.log_fields(prefix)
         return final_text, translation_failed, polish_suffix, desired_out, needs_translation
 
     def _finalize_utterance(
