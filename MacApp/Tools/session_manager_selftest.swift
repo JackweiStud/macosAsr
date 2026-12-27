@@ -128,7 +128,7 @@ private final class FakeAXBackend: TextInjectionBackend {
         return shouldContinue()
     }
 
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
+    func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
         guard !text.isEmpty else { return shouldContinue() }
         guard shouldContinue() else { return false }
         lock.lock()
@@ -962,6 +962,30 @@ struct SessionManagerSelfTest {
               "S13 falsely claimed Nothing inserted after first-partial writeUncertain: \(notices)")
         check(notices.contains(where: { $0.0 == "Translation failed · Check previous draft" }),
               "S13 missing Check previous draft notice: \(notices)")
+        // Full IPC event routing: no actual editor draft, two apps, one final write.
+        resetCase(session: "S14", outLang: "English")
+        f.injection.setTranslationMode(true)
+        func translated(_ kind: String, _ text: String) {
+            f.client.emit(kind, raw: [
+                "session_id": "S14", "utterance_id": 1, "utterance_started_at": 1400.0,
+                "text": text, "output_language": "English", "translation_active": true,
+            ])
+            _ = f.injection.pendingLen
+        }
+        translated("partial", "草稿")
+        check(f.injection.beginFocusNavigation(), "translation click discarded pending speech")
+        backend.focusedPID = 200
+        backend.focusedElementID = "browser-field"
+        backend.focusedBundleID = "test.Browser"
+        backend.focusedSupportsAtomicAX = false
+        f.injection.endFocusNavigation()
+        translated("partial", "草稿二")
+        let before = backend.cgEventTypeCount
+        translated("final", "Hello.")
+        translated("final", "Hello.")
+        stopAndSettle(f, sessionID: "S14")
+        check(backend.buffer == "Hello." && backend.cgEventTypeCount == before + 1,
+              "translation focus switch lost or repeated output")
         f.checkThreading()
     }
 }

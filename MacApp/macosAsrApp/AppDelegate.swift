@@ -101,6 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.dismissUnconfirmedSentence()
         }
         ConfigManager.shared.onLanguageConfigChanged = { [weak self] in
+            self?.stateMachine.setTranslationMode(ConfigManager.shared.isCrossLanguageOutput)
             self?.refreshOutputLanguageIndicators()
         }
         ConfigManager.shared.onMuteOutputConfigChanged = { [weak self] _ in
@@ -186,6 +187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupHotkeyMonitor() {
         let dictation = liveDictation
+        stateMachine.setTranslationMode(ConfigManager.shared.isCrossLanguageOutput)
+        hotkeyMonitor.beginFocusNavigation = { [weak stateMachine] in
+            stateMachine?.beginFocusNavigation() ?? false
+        }
+        hotkeyMonitor.endFocusNavigation = { [weak stateMachine] in
+            stateMachine?.endFocusNavigation()
+        }
         hotkeyMonitor.onTrigger = { [weak self] in
             self?.toggleLiveDictation()
         }

@@ -20,8 +20,7 @@ enum AXTextWriteResult: Equatable {
     case failed
 }
 
-/// Identity handle bound per-utterance so mid-sentence focus changes never write or delete
-/// inside a different application or UI control.
+/// A write and any later edits to it must stay on the same control.
 enum InjectionElementIdentity {
     case axElement(AXUIElement)
     case synthetic(String)
@@ -45,6 +44,35 @@ struct InjectionTargetToken {
     let windowTitle: String?
     let supportsVerifiedAX: Bool
     var role: String? = nil
+    var acceptsText: Bool = true
+    var postToBoundApp = false
+
+    // Some WebKit text areas report AXSelectedText as settable and return
+    // success without updating the DOM. Decide before the first write.
+    var isWebEditor: Bool {
+        if role == "AXWebArea" { return true }
+        guard case let .axElement(element) = element else { return false }
+        var node = element
+        for _ in 0..<12 {
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+            node = parent as! AXUIElement
+            var roleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(node, kAXRoleAttribute as CFString, &roleRef) == .success,
+                  let parentRole = roleRef as? String else { break }
+            if parentRole == "AXWebArea" { return true }
+            if parentRole == kAXWindowRole || parentRole == kAXApplicationRole { break }
+        }
+        return false
+    }
+
+    var diagnosticApp: String {
+        // Bundle IDs only. Avoid localized names, element descriptions and window titles.
+        guard let id = bundleIdentifier, id.utf8.count <= 160,
+              id.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return "unknown" }
+        return id
+    }
 
     func withVerifiedAX(_ supportsVerifiedAX: Bool) -> InjectionTargetToken {
         InjectionTargetToken(
@@ -53,7 +81,9 @@ struct InjectionTargetToken {
             element: element,
             windowTitle: windowTitle,
             supportsVerifiedAX: supportsVerifiedAX,
-            role: role
+            role: role,
+            acceptsText: acceptsText,
+            postToBoundApp: postToBoundApp
         )
     }
 
@@ -136,7 +166,7 @@ protocol TextInjectionBackend: AnyObject {
     func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult
     func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool
+    func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool
 }
 
 /// Simulated keyboard input via verified AX atomic replacement + guarded UTF-16 chunked CGEvent.
@@ -247,21 +277,31 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         let bundleID = frontApp?.bundleIdentifier
         let isBlockedCredentialApp = bundleID.map { Self.blockedCredentialBundleIDs.contains($0) } ?? false
 
-        let systemWide = AXUIElementCreateSystemWide()
-        var focusedRef: CFTypeRef?
-        let hasFocused = AXUIElementCopyAttributeValue(
-            systemWide,
-            kAXFocusedUIElementAttribute as CFString,
-            &focusedRef
-        ) == .success && focusedRef != nil
+        guard appPID > 0 else { return nil }
+        let axApp = AXUIElementCreateApplication(appPID)
+        func focusedElement(_ root: AXUIElement) -> AXUIElement? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return (value as! AXUIElement)
+        }
+        // During activation, system-wide AX can lag behind NSWorkspace or
+        // return cannotComplete. The front app can also vend a WebKit proxy
+        // owned by its renderer process, so prefer its own focused element.
+        var focused = focusedElement(axApp)
+        if focused == nil, let fallback = focusedElement(AXUIElementCreateSystemWide()) {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(fallback, &owner) == .success, owner == appPID else { return nil }
+            focused = fallback
+        }
 
         var elementIdentity: InjectionElementIdentity?
         var isSecureElement = isBlockedCredentialApp
         var supportsAtomicAX = false
+        var acceptsText = false
         var role: String?
 
-        if hasFocused, let focused = focusedRef, CFGetTypeID(focused) == AXUIElementGetTypeID() {
-            let axElement = focused as! AXUIElement
+        if let axElement = focused {
             elementIdentity = .axElement(axElement)
             var roleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(axElement, kAXRoleAttribute as CFString, &roleRef) == .success {
@@ -272,17 +312,26 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             } else if !isBlockedCredentialApp, !TextInputCompatibility.alwaysPreview(bundleID), let role {
                 supportsAtomicAX = checkAtomicAXSupport(axElement, role: role)
             }
+            if !isSecureElement, let role {
+                acceptsText = supportsAtomicAX || [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
+                if !acceptsText {
+                    var editable: CFTypeRef?
+                    acceptsText = AXUIElementCopyAttributeValue(axElement, "AXEditable" as CFString, &editable) == .success
+                        && editable as? Bool == true
+                }
+            }
         }
 
+        var hasFocusedWindow = false
         let windowTitle: String? = {
             // Element identity takes precedence in matches(). Avoid two extra
             // cross-process AX calls on every live update when it is known.
             guard elementIdentity == nil, appPID > 0 else { return nil }
-            let axApp = AXUIElementCreateApplication(appPID)
             var windowObj: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowObj) == .success,
                   let windowObj, CFGetTypeID(windowObj) == AXUIElementGetTypeID()
             else { return nil }
+            hasFocusedWindow = true
             let axWindow = windowObj as! AXUIElement
             var titleRef: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axWindow, kAXTitleAttribute as CFString, &titleRef) == .success,
@@ -291,14 +340,18 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             return title
         }()
 
-        guard appPID > 0 || elementIdentity != nil else { return nil }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == appPID else { return nil }
+        // Keep the existing forward-only keyboard path for opaque web editors.
+        // Require an actual focused window, never a button or a menu item.
+        if elementIdentity == nil && hasFocusedWindow { acceptsText = true }
         let token = InjectionTargetToken(
             appPID: appPID,
             bundleIdentifier: bundleID,
             element: elementIdentity,
             windowTitle: windowTitle,
             supportsVerifiedAX: supportsAtomicAX && !isSecureElement,
-            role: role
+            role: role,
+            acceptsText: acceptsText
         )
         return FocusedTargetSnapshot(
             token: token,
@@ -388,7 +441,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         return shouldContinue()
     }
 
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
+    func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
         guard !text.isEmpty else { return shouldContinue() }
         let source = CGEventSource(stateID: .hidSystemState)
         let chunks = TextInjector.chunkUTF16(text)
@@ -405,8 +458,17 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             markInjected(down)
             markInjected(up)
             guard shouldContinue() else { return false }
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
+            if let targetPID {
+                guard targetPID > 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                      shouldContinue() else { return false }
+                down.flags = []
+                up.flags = []
+                down.postToPid(targetPID)
+                up.postToPid(targetPID)
+            } else {
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
             if idx + 1 < chunks.count {
                 usleep(chunkDelayMicros)
             }
@@ -618,7 +680,8 @@ final class TextInjector: TextInjecting {
         // Pure forward insert on a confirmed non-secure, stable bound target via UTF-16 chunked CGEvent.
         guard shouldContinue() else { return .cancelled }
         var interrupted: TextInjectionOutcome?
-        let ok = backend.postUnicodeText(insertText, shouldContinue: shouldContinue) {
+        let destination = target?.postToBoundApp == true ? snapshot.token.appPID : nil
+        let ok = backend.postUnicodeText(insertText, targetPID: destination, shouldContinue: shouldContinue) {
             // A long final consists of several keyboard events. The app can
             // move focus programmatically without generating a mouse/key tap.
             if backend.isSecureEventInputEnabled() {
@@ -677,7 +740,7 @@ final class TextInjector: TextInjecting {
         guard shouldContinue() else { return false }
         if isSecureTargetActive() { return false }
         guard !text.isEmpty else { return shouldContinue() }
-        return backend.postUnicodeText(text, shouldContinue: shouldContinue) { !isSecureTargetActive() }
+        return backend.postUnicodeText(text, targetPID: nil, shouldContinue: shouldContinue) { !isSecureTargetActive() }
     }
 
     // MARK: - Verified Atomic AX Replacement (No Blind Fallbacks)
@@ -780,8 +843,8 @@ final class TextInjector: TextInjecting {
         let start = ProcessInfo.processInfo.systemUptime
         var reason = "post_write_range_unreadable"
         // Most native editors confirm immediately. Allow delayed accessibility
-        // updates two more reads on the injection queue, never the event tap.
-        for offset in [0.0, 0.030, 0.080] {
+        // updates extra reads on the injection queue, never the event tap.
+        for offset in [0.0, 0.030, 0.080, 0.160] {
             guard shouldContinue() else { return .cancelled }
             if offset > 0 {
                 let remaining = start + offset - ProcessInfo.processInfo.systemUptime

@@ -167,6 +167,9 @@ final class InjectionStateMachine {
     private var discardedThroughID = 0
     private var lastUserInputAt: TimeInterval = 0
     private var hasPendingDraftFlag = false
+    private var translationMode = false
+    private var focusEpoch: UInt64 = 0
+    private var focusReadyAt: TimeInterval = 0
 
     // Only injectionQueue accesses pending text, per-utterance target binding, and conflict locks.
     // Cancellation never waits for that queue.
@@ -183,6 +186,8 @@ final class InjectionStateMachine {
     private var firstWriteRecordedUtterance: DictationUtterance?
     private var lastCommittedChar: Character?
     private var lastCommittedToken: UInt64?
+    private var lastCommittedTarget: InjectionTargetToken?
+    private var lastCommittedFocus: UInt64?
 
     /// Invoked when an unverifiable target (e.g., Electron/WebView without AX text verification)
     /// stages live partials in the HUD instead of typing tentative text that cannot be safely deleted.
@@ -252,6 +257,7 @@ final class InjectionStateMachine {
         settledThroughID = 0
         discardedThroughID = 0
         lastUserInputAt = discardBefore
+        focusReadyAt = 0
         stateLock.unlock()
         runOnInjectionQueue {
             self.stateLock.lock()
@@ -273,15 +279,15 @@ final class InjectionStateMachine {
 
     /// Tracks an utterance whose live partial is staged outside the target text box (e.g., cross-language HUD preview)
     /// so user-input interrupts still invalidate it by utterance ID as well as timestamp.
-    func noteObservedUtterance(_ utterance: DictationUtterance, preview: String? = nil) {
+    func noteObservedUtterance(_ utterance: DictationUtterance, preview: String? = nil, translating: Bool = false) {
         guard let (token, sessGen) = captureToken(for: utterance) else { return }
         runOnInjectionQueue {
             self.applyPartial(preview ?? "", utterance: utterance, token: token,
-                              sessionGeneration: sessGen, previewOnly: true)
+                              sessionGeneration: sessGen, previewOnly: true, translating: translating)
         }
     }
 
-    func onFinal(_ text: String, utterance: DictationUtterance, speechEndedAt: TimeInterval? = nil) {
+    func onFinal(_ text: String, utterance: DictationUtterance, speechEndedAt: TimeInterval? = nil, translating: Bool = false) {
         guard let (token, sessGen) = captureToken(for: utterance, settles: true) else { return }
         runOnInjectionQueue {
             let wasHUDStaged = (self.stagedInHUDUtterance == utterance)
@@ -296,7 +302,7 @@ final class InjectionStateMachine {
                 utterance: utterance,
                 token: token,
                 sessionGeneration: sessGen,
-                isFinal: true
+                isFinal: true, translating: translating
             ) else {
                 self.onFinalSettledPreview?(nil, wasHUDStaged)
                 return
@@ -312,6 +318,7 @@ final class InjectionStateMachine {
             if let last = committed.last {
                 self.lastCommittedChar = last
                 self.lastCommittedToken = token
+                self.lastCommittedTarget = self.boundTarget
             }
             self.clearPending()
             self.clearUtteranceBinding(for: utterance)
@@ -429,6 +436,7 @@ final class InjectionStateMachine {
             return nil
         }
         generation &+= 1
+        focusReadyAt = 0
         let epoch = generation
         discardedThroughID = max(discardedThroughID, latestUtteranceID)
         lastUserInputAt = max(lastUserInputAt, timestamp)
@@ -444,6 +452,69 @@ final class InjectionStateMachine {
             )
         }
         return interruptedSessionID
+    }
+
+    // The event tap never waits for AX. A click/switch can move a HUD-only
+    // translation, but must not transplant an editor draft or a partial write.
+    func setTranslationMode(_ enabled: Bool) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        translationMode = enabled
+        if !enabled { focusReadyAt = 0 }
+    }
+
+    func beginFocusNavigation() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard translationMode, sessionID != nil, !hasPendingDraftFlag else { return false }
+        focusEpoch &+= 1
+        focusReadyAt = .infinity
+        return true
+    }
+
+    func endFocusNavigation() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if focusReadyAt == .infinity {
+            focusReadyAt = ProcessInfo.processInfo.systemUptime + 0.075
+        }
+    }
+
+    private func focusSnapshot() -> (epoch: UInt64, readyAt: TimeInterval) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (focusEpoch, focusReadyAt)
+    }
+
+    // Poll only before the first write. Two matching samples on a changed
+    // control allow web editors to finish activation without replaying text.
+    private func translationTarget(original: InjectionTargetToken?, shouldContinue: () -> Bool)
+        -> (TargetProbeResult, UInt64)
+    {
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+        var previous: InjectionTargetToken?
+        var previousEpoch: UInt64?
+        repeat {
+            let focus = focusSnapshot()
+            guard shouldContinue() else { break }
+            if ProcessInfo.processInfo.systemUptime >= focus.readyAt {
+                switch injector.probeTarget() {
+                case .blockedSecureInput: return (.blockedSecureInput, focus.epoch)
+                case let .ready(candidate) where candidate.acceptsText:
+                    let unchanged = original?.matches(candidate) == true && lastCommittedFocus == focus.epoch
+                    if unchanged || (previousEpoch == focus.epoch && previous?.matches(candidate) == true) {
+                        if focusSnapshot().epoch == focus.epoch {
+                            return (.ready(candidate), focus.epoch)
+                        }
+                    }
+                    previous = candidate
+                    previousEpoch = focus.epoch
+                default: previous = nil
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return (.unavailable(reason: "no_stable_text_focus"), focusSnapshot().epoch)
     }
 
     private func runOnInjectionQueue(_ work: @escaping () -> Void) {
@@ -473,7 +544,7 @@ final class InjectionStateMachine {
     }
 
     private func applyPartial(_ text: String, utterance: DictationUtterance, token: UInt64,
-                              sessionGeneration: UInt64, previewOnly: Bool = false) {
+                              sessionGeneration: UInt64, previewOnly: Bool = false, translating: Bool = false) {
         guard isCurrent(utterance, token: token) else { return }
         if blockedSecureUtterance == utterance || blockedWrite?.utterance == utterance {
             return
@@ -496,6 +567,9 @@ final class InjectionStateMachine {
             canRecheckAX = false
             switch injector.probeTarget() {
             case let .ready(current) where !original.matches(current):
+                // A translated preview never types source text. Keep the first
+                // identity for diagnostics and choose the destination at final.
+                if translating && dirtyEditorDraftUtterance != utterance && pendingText.isEmpty { break }
                 blockedWrite = (utterance, .targetConflict(reason: "focus_changed"))
                 stagedInHUDUtterance = nil
                 onUnverifiableDraftPreview?(nil)
@@ -538,11 +612,13 @@ final class InjectionStateMachine {
         utterance: DictationUtterance,
         token: UInt64,
         sessionGeneration: UInt64,
-        isFinal: Bool
+        isFinal: Bool,
+        translating: Bool = false
     ) -> String? {
         guard isCurrent(utterance, token: token) else { return nil }
         if blockedSecureUtterance == utterance {
             clearPending()
+            if isFinal { clearUtteranceBinding(for: utterance) }
             return nil
         }
         if let blocked = blockedWrite, blocked.utterance == utterance {
@@ -561,7 +637,41 @@ final class InjectionStateMachine {
         }
 
         if pendingUtterance != utterance { clearPending() }
-        if boundUtterance != utterance {
+        var writeFocus = focusSnapshot().epoch
+        let mayFollow = isFinal && translating && pendingText.isEmpty
+            && dirtyEditorDraftUtterance != utterance && firstWriteRecordedUtterance != utterance
+        if mayFollow && (boundUtterance != utterance || boundTarget != nil) {
+            let original = boundUtterance == utterance ? boundTarget : nil
+            let (probe, epoch) = translationTarget(original: original) { self.isCurrent(utterance, token: token) }
+            guard isCurrent(utterance, token: token) else { return nil }
+            writeFocus = epoch
+            switch probe {
+            case .blockedSecureInput:
+                AppLogger.log("injection_blocked_secure u=\(utterance.utteranceID)", level: "WARN")
+                onProtectedOutcome?(sessionGeneration, utterance, .blockedSecureInput, true, "")
+                clearUtteranceBinding(for: utterance)
+                return nil
+            case let .unavailable(reason):
+                // Never cache a sentence from an unidentified or secure source.
+                var recovery = ""
+                if original != nil, case .ready = injector.probeTarget() { recovery = text }
+                AppLogger.log("injection_target_conflict u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
+                onProtectedOutcome?(sessionGeneration, utterance, .targetConflict(reason: reason), true, recovery)
+                clearUtteranceBinding(for: utterance)
+                return nil
+            case let .ready(current):
+                let change = original.map { $0.matches(current) ? "same" : ($0.appPID == current.appPID ? "field" : "app") } ?? "initial"
+                boundUtterance = utterance
+                let preferKeys = compatibility.previewReason(for: current) != nil
+                    || (current.supportsVerifiedAX && current.isWebEditor)
+                var destination = preferKeys ? current.withVerifiedAX(false) : current
+                destination.postToBoundApp = true
+                boundTarget = destination
+                if change == "app" || change == "field" {
+                    AppLogger.log("translation_retarget u=\(utterance.utteranceID) change=\(change) from=\(original?.diagnosticApp ?? "unknown") to=\(current.diagnosticApp)")
+                }
+            }
+        } else if boundUtterance != utterance {
             let probe = prepareBindingIfNeeded(for: utterance)
             if case .blockedSecureInput = probe {
                 blockedSecureUtterance = utterance
@@ -576,15 +686,19 @@ final class InjectionStateMachine {
         // Do not inject or retain text from an unidentified (possibly secure) field.
         guard let target = boundTarget else {
             if isFinal {
+                AppLogger.log("injection_target_conflict u=\(utterance.utteranceID) reason=no_initial_target", level: "WARN")
                 onProtectedOutcome?(sessionGeneration, utterance, .targetConflict(reason: "no_initial_target"), true, "")
                 clearUtteranceBinding(for: utterance)
             }
             return nil
         }
-        let prevChar = (lastCommittedToken == token) ? lastCommittedChar : nil
+        let sameEditor = lastCommittedFocus == writeFocus && lastCommittedTarget?.matches(target) == true
+        let prevChar = (lastCommittedToken == token && sameEditor) ? lastCommittedChar : nil
         let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
         let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
-        let shouldContinue = { self.isCurrent(utterance, token: token) }
+        let shouldContinue = { [writeFocus] in
+            self.isCurrent(utterance, token: token) && self.focusSnapshot().epoch == writeFocus
+        }
         var outcome = injector.replaceSuffixChecked(
             removedSuffix: removedSuffix,
             insertText: suffix,
@@ -614,8 +728,27 @@ final class InjectionStateMachine {
             )
         }
 
+        // A new click can interrupt readback or a multi-chunk send. There may
+        // already be visible text. Never replay it into the new destination.
+        if mayFollow, outcome == .cancelled, focusSnapshot().epoch != writeFocus,
+           isCurrent(utterance, token: token), case .ready = injector.probeTarget() {
+            outcome = .writeUncertain(reason: "focus_navigation_during_write")
+        }
+        if isFinal {
+            let ax = boundTarget?.supportsVerifiedAX == true
+            let result: String
+            switch outcome {
+            case .succeeded:
+                result = removedSuffix.isEmpty && suffix.isEmpty ? "unchanged" : (ax ? "verified" : "posted")
+            case .cancelled: result = "cancelled"
+            case .blockedSecureInput: result = "secure"
+            case let .targetConflict(reason), let .writeUncertain(reason), let .axUnsupported(reason): result = reason
+            }
+            AppLogger.log("injection_final sid=\(utterance.sessionID) u=\(utterance.utteranceID) app=\(target.diagnosticApp) route=\(ax ? "ax" : "cg") result=\(result)")
+        }
         switch outcome {
         case .succeeded:
+            if isFinal { lastCommittedFocus = writeFocus }
             pendingText = decorated
             pendingUtterance = utterance
             if !decorated.isEmpty {
@@ -767,6 +900,8 @@ final class InjectionStateMachine {
     private func clearLastCommitted() {
         lastCommittedChar = nil
         lastCommittedToken = nil
+        lastCommittedTarget = nil
+        lastCommittedFocus = nil
     }
 
     /// 连续拉丁语系句子（英文/法文）之间自动补 1 个半角空格；

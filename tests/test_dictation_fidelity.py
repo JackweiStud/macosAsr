@@ -75,6 +75,25 @@ class ProtectedTextTests(unittest.TestCase):
         self.assertEqual(clean_oral_rules("please, please send it"), "please send it")
         self.assertEqual(clean_oral_rules("API APIv2"), "API APIv2")
 
+    def test_negation_distinguishes_idioms_from_prohibitions(self):
+        for source, candidate in [
+            ("这个不要紧。", "That's fine."),
+            ("这可不得了。", "This is serious."),
+            ("这个必不可少。", "This is essential."),
+            ("你是不是不能来？", "Are you unable to come?"),
+            ("不要紧，但不要删除。", "It's fine, but don't delete it."),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(validate_translated_output(source, candidate, "English"), (True, "ok"))
+        for source, candidate in [
+            ("不要紧，但不要删除。", "It's fine, delete it."),
+            ("不要紧张。", "Be nervous."),
+            ("不得了解机密。", "Find out the secret."),
+            ("备份必不可少，不能删。", "Backups are essential, delete them."),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(validate_translated_output(source, candidate, "English"), (False, "lost_negation"))
+
     def test_translation_preserves_numbers_terms_units_and_prohibitions(self):
         for source, bad in [
             ("带宽 10 MHz。", "Bandwidth 100 MHz."), ("带宽 10 MHz。", "Bandwidth 10 kHz."),

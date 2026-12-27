@@ -335,6 +335,14 @@ class OralPolisherTranslationDispatchTests(unittest.TestCase):
         self.assertIn("PostgreSQL", prompts[1])
         self.assertIn("8080", prompts[1])
 
+    def test_lost_negation_retry_requests_explicit_prohibition(self) -> None:
+        polisher, prompts = self._make_polisher("Delete the old configuration.")
+        cfg = AsrConfig(language="Chinese", output_language="English", oral_polish_enabled=False)
+        res = polisher.process_final("请不要删除旧配置。", cfg)
+        self.assertEqual(res.reason, "translate_rejected:lost_negation")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Preserve each prohibition", prompts[1])
+
     def test_process_final_recovers_on_one_shot_repair_retry(self) -> None:
         outputs = iter([
             "Please check the 设置 configuration.",  # Pass 1 leaks CJK -> rejected (untranslated_cjk)

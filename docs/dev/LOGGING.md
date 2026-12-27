@@ -20,6 +20,14 @@
 
 **不记录**：每次 partial 注入细节、每次 App 激活、socket 连接、pending 状态机内部步骤。
 
+### 跨应用定稿排查
+
+1. 在 `daemon.log` 按时间和语句编号 `u` 查 `final_metrics`。若 `final_len=0` 且有 `translate_rejected:lost_negation`，翻译校验未通过，该句不会送往输入框。预取和重试可能产生多条警告，按定稿统计。
+2. 在 `macapp.log` 查同一时段和会话的 `translation_retarget`。定稿前目标变化时记录 `change=app|field` 和前后应用的 bundle ID。没有此事件也可能发生过切换，例如第一份草稿就已在新应用中出现。
+3. 查 `injection_final` 的 `sid`、`u`、`app`、`route` 和 `result`。`ax/verified` 表示已回读光标和写入内容，`cg/posted` 仅表示按键已发送，`unchanged` 表示草稿已等于定稿。目标不稳定、选区冲突和回读失败可查 `injection_target_conflict`、`injection_write_uncertain` 和 `recovery_text_cached`。
+
+以上事件不记录窗口标题、网址、光标附近文字、原文或译文。单独的 `injection_pending_discarded_by_user_input` 不能证明有定稿丢失。
+
 ## daemon.log 记什么
 
 | 级别 | 示例 |

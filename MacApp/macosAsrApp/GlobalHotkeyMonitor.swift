@@ -43,6 +43,12 @@ final class GlobalHotkeyMonitor {
     let statusMenu = StatusMenuInputGuard()
     var onTrigger: (() -> Void)?
     var onUserInput: (() -> Void)?
+    // Return true only for an unwritten translation. Other modes keep the
+    // original immediate cancellation, including the daemon discard command.
+    var beginFocusNavigation: (() -> Bool)?
+    var endFocusNavigation: (() -> Void)?
+    private var awaitingMouseUp = false
+    private var awaitingCommandUp = false
     var shouldIgnoreMouseEvent: ((CGPoint) -> Bool)?
 
     private let stateLock = NSLock()
@@ -135,7 +141,9 @@ final class GlobalHotkeyMonitor {
         let leftMouseDownMask = CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
         let rightMouseDownMask = CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
         let otherMouseDownMask = CGEventMask(1 << CGEventType.otherMouseDown.rawValue)
-        let mask = keyDownMask | keyUpMask | leftMouseDownMask | rightMouseDownMask | otherMouseDownMask
+        let navigationMask = CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+            | CGEventMask(1 << CGEventType.flagsChanged.rawValue)
+        let mask = keyDownMask | keyUpMask | leftMouseDownMask | rightMouseDownMask | otherMouseDownMask | navigationMask
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
@@ -226,9 +234,17 @@ final class GlobalHotkeyMonitor {
     }
 
     /// keyDown：满足 ⌥Z 时触发回调并吞事件；keyUp：仅吞事件，避免 ⌥+Z 的 up 抵达前台 App。
-    fileprivate func handleEvent(type: CGEventType, event: CGEvent) -> Bool {
+    func handleEvent(type: CGEventType, event: CGEvent) -> Bool {
         guard !isOwnInjectedEvent(event) else { return false }
 
+        if type == .leftMouseUp && awaitingMouseUp {
+            awaitingMouseUp = false
+            if !awaitingCommandUp { endFocusNavigation?() }
+        }
+        if type == .flagsChanged && awaitingCommandUp && !event.flags.contains(.maskCommand) {
+            awaitingCommandUp = false
+            if !awaitingMouseUp { endFocusNavigation?() }
+        }
         if (type == .keyDown || type == .keyUp) && matchesHotkey(event) {
             if type == .keyDown {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -247,11 +263,24 @@ final class GlobalHotkeyMonitor {
                 || shouldIgnoreMouseEvent?(event.location) == true {
                 return false
             }
-            onUserInput?()
+            if type == .leftMouseDown && beginFocusNavigation?() == true {
+                awaitingMouseUp = true
+            } else {
+                onUserInput?()
+            }
             return false
         }
         if type == .keyDown {
             if statusMenu.isMenuInput(mouse: nil, targetPID: event.getIntegerValueField(.eventTargetUnixProcessID)) {
+                return false
+            }
+            // Cmd-Tab and Cmd-` (including reverse cycling). The switcher can
+            // stay open past the final, so wait for Command release.
+            let key = event.getIntegerValueField(.keyboardEventKeycode)
+            if (key == 48 || key == 50), event.flags.contains(.maskCommand),
+               event.flags.intersection([.maskControl, .maskAlternate]).isEmpty,
+               beginFocusNavigation?() == true {
+                awaitingCommandUp = true
                 return false
             }
             // Invalidate injection tokens immediately, before the key reaches the target app.
@@ -287,6 +316,7 @@ final class GlobalHotkeyMonitor {
 
         if type == .keyDown || type == .keyUp
             || type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+            || type == .leftMouseUp || type == .flagsChanged
         {
             if monitor.handleEvent(type: type, event: event) {
                 return nil // 吞掉 ⌥Z，防止文本框出现 Ω

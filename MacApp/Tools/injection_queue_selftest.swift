@@ -30,6 +30,8 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
     var focusedIsSecure: Bool = false
     var focusedSupportsAtomicAX: Bool = true
     var focusedAvailable: Bool = true
+    var focusedRole: String?
+    var postedPID: pid_t?
 
     // Simulated editor buffer (UTF-16 offsets matching macOS AX semantics).
     var buffer: String = ""
@@ -88,7 +90,8 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
             bundleIdentifier: focusedBundleID,
             element: elem,
             windowTitle: focusedWindowTitle,
-            supportsVerifiedAX: focusedSupportsAtomicAX && !focusedIsSecure
+            supportsVerifiedAX: focusedSupportsAtomicAX && !focusedIsSecure,
+            role: focusedRole
         )
         return FocusedTargetSnapshot(
             token: token,
@@ -171,7 +174,7 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
         return shouldContinue()
     }
 
-    func postUnicodeText(_ text: String, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
+    func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
         guard !text.isEmpty else { return shouldContinue() }
         guard shouldContinue() else { return false }
         if let betweenChunks {
@@ -184,6 +187,7 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
         }
         lock.lock()
         defer { lock.unlock() }
+        postedPID = targetPID
         cgEventTypeCount += 1
         cgTypedStrings.append(text)
         let ns = buffer as NSString
@@ -198,6 +202,12 @@ private final class FakeTextInjectionBackend: TextInjectionBackend {
 @main
 struct InjectionQueueSelfTest {
     static func main() {
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".log")
+        AppLogger.configureForTesting(logFile: log)
+        defer {
+            AppLogger.configureForTesting(logFile: nil)
+            try? FileManager.default.removeItem(at: log)
+        }
         testBackgroundInjectionOrdering()
         testSendRejectsLateResultsAndKeepsNextUtterance()
         testTimestampRejectsFinalBeforeAnyPartial()
@@ -224,6 +234,8 @@ struct InjectionQueueSelfTest {
         testProtectedAXUnsupportedDowngradesPartialToHUDAndCommitsFinalOnce()
         testMuseFinalOnlyForThirtyUtterances()
         testMuseGuardrailsAndLateEvents()
+        testTranslatedFocusNavigation()
+        testTranslatedWriteBoundaries()
         testDelayedAXReadbackDoesNotRepeatWrite()
         testPersistentReadbackFailureAdaptsAndPreservesCause()
         testReadbackStopsOnFocusSecurityOrCancellation()
@@ -235,7 +247,15 @@ struct InjectionQueueSelfTest {
         testProtectedFilteredDeletesOnlyVerifiedOwnDraft()
         testProtectedEmojiAndUTF16OffsetsVerifiedAtomicAX()
         testUnconfirmedTextRecoveryStoreLifecycle()
-        print("PASS: injection queue, adaptive delivery, Muse, delayed readback, focus/security, menu stop, UTF-16 and recovery self-test (37 cases)")
+        AppLogger.flush()
+        let lines = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        check(lines.contains("change=app from=com.apple.Notes to=test.Web") &&
+              lines.contains("app=test.Web route=cg result=posted") &&
+              lines.contains("route=ax result=verified") && lines.contains("result=post_write_caret_mismatch"),
+              "missing injection diagnostics")
+        check(!lines.contains("源文本") && !lines.contains("Untitled Note") && !lines.contains("abc💡"),
+              "diagnostics leaked preview, window title or editor content")
+        print("PASS: injection queue, adaptive delivery, Muse, delayed readback, focus/security, menu stop, UTF-16 and recovery self-test (39 cases)")
     }
 
     private static func utterance(_ id: Int, at startedAt: TimeInterval = 10,
@@ -949,10 +969,114 @@ struct InjectionQueueSelfTest {
         }
     }
 
+    private static func testTranslatedFocusNavigation() {
+        let (backend, _, state, store) = protectedFixture()
+        let monitor = GlobalHotkeyMonitor()
+        monitor.beginFocusNavigation = state.beginFocusNavigation
+        monitor.endFocusNavigation = state.endFocusNavigation
+        monitor.onUserInput = { _ = state.onUserInputInterrupted(at: 100) }
+        func event(_ type: CGEventType, key: Int64 = 0, flags: CGEventFlags = []) {
+            let e = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true)!
+            e.flags = flags
+            check(!monitor.handleEvent(type: type, event: e), "navigation was swallowed")
+        }
+        check(!state.beginFocusNavigation(), "ordinary dictation lost click cancellation")
+        state.setTranslationMode(true)
+        state.onFinal("Prior.", utterance: utterance(1, session: "session-p"), translating: true)
+        let u = utterance(2, session: "session-p")
+        state.noteObservedUtterance(u, preview: "源文本", translating: true)
+        _ = state.pendingLen
+        check(backend.buffer == "Prior.", "translation preview typed text")
+        event(.keyDown, key: 48, flags: .maskCommand)
+        backend.focusedPID = 200
+        backend.focusedBundleID = "test.Web"
+        backend.focusedElementID = "field-1"
+        // Even a web control advertising writable AX must use one targeted event.
+        backend.focusedRole = "AXWebArea"
+        event(.flagsChanged)
+        state.noteObservedUtterance(u, preview: "源文本二", translating: true)
+        _ = state.pendingLen
+        event(.leftMouseDown)
+        backend.focusedElementID = "field-2"
+        backend.resetBuffer("abc💡def")
+        backend.setSelection(location: 5, length: 0)
+        // Final during mouse down must wait for release, not use the old caret.
+        state.onFinal("Once", utterance: u, translating: true)
+        event(.leftMouseUp)
+        state.onFinal("Once", utterance: u, translating: true)
+        _ = state.pendingLen
+        check(backend.buffer == "abc💡Oncedef" && backend.cgTypedStrings == ["Once"] && backend.postedPID == 200,
+              "translated final missed caret, carried space or duplicated")
+        check(backend.axWriteCount == 1 && !store.hasRecoverableText, "unexpected replay or recovery")
+        event(.leftMouseDown)
+        event(.leftMouseUp)
+        backend.setSelection(location: 0, length: 0)
+        state.onFinal("Start", utterance: utterance(3, session: "session-p"), translating: true)
+        _ = state.pendingLen
+        check(backend.buffer == "Startabc💡Oncedef", "final-only insertion carried stale spacing")
+        event(.keyDown, key: 36)
+        state.onFinal("Stale", utterance: utterance(4, session: "session-p"), translating: true)
+        _ = state.pendingLen
+        check(backend.cgEventTypeCount == 2, "manual Enter failed to cancel")
+    }
+
+    private static func testTranslatedWriteBoundaries() {
+        for variant in ["secure", "secureOrigin", "selected", "draft", "unverified", "chunks", "field", "cancel", "moveDuringRead", "held"] {
+            let (backend, _, state, store) = protectedFixture()
+            state.setTranslationMode(true)
+            let u = utterance(1, session: "session-p")
+            backend.focusedIsSecure = variant == "secureOrigin"
+            if variant == "draft" {
+                state.onPartial("中文草稿", utterance: u)
+            } else {
+                state.noteObservedUtterance(u, preview: "中文", translating: true)
+            }
+            _ = state.pendingLen
+            if variant == "draft" { check(!state.beginFocusNavigation(), "written draft was movable") }
+            if variant != "field" { backend.focusedPID += 1 }
+            backend.focusedElementID = "new"
+            backend.focusedIsSecure = variant == "secure"
+            backend.resetBuffer("ab")
+            backend.setSelection(location: 1, length: variant == "selected" ? 1 : 0)
+            if variant == "unverified" { backend.staleSelectedRangeAfterWrite = true }
+            if variant == "chunks" {
+                backend.focusedSupportsAtomicAX = false
+                backend.betweenChunks = { [weak backend] in backend?.focusedPID += 1 }
+            }
+            if variant == "moveDuringRead" {
+                backend.afterFirstReadback = {
+                    _ = state.beginFocusNavigation()
+                    state.endFocusNavigation()
+                }
+            }
+            if variant == "cancel" || variant == "held" { _ = state.beginFocusNavigation() }
+            let output = "1234567890123456end"
+            state.onFinal(output, utterance: u, translating: true)
+            if variant == "cancel" { _ = state.onUserInputInterrupted(at: 11) }
+            state.onFinal(output, utterance: u, translating: true)
+            _ = state.pendingLen
+            switch variant {
+            case "field", "unverified", "moveDuringRead":
+                check(backend.buffer == "a" + output + "b" && backend.axWriteCount == 1,
+                      "AX translated final did not write exactly once")
+                check(store.hasRecoverableText == (variant != "field"), "wrong AX recovery")
+            case "chunks":
+                check(backend.buffer == "ab1234567890123456", "multi-chunk insert continued or replayed")
+            default:
+                check(backend.buffer == "ab", "unsafe translation write for \(variant)")
+                if variant == "held" { check(store.hasRecoverableText, "missing recovery for stalled navigation") }
+                if variant.hasPrefix("secure") || variant == "cancel" {
+                    check(!store.hasRecoverableText, "private or cancelled sentence retained")
+                }
+            }
+            check(backend.cgEventTypeCount == 0 && backend.cgEventBackspaceCount == 0, "blind fallback")
+        }
+    }
+
     private static func testDelayedAXReadbackDoesNotRepeatWrite() {
         let (backend, _, state, store) = protectedFixture()
         backend.transientMissingReads = 1
-        backend.transientStaleReads = 1
+        backend.transientStaleReads = 2
         let u = utterance(1, session: "session-p")
         state.onPartial("你好", utterance: u)
         _ = state.pendingLen

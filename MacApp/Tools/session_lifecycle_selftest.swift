@@ -53,6 +53,13 @@ private func failure(_ message: String = "socket failed") -> Result<Void, Error>
 @main
 struct SessionLifecycleSelfTest {
     static func main() {
+        // Synthetic session IDs must not appear in the user's diagnostics.
+        let log = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".log")
+        AppLogger.configureForTesting(logFile: log)
+        defer {
+            AppLogger.configureForTesting(logFile: nil)
+            try? FileManager.default.removeItem(at: log)
+        }
         testQuickStopStart(socketReplyFirst: true)
         testQuickStopStart(socketReplyFirst: false)
         testRestartWaitsForRealInjectionBarrier()

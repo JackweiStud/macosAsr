@@ -549,7 +549,8 @@ final class LiveDictationController {
                     daemonEmittedAt: event.emittedAt
                 )
                 if stageInHUD {
-                    stateMachine.noteObservedUtterance(utterance, preview: text)
+                    stateMachine.noteObservedUtterance(utterance, preview: text,
+                        translating: localCrossLanguage && (event.translationActive ?? true))
                 } else {
                     // Do NOT clear HUD draft preview here: non-AX targets (e.g., Electron/WebView)
                     // stage partials inside the HUD from `stateMachine.onPartial`; clearing here on
@@ -584,7 +585,8 @@ final class LiveDictationController {
                     translationActive: isTranslate,
                     daemonEmittedAt: event.emittedAt
                 )
-                stateMachine.onFinal(text, utterance: utterance, speechEndedAt: event.speechEndedAt)
+                stateMachine.onFinal(text, utterance: utterance, speechEndedAt: event.speechEndedAt,
+                                     translating: isTranslate && ConfigManager.shared.isCrossLanguageOutput)
             } else {
                 clearDraftPreview()
             }

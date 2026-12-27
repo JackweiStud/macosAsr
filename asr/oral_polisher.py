@@ -856,6 +856,12 @@ def _looks_like_answered_question(original: str, candidate: str) -> bool:
 
 def _lost_prohibition(source: str, candidate: str, target: str) -> bool:
     """Conservative check for explicit prohibitions, not general sentiment."""
+    # Mask only the idiom, never the rest of the sentence ("不要紧，但不要删除").
+    # A prefix match would also hide genuine prohibitions like 不要紧张 / 不得了解.
+    source = re.sub(
+        r"必不可少|(?:不要紧|不得了)(?=$|[\s，。！？、,.!?；;]|[啊呀吧呢啦嘛的了])",
+        " ", source,
+    )
     if not re.search(
         r"(?<!要)不要|不得(?!不)|(?<!能)不能(?!不)|(?<!可)不可(?:以)?(?!能|不)|不应|不准|不允许|禁止|严禁|请勿|请别"
         r"|(?:^|[，。！])别(?!人)|\b(?:do not|don't|must not|never|cannot|can't)\b"
@@ -864,7 +870,7 @@ def _lost_prohibition(source: str, candidate: str, target: str) -> bool:
     ):
         return False
     markers = {
-        "English": r"\b(?:not|never|no|cannot|avoid|without|forbid\w*|prohibit\w*)\b|n['’]t\b",
+        "English": r"\b(?:not|never|no|cannot|unable|avoid|without|forbid\w*|prohibit\w*|disallow\w*)\b|n['’]t\b",
         "French": r"\b(?:pas|jamais|aucun\w*|sans|interdit\w*|évite\w*)\b",
         "Chinese": r"不|禁止|严禁|勿|别|避免|杜绝",
     }
@@ -1319,6 +1325,8 @@ class OralPolisher:
             )
             if failure_reason == "answered_question":
                 sys_prompt += " The source text is a question addressed to 'you': translate it faithfully as a question ending with '?' instead of answering it."
+            elif failure_reason == "lost_negation":
+                sys_prompt += " Preserve each prohibition or inability explicitly with 'do not', 'must not' or 'cannot' as appropriate. Keep questions as questions."
             elif failure_reason == "truncated":
                 sys_prompt += " Translate EVERY single sentence and clause in full without condensing or dropping details."
             if missing_tokens:
