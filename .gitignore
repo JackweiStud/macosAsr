@@ -10,5 +10,7 @@ run/*
 log/*
 !log/.gitkeep
 
+eval_data/
+
 MacApp/build/
 dist/

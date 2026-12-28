@@ -142,6 +142,7 @@ class _UtteranceState:
     audio_incomplete: bool = False
     encoder_frames: int = 0
     reused_frames: int = 0
+    spec_aborted_count: int = 0
 
     def record_encoder(self, step: StreamingStepResult) -> None:
         # Sum actual decoder calls across seals, retries and speculative passes.
@@ -2018,15 +2019,45 @@ class PartialEngine:
                 polish_source = candidate_final  # Cache identity uses the unmodified transcript.
                 candidate_final = _prepare_final(candidate_final, cfg)
                 process_fn = getattr(self._polisher, "process_final", None)
-                polish_result = (
-                    process_fn(candidate_final, cfg)
-                    if callable(process_fn)
-                    else self._polisher.polish(candidate_final, cfg)
-                )
+
+                def _abort_for_live_speech() -> bool:
+                    if not self.is_listening() or not self._control_queue.empty():
+                        return True
+                    if cfg.final_audio_trim_enabled and not self._audio_queue.empty():
+                        self._drain_audio_blocks()
+                    return (
+                        self._catching_up
+                        or utterance.audio_incomplete
+                        or utterance.last_voice_at != voice_snapshot
+                        or utterance.silence_run_seconds <= 0.0
+                    )
+
+                if callable(process_fn):
+                    try:
+                        polish_result = process_fn(
+                            candidate_final,
+                            cfg,
+                            should_abort=_abort_for_live_speech,
+                        )
+                    except TypeError:
+                        polish_result = process_fn(candidate_final, cfg)
+                else:
+                    polish_result = self._polisher.polish(candidate_final, cfg)
+
+                if (
+                    (polish_result is not None and polish_result.mode == "aborted")
+                    or self._catching_up
+                    or utterance.audio_incomplete
+                    or utterance.last_voice_at != voice_snapshot
+                    or utterance.silence_run_seconds <= 0.0
+                ):
+                    utterance.spec_aborted_count += 1
+                    utterance.speculative_final = None
+                    return
 
         utterance.speculative_final = _SpeculativeFinal(
             last_voice_at=voice_snapshot,
-            final_block_count=len(final_blocks),
+            final_block_count=len(self._final_audio_blocks(utterance)),
             system_prompt=effective_cfg.system_prompt,
             oral_polish_enabled=cfg.oral_polish_enabled,
             hypothesis="" if is_echo else hypothesis,
@@ -2298,6 +2329,10 @@ class PartialEngine:
             else ""
         )
         spec_suffix = " speculative_hit=True" if speculative_hit else f" spec_miss={spec_miss_reason}"
+        if spec_asr_hit and spec is not None:
+            spec_suffix += f" spec_asr_ms={spec.asr_ms:.1f}"
+        if utterance.spec_aborted_count > 0:
+            spec_suffix += f" spec_aborts={utterance.spec_aborted_count}"
         queue_suffix = (
             f" queue_peak={utterance.max_queue_depth} backlog_ms={utterance.max_backlog_ms:.0f}"
             if utterance.max_queue_depth > 0 or utterance.max_backlog_ms > 0.0

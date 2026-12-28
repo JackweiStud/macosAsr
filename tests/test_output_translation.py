@@ -792,5 +792,338 @@ class SwiftOutputLanguageGuardrails(unittest.TestCase):
         self.assertIn("bulkBackspaceDelayMicros", injector)
 
 
+class FirstPrinciplesFidelityAndLatencyTests(unittest.TestCase):
+    def test_object_list_does_not_cover_a_second_prohibition(self) -> None:
+        src = "Don't delete backups or logs, and don't restart the service."
+        for text in ("不要删除备份或日志，然后重启服务。", "不要删除备份或日志。请重启服务。"):
+            for retry in (False, True):
+                self.assertEqual(validate_translated_output(
+                    src, text, "Chinese", source_language="English", allow_concise=retry,
+                ), (False, "lost_negation"))
+        for text in ("不要删除备份或日志，也不要重启服务。", "不要删除备份或日志或重启服务。"):
+            self.assertEqual(validate_translated_output(
+                src, text, "Chinese", source_language="English",
+            ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "先保存设置，不要删除备份或日志，也不要重启服务。",
+            "Save the settings first. Don't delete backups or logs. Then restart the service.",
+            "English",
+        ), (False, "lost_negation"))
+        # Chinese internal "和" converted to English "or" must STILL not cover a dropped second prohibition.
+        self.assertEqual(validate_translated_output(
+            "先保存设置，不要删除备份和日志，也不要重启服务。",
+            "Save the settings first. Don't delete backups or logs. Then restart the service.",
+            "English",
+        ), (False, "lost_negation"))
+        # But when English preserves internal "and" alongside shared-scope "or", accounting stays symmetric.
+        self.assertEqual(validate_translated_output(
+            "不要重构焦点切换和状态机，也不要盲目调阈值。",
+            "Avoid refactoring focus switching and the state machine or blindly tuning thresholds.",
+            "English",
+        ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "不要加关键词补丁，也不要改断句和超时阈值。",
+            "Do not add keyword patches or change the endpointing and timeout thresholds.",
+            "English",
+        ), (True, "ok"))
+        # Inter-prohibition bridge words ("and also") without a comma must not be charged as internal joins.
+        self.assertEqual(validate_translated_output(
+            "Do not delete backups and also do not restart the service.",
+            "不要删除备份或重启服务。",
+            "Chinese",
+            source_language="English",
+        ), (True, "ok"))
+        # Hallucinated "and" in English must never compensate for a dropped second prohibition.
+        self.assertEqual(validate_translated_output(
+            "Don't delete backups, and don't restart the service.",
+            "Don't delete backups and logs, then restart the service.",
+            "English",
+            source_language="English",
+        ), (False, "lost_negation"))
+
+    def test_spoken_range_endpoints_must_survive_translation(self) -> None:
+        src = "等十到二十秒，再打开端口 8080。"
+        for duration in ("10 to 20 seconds", "ten to twenty seconds", "10–20 seconds", "10 seconds to 20 seconds", "10s to 20s"):
+            self.assertEqual(validate_translated_output(
+                src, f"Wait {duration}, then open port 8080.", "English",
+            ), (True, "ok"))
+        for duration in ("10 seconds", "twenty seconds", "20 to 10 seconds", "10 to 20 minutes"):
+            self.assertEqual(validate_translated_output(
+                src, f"Wait {duration}, then open port 8080.", "English",
+            ), (False, "lost_protected_token"))
+        self.assertEqual(validate_translated_output(
+            "请等待十到二十秒。", "Please wait 10 seconds.", "English",
+        ), (False, "lost_protected_token"))
+        # Natural idiomatic English ranges, percent ranges, and Chinese shared-magnitude ranges must pass,
+        # while dropping an endpoint or dropping the percent sign still fails.
+        self.assertEqual(validate_translated_output(
+            "把阈值调高百分之十到二十。",
+            "Raise the threshold by 10% to 20%.",
+            "English",
+        ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "把阈值调高百分之十到二十。",
+            "Raise the threshold by 10%.",
+            "English",
+        ), (False, "lost_protected_token"))
+        self.assertEqual(validate_translated_output(
+            "把阈值调高百分之十到二十。",
+            "Raise the threshold by 10 to 20.",
+            "English",
+        ), (False, "lost_protected_token"))
+        self.assertEqual(validate_translated_output(
+            "日活大概在十到二十万左右。",
+            "Daily active users are around 100,000 to 200,000.",
+            "English",
+        ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "这件事我们一到两天就能做完。",
+            "We can finish this in one or two days.",
+            "English",
+        ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "我们刚才重试了一到两次。",
+            "We just retried once or twice.",
+            "English",
+        ), (True, "ok"))
+        self.assertEqual(validate_translated_output(
+            "从十二点到两点，这个时间段需要等十到二十秒。",
+            "From 12 o'clock to 2 o'clock, this time frame needs to wait ten to twenty seconds.",
+            "English",
+        ), (True, "ok"))
+
+    def test_entity_presence_plural_acronyms_and_mixed_cjk_numerals(self) -> None:
+        # Repeated hotword / term merged via pronoun coreference ("it") must pass.
+        self.assertEqual(
+            validate_translated_output(
+                "我先在 Codex 里跑了一遍 API，切回 Codex 之后也没丢数据。",
+                "I tested the API in Codex first, and switching back to it did not lose any data.",
+                "English",
+                extra_protected_terms=frozenset({"codex"}),
+            ),
+            (True, "ok"),
+        )
+        # Regular acronym plurals (APIs, HUDs, PRs) and hyphenated compounds (API-based) must pass.
+        self.assertEqual(
+            validate_translated_output(
+                "我们检查了所有的 API、PR 和 HUD 状态，这些 API 响应很稳。",
+                "We checked all APIs, PRs, and HUDs; the API-based responses are stable.",
+                "English",
+            ),
+            (True, "ok"),
+        )
+        # 2-letter uppercase acronym PR must NOT falsely match ordinary lowercase English words ("is", "as").
+        self.assertEqual(
+            validate_translated_output(
+                "请帮我看一下这个 PR。",
+                "Please help me check as it is ready.",
+                "English",
+            ),
+            (False, "lost_protected_token"),
+        )
+        # Spoken Chinese numeral ("一点五秒") alongside normalized Arabic unit ("650 ms") must pass,
+        # while hallucinated/altered numbers or corrupted units must still reject.
+        mixed_src = "把断句静音阈值从一点五秒调整到 650 ms。"
+        self.assertEqual(
+            validate_translated_output(
+                mixed_src,
+                "Adjust the silence threshold from 1.5 seconds to 650 milliseconds.",
+                "English",
+            ),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_translated_output(
+                mixed_src,
+                "Adjust the silence threshold from 2.5 seconds to 650 milliseconds.",
+                "English",
+            ),
+            (False, "lost_protected_token"),
+        )
+        self.assertEqual(
+            validate_translated_output(
+                mixed_src,
+                "Adjust the silence threshold from 1.5 seconds to 650 seconds.",
+                "English",
+            ),
+            (False, "lost_protected_token"),
+        )
+
+    def test_de_morgan_shared_scope_negation_and_double_negative_affirmative(self) -> None:
+        # Affirmative opening clause followed by 3 serial prohibitions under "avoid" or "do not".
+        src_c1 = "我们先用已有日志建立可复现基线，暂时不要重构焦点切换模块，也不要增加关键词补丁，更不要盲目调阈值。"
+        for valid_en in [
+            "We'll first build a reproducible baseline from existing logs, and temporarily avoid reworking the focus module, adding keyword patches, or blindly tuning thresholds.",
+            "Let's build a reproducible baseline from existing logs first, and do not refactor the focus module, add keyword patches, or blindly tune thresholds.",
+        ]:
+            self.assertEqual(validate_translated_output(src_c1, valid_en, "English"), (True, "ok"))
+
+        # Temporal framing + "cannot ... nor/or ...".
+        src_c2 = "我们在优化延迟的时候，既不能放宽安全守卫，也不能破坏同语种听写功能。"
+        self.assertEqual(
+            validate_translated_output(
+                src_c2,
+                "While optimizing latency, we cannot relax safety guards nor break same-language dictation.",
+                "English",
+            ),
+            (True, "ok"),
+        )
+
+        # Double-negative affirmative ("并不是不能...") + 1 genuine prohibition.
+        src_c3 = "并不是不能优化翻译延迟，而是不要为了速度牺牲准确性。"
+        self.assertEqual(
+            validate_translated_output(
+                src_c3,
+                "Translation latency can certainly be optimized, just don't sacrifice accuracy for speed.",
+                "English",
+            ),
+            (True, "ok"),
+        )
+
+        # English multi-prohibition -> Chinese shared-scope "不要 A 或/和 B" passes,
+        # while flipping the first prohibition to affirmative must still fail!
+        en_src = "Do not delete the backup files, and do not modify the production config."
+        self.assertEqual(
+            validate_translated_output(
+                en_src,
+                "请不要删除备份文件或修改生产配置。",
+                "Chinese",
+                source_language="English",
+            ),
+            (True, "ok"),
+        )
+        self.assertEqual(
+            validate_translated_output(
+                en_src,
+                "先删除备份文件，但不要修改生产配置。",
+                "Chinese",
+                source_language="English",
+            ),
+            (False, "lost_negation"),
+        )
+
+    def test_multi_sentence_bijection_catches_dropped_sentence_and_localizes_retry(self) -> None:
+        three_sents = (
+            "我今天先把数据库连接池的参数调大了一倍。"
+            "压测的时候发现内存占用完全没有异常增长。"
+            "明天上午我们就可以准备灰度发布了。"
+        )
+        # Dropping the middle sentence must be caught even though length ratio > 1.7x and EOS=True!
+        dropped_mid = (
+            "I doubled the database connection pool parameters today. "
+            "Tomorrow morning we can prepare for the canary release."
+        )
+        self.assertEqual(validate_translated_output(three_sents, dropped_mid, "English"), (False, "truncated"))
+
+        # Dropping an interrogative sentence in a 2-sentence utterance must also be caught.
+        q_plus_decl = "你今天看后台的报错日志了吗？我已经把测试环境的服务先重启了一遍。"
+        self.assertEqual(
+            validate_translated_output(
+                q_plus_decl,
+                "I already restarted the test environment service once today.",
+                "English",
+            ),
+            (False, "truncated"),
+        )
+
+        # Localized retry: when 2 of 3 sentences pass and only sentence 2 leaks CJK, ONLY sentence 2 is retried!
+        pass1_with_local_leak = (
+            "I doubled the database connection pool parameters today. "
+            "During load testing we saw zero abnormal 内存 growth. "
+            "Tomorrow morning we can prepare for the canary release."
+        )
+        polisher = OralPolisher(loader=lambda _: (object(), object()))
+        cfg = AsrConfig(language="Chinese", output_language="English")
+        with (
+            patch.object(polisher, "_generate_translation", return_value=pass1_with_local_leak) as gen1,
+            patch.object(
+                polisher,
+                "_generate_translation_repair",
+                return_value="During load testing we saw zero abnormal memory growth.",
+            ) as rep,
+        ):
+            res = polisher.process_final(three_sents, cfg)
+        self.assertEqual(gen1.call_count, 1)
+        self.assertEqual(rep.call_count, 1)
+        self.assertEqual(rep.call_args.args[0], "压测的时候发现内存占用完全没有异常增长。")
+        self.assertEqual(res.reason, "ok_retry")
+        self.assertNotIn("内存", res.text)
+        self.assertIn("connection pool", res.text)
+        self.assertIn("canary release", res.text)
+        self.assertIn("tr_ms=", res.translation_checks[0].log_fields("tr_"))
+        self.assertIn("tr_retry_ms=", res.translation_checks[1].log_fields("tr_retry_"))
+
+    def test_interruptible_speculative_prefetch_yields_to_resumed_live_speech(self) -> None:
+        cfg = AsrConfig(
+            sample_rate=100,
+            input_block_seconds=0.1,
+            language="Chinese",
+            output_language="English",
+            vad_min_utterance_seconds=0.2,
+            vad_end_silence_seconds=1.0,
+            final_trailing_silence_keep_seconds=0.30,
+            speculative_final_prefetch_enabled=True,
+            speculative_prefetch_silence_seconds=0.32,
+            vad_rms_threshold=0.05,
+        )
+
+        class _NoopCallback:
+            def on_partial(self, uid, text, ts): pass
+            def on_final(self, uid, text, ts): pass
+            def on_filtered(self, uid, text, reason, ts): pass
+            def on_warning(self, m, c=""): pass
+            def on_error(self, m): raise AssertionError(m)
+
+        engine = PartialEngine(cfg, _NoopCallback())
+        engine._model = object()
+        engine._calibrated = True
+        engine._active_threshold = 0.05
+        engine.set_listening(True)
+
+        aborted_flag = []
+
+        class _InterruptiblePolisher:
+            def process_final(self, text: str, c: AsrConfig, *, should_abort=None) -> PolishResult:
+                # Simulate new voiced frame arriving in _audio_queue mid-translation!
+                engine._audio_queue.put(AudioBlock(samples=np.ones(10, dtype=np.float32) * 0.5, captured_at=1.2))
+                if callable(should_abort) and should_abort():
+                    aborted_flag.append(True)
+                    return PolishResult("", "aborted", "speculative_aborted", 25.0)
+                return PolishResult("Translated text.", "translate_English", "ok", 400.0)
+
+            def unload(self) -> None:
+                pass
+
+        class _StubSession:
+            def decode(self, _blocks, _cfg, *, is_final=False, mutate_session=True):
+                return StreamingStepResult("这是一段还在继续说的句子。", 0, 8, 0, 1, 30.0)
+
+            def reset(self) -> None:
+                pass
+
+        engine._polisher = _InterruptiblePolisher()  # type: ignore[assignment]
+        blocks = [AudioBlock(samples=np.ones(10, dtype=np.float32) * 0.5, captured_at=i * 0.1) for i in range(6)]
+        utterance = _UtteranceState(
+            utterance_id=1,
+            blocks=blocks,
+            started_at=0.0,
+            last_voice_at=0.5,
+            speech_started_at=0.0,
+            silence_run_seconds=0.40,
+            audio_seconds=0.6,
+            streaming_session=_StubSession(),  # type: ignore[arg-type]
+        )
+        engine._utterance = utterance
+
+        with patch.object(engine, "_use_native_streaming", return_value=True):
+            engine._process_active_utterance(1.0)
+
+        self.assertEqual(aborted_flag, [True])
+        self.assertIsNone(utterance.speculative_final)
+        self.assertEqual(utterance.spec_aborted_count, 1)
+        self.assertAlmostEqual(utterance.last_voice_at, 1.2)
+        self.assertEqual(utterance.silence_run_seconds, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

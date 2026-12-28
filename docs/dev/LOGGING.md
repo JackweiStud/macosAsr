@@ -46,8 +46,8 @@
 |---|---|
 | `tr_src`、`tr_cand`、`tr_ratio` | 送给翻译模型的清洗后原文有效长度、候选译文有效长度、两者长度比（两侧均剔除空白和常见标点）。原始识别长度另见 `raw_len`。 |
 | `tr_floor`、`tr_soft` | 长中文的硬下限按有效长度的 60% 计算，软重试门槛按汉字数 × 0.95 加其他字符数 × 0.65 计算。两者均向上取整。例如 37 个汉字对应 23 和 36 个有效字符。短句和拉丁语源沿用原规则。 |
-| `tr_tier`、`tr_eos` | `normal` / `short` 表示首译直接达标；`soft_short` 表示长度落在 `[tr_floor, tr_soft)`，其余检查通过时触发一次软重试；`concise_ok` 表示重试后完整收尾放行；`no_eos`（附 `tr_eos=0`）表示未确认正常结束，包括达到生成上限、流式结束原因缺失或未知。缓存解码需命中 EOS，MLX 流式解码需返回 `stop`。`unfinished` 表示悬空尾词、残缺标点或新增的未闭合括号、引号，`below_floor` 表示低于 `0.60x` 极端坍缩底线。 |
-| `tr_result` | 候选最终判定，包含 `ok`、`truncated`、`lost_protected_token`、`lost_negation`、`answered_question`、`untranslated_cjk` 等。 |
+| `tr_tier`、`tr_eos` | `normal` / `short` 表示首译直接达标；`soft_short` 表示长度落在 `[tr_floor, tr_soft)`，其余检查通过时触发一次软重试；`concise_ok` 表示重试后完整收尾放行；`sentence_dropped` 表示多句输入检测到漏句或丢失问句，触发按句对齐修复；`no_eos`（附 `tr_eos=0`）表示未确认正常结束，包括达到生成上限、流式结束原因缺失或未知。缓存解码需命中 EOS，MLX 流式解码需返回 `stop`。`unfinished` 表示悬空尾词、残缺标点或新增的未闭合括号、引号，`below_floor` 表示低于 `0.60x` 极端坍缩底线。 |
+| `tr_result`、`tr_ms` | 候选最终判定（包含 `ok`、`truncated`、`lost_protected_token`、`lost_negation`、`answered_question`、`untranslated_cjk` 等）及该轮解码耗时（毫秒，`tr_ms` 为首译，`tr_retry_ms` 为重试）。预取命中时 `final_metrics` 同步附带 `spec_asr_ms`（预取阶段尾音定稿 ASR 耗时）与 `spec_aborts`（换气续说触发预取让行次数）。 |
 
 跨语种翻译保留目标文字、数字与术语、禁止指令和防抢答检查。多项明确禁令按否定分句核对，支持英文 `Do not … or …` 等共用否定的结构。只有首译仅因 `soft_short` 触发重试且重试未通过时，才可回用首译（`ok_concise`）。重试成功（`ok_retry`）只发送重试结果。一次定稿最多发送一份译文。
 
