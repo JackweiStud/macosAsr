@@ -21,10 +21,19 @@ _BIE_NEGATION = (
 _MEI_NEGATION = r"(?<![淹沉出埋吞隐覆泯湮漂寂])没(?![收落])"
 _NEGATION = re.compile(rf"不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION}|勿|严禁")
 _MID_FILLER = re.compile(r"([，、,\s]+)(?:嗯+|啊+|呃+|额+|诶+|哦+|那个)(?=[，、,\s]+)")
-_POST_NEG_VOCAL_FILLER = re.compile(r"(?<=[不要得能准许止有没不别勿禁])[，、,\s]*(?:嗯+|呃+|诶+)[，、,\s]*")
-_NEG_STUTTER = re.compile(rf"(不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION})[，、,\s]+(?=\1)")
+_NEG_STUTTER = re.compile(rf"(不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION})[，、,\s]*(?=\1)")
+# Aborted clause-opening restarts containing a negation with ZERO intervening content words
+# (e.g. "如果没如果没没没有如果没有报错", "我不我不要", "这个不这个不能改").
+_NEG_PHRASE_RESTART_BU = re.compile(r"([\u4e00-\u9fff]{1,4})(?:不要|不得|不能|不准|不允许|不)[，、,\s]*(?=\1不)")
+_NEG_PHRASE_RESTART_MEI = re.compile(
+    rf"([\u4e00-\u9fff]{{1,4}})(?:没有|{_MEI_NEGATION})[，、,\s]*(?=\1(?:没有|{_MEI_NEGATION}))"
+)
+_NEG_PHRASE_RESTART_SAME = re.compile(
+    rf"([\u4e00-\u9fff]{{1,4}}(?:不要|不得|不能|不准|不允许|禁止|{_BIE_NEGATION}|勿|严禁))[，、,\s]*(?=\1)"
+)
 _NON_CONTENT = re.compile(r"[\s，。！？；：、,.!?;:'\"“”‘’（）()【】\[\]《》`]+")
 _CLAUSE_SEP = re.compile(r"[，,、。！？]")
+_NEG_CLAUSE_END = re.compile(r"[，,。！？；;!?]")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.+#-]*")
 # Treat '-' as a sign only when not immediately preceded by a digit (so "10-20" yields ["10", "20"]
 # while "-20 dB" yields ["-20"]).
@@ -46,19 +55,68 @@ def literals(text: str) -> list[str]:
     return [text[start:end] for start, end in literal_spans(text)]
 
 
+def _is_ordered_subsequence(needle: str, haystack: str) -> bool:
+    pos = 0
+    for ch in needle:
+        idx = haystack.find(ch, pos)
+        if idx == -1:
+            return False
+        pos = idx + 1
+    return True
+
+
 def _negations(text: str) -> list[tuple[str, str]]:
-    # Standalone correction markers, punctuated fillers, immediate negation
-    # stutters, and adjacent punctuation changes should not trigger rejection.
+    # Normalize standalone correction markers, punctuated fillers, and empty-predicate
+    # negation restarts (0 content words between repeated negation openings).
     text = re.sub(r"(^|[，,。！？])\s*不对[，,。！]\s*", r"\1", text)
     text = _MID_FILLER.sub(r"\1", text)
-    text = _POST_NEG_VOCAL_FILLER.sub("", text)
-    text = re.sub(r"不[，、,\s]+(?=不)", "", text)
-    text = re.sub(r"(?:没有|没)[，、,\s]+(?=没)", "", text)
-    text = _NEG_STUTTER.sub("", text)
-    return [
-        ("没" if m[0] == "没有" else m[0], _NON_CONTENT.sub("", text[m.end():])[:2])
-        for m in _NEGATION.finditer(text)
-    ]
+    while True:
+        updated = re.sub(r"不[，、,\s]*(?=不)", "", text)
+        updated = re.sub(rf"(?:没有|{_MEI_NEGATION})[，、,\s]*(?={_MEI_NEGATION})", "", updated)
+        updated = _NEG_STUTTER.sub("", updated)
+        updated = _NEG_PHRASE_RESTART_BU.sub("", updated)
+        updated = _NEG_PHRASE_RESTART_MEI.sub("", updated)
+        updated = _NEG_PHRASE_RESTART_SAME.sub("", updated)
+        if updated == text:
+            break
+        text = updated
+    result: list[tuple[str, str, str]] = []
+    for m in _NEGATION.finditer(text):
+        rest = text[m.end():].lstrip("，、, \t\n\r")
+        clause = _NEG_CLAUSE_END.split(rest, 1)[0]
+        clause_content = _NON_CONTENT.sub("", clause)[:6]
+        full_window = _NON_CONTENT.sub("", rest)[:6]
+        result.append(("没" if m[0] == "没有" else m[0], clause_content, full_window))
+    return result
+
+
+def _negations_preserved(source: str, candidate: str) -> bool:
+    """First-principles negation scope check: same polarity/order, and candidate's target head
+    must appear in-order within the same source clause window (allowing filler/stutter deletion
+    and broken-punctuation merges while blocking dropped negations, clause shifts, and target swaps)."""
+    src_negs = _negations(source)
+    cand_negs = _negations(candidate)
+    if len(src_negs) != len(cand_negs):
+        return False
+    for (s_neg, s_clause, s_full), (c_neg, c_clause, _c_full) in zip(src_negs, cand_negs):
+        if s_neg != c_neg:
+            return False
+        c_head = c_clause[:2]
+        if not c_head:
+            if s_clause:
+                return False
+            continue
+        if len(s_clause) >= 2:
+            if not _is_ordered_subsequence(c_head, s_clause):
+                return False
+        elif len(s_clause) == 1:
+            # 1-char clause before punctuation (e.g. "是不是。查不出来" -> "是不是查不出来"):
+            # keep the original target char first so "不要删，改一下" -> "删，不要改一下" stays blocked.
+            if not (c_head.startswith(s_clause) and _is_ordered_subsequence(c_head, s_full)):
+                return False
+        else:
+            return False
+    return True
 
 
 def _parse_cjk_integer(raw: str) -> int | None:
@@ -209,7 +267,7 @@ def validate_edits(source: str, candidate: str, brands: frozenset[str]) -> str |
         return None
     if literals(source) != literals(candidate):
         return "changed_literal"
-    if _negations(source) != _negations(candidate):
+    if not _negations_preserved(source, candidate):
         return "changed_negation"
     if not _numbers_preserved(source, candidate):
         return "changed_number"

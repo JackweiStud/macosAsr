@@ -32,6 +32,129 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
     def test_clean_oral_rules_preserves_normal_reduplication_and_clean_text(self) -> None:
         clean = "我们好好看看 FastAPI 和 PostgreSQL，谢谢。"
         self.assertEqual(clean_oral_rules(clean), clean)
+        for preserve in (
+            "上线前请确保保留所有本地配置，千万别误删。",
+            "他毕业后早就就业了，现在一直在做前端开发。",
+            "这个问题我们回头讨论讨论，再测试测试接口延迟，你先考虑考虑。",
+            "平时主要用 Docker、Nginx、Redis 什么什么的，也没怎么怎么样。",
+            "把日志里的报错一个一个核对清楚，一步一步修掉。",
+            "不要那个那个有用，我们只删掉旧的临时文件。",
+            "给你这个这个更好用一点。",
+            "就是就是，我也觉得这个方案最稳妥。",
+            "请输出“然后然后”。",
+        ):
+            with self.subTest(preserve=preserve):
+                self.assertEqual(clean_oral_rules(preserve), preserve)
+
+    def test_clean_oral_rules_strips_zero_fp_closed_class_adjacent_stutters(self) -> None:
+        self.assertEqual(
+            clean_oral_rules("如果如果明天没事，然后然后把这个这个接口和这这个配置查一下。"),
+            "如果明天没事，然后把这个接口和这个配置查一下。",
+        )
+        self.assertEqual(
+            clean_oral_rules("但是但是那那个分支要先合并，或者或者先回退。"),
+            "但是那个分支要先合并，或者先回退。",
+        )
+
+    def test_validate_polished_output_allows_unpunctuated_negation_stutter_and_opening_comma(self) -> None:
+        for orig, cand in [
+            ("如果明天上线前没没有发现问题，我们就按原计划发布。", "如果明天上线前没发现问题，我们就按原计划发布。"),
+            ("你可以帮我保保留配置，不不要直接覆盖。", "你可以帮我保留配置，不要直接覆盖。"),
+            ("今天没有没有收到报错弹窗。", "今天没有收到报错弹窗。"),
+            ("当然你也可以从你的角度看这种顺稿是不是合理？", "当然，你也可以从你的角度看这种顺稿是不是合理？"),
+            ("好的我们现在开始测试第二个场景。", "好的，我们现在开始测试第二个场景。"),
+            (
+                "这个方案，这个方案先保保留原来的配置，不不要直接覆盖。如果没如果没没没有如果没有报错，我们就就按照原来的计划发布。",
+                "这个方案，先保留原来的配置，不要直接覆盖。如果没报错，我们就按照原来的计划发布。",
+            ),
+            (
+                "好像它没有做做我对我的这个这个内内容做什么什么相关的认认色的啊，你看一下日志。",
+                "好像它没有做对我的这个内容做什么相关的认色的啊，你看一下日志。",
+            ),
+            ("我没，我没看到这个弹窗。", "我没看到这个弹窗。"),
+            ("千万别，千万别把本地配置删掉。", "千万别把本地配置删掉。"),
+            ("没有把那个临时文件删掉。", "没有把临时文件删掉。"),
+            ("那我们我们增加的这些规则和防护哈，有没有是把它破坏掉了？", "那我们增加的这些规则和防护，有没有把它破坏掉了？"),
+        ]:
+            with self.subTest(allow=(orig, cand)):
+                ok, reason = validate_polished_output(orig, cand)
+                self.assertTrue(ok, f"unexpectedly rejected ({reason}): {orig} -> {cand}")
+
+        for orig, bad, expected_reason in [
+            ("不不要直接覆盖配置。", "直接覆盖配置。", "changed_negation"),
+            ("今天没没有收到报错。", "今天收到了报错。", "changed_negation"),
+            ("如果没如果没没没有如果没有报错，我们就按照原来的计划正式发布上线。", "如果报错，我们就按照原来的计划正式发布上线。", "changed_negation"),
+            ("我不吃，我不喝，今天先休息。", "我不喝，今天先休息。", "changed_negation"),
+            ("不要这个方案，请再核对一下。", "不要这里，请再核对一下。", "changed_negation"),
+            ("不要删，改一下配置。", "删，不要改一下配置。", "changed_negation"),
+            ("这个地方不得不改一下。", "这个地方得改一下。", "changed_negation"),
+            ("帮我查一下今天的日志。", "当然，帮我查一下今天的日志。", "meta_prefix"),
+        ]:
+            with self.subTest(reject=(orig, bad)):
+                ok, reason = validate_polished_output(orig, bad)
+                self.assertFalse(ok, f"unexpectedly accepted: {orig} -> {bad}")
+                self.assertEqual(reason, expected_reason)
+
+    def test_long_monologue_chunks_safely_with_fault_isolation_and_literal_protection(self) -> None:
+        from asr.oral_polisher import _split_polish_segments
+
+        # 1. Long quoted literal with internal sentence/comma punctuation is never split mid-literal.
+        quoted = (
+            "请原样输出“第一句包含句号。第二句包含逗号，第三句也是完整引用内容不要拆开”，"
+            "然后把后面的配置文件和日志也一起检查一遍看看有没有异常报错。"
+        )
+        segs_quoted = _split_polish_segments(quoted)
+        for seg in segs_quoted:
+            self.assertEqual(seg.count("“"), seg.count("”"))
+
+        # 2. Multi-sentence monologue: one rejected segment falls back locally without discarding sibling edits.
+        long_text = (
+            "你帮我看一下这个顺稿规则在查一下A P A或者是L M日志的时候是不是合理？"
+            "他主要说是在顺什么东西，会有哪些规则去保保留或者是保持一种克制，不要把信息顺丢了。"
+            "当然你也可以从你的角度告诉我怎么改进，或者就就严格按照顺稿规则来执行。"
+        )
+        prompts_seen: list[str] = []
+
+        def fake_gen(_m, _t, *, prompt: str, **_kw):
+            prompts_seen.append(prompt)
+            self.assertTrue(prompt.startswith("<text>") and prompt.endswith("</text>"))
+            inner = prompt[len("<text>"):-len("</text>")]
+            if "A P A" in inner:
+                return inner.replace("A P A", "A PA")  # triggers changed_identifier on seg 1 only
+            return inner.replace("保保留", "保留").replace("就就", "就").replace("当然你", "当然，你")
+
+        polisher = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTokenizer()),
+            generator=fake_gen,
+        )
+        cfg = AsrConfig(oral_polish_enabled=True, oral_polish_min_chars=10)
+        res = polisher.polish(long_text, cfg)
+        self.assertEqual(len(prompts_seen), 3)
+        self.assertEqual(res.mode, "llm")
+        # Seg 1 safely fell back (A P A preserved), while Seg 2 & Seg 3 kept their cleanups!
+        self.assertIn("A P A", res.text)
+        self.assertIn("去保留", res.text)
+        self.assertIn("当然，你也可以", res.text)
+        self.assertIn("或者就严格", res.text)
+
+        # 3. Preemption between segments aborts promptly before running remaining segments.
+        calls = 0
+
+        def abort_on_second() -> bool:
+            return calls >= 1
+
+        def count_gen(_m, _t, *, prompt: str, **_kw):
+            nonlocal calls
+            calls += 1
+            return prompt[len("<text>"):-len("</text>")]
+
+        polisher2 = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTokenizer()),
+            generator=count_gen,
+        )
+        res_aborted = polisher2.polish(long_text, cfg, should_abort=abort_on_second)
+        self.assertEqual(res_aborted.mode, "aborted")
+        self.assertEqual(calls, 1)
 
     def test_validate_polished_output_blocks_truncation_expansion_and_lost_terms(self) -> None:
         orig = "你是怎么能？解决的，首先是识别到这些问题的，然后再一一解决。最关键是怎么把这些问题识别出来的？"

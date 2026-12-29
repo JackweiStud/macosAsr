@@ -49,7 +49,7 @@ assert 'pypinyin' not in sys.modules
         self.generate.return_value = source
         r = self.polisher.process_final(raw, self.cfg)
         self.generate.assert_called_once()
-        self.assertEqual(self.generate.call_args.kwargs["prompt"], source)
+        self.assertEqual(self.generate.call_args.kwargs["prompt"], f"<text>{source}</text>")
         self.assertEqual((r.text, r.mode, r.reason), (source, "llm", "ok"))
         self.generate.side_effect = RuntimeError("simulated")
         with self.assertLogs('asr.oral_polisher', level='ERROR'):

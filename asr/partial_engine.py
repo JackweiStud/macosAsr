@@ -2051,6 +2051,8 @@ class PartialEngine:
 
         # Before spending 100–900ms on OralPolisher / translation, check whether the user already
         # resumed speaking during Stage 1, and wait if we are still in a long thinking pause.
+        if end_decision is None:
+            end_decision = self._endpoint_decision(utterance, max(0.05, cfg.vad_end_silence_seconds))
         run_stage2 = (
             not is_echo
             and not self._catching_up
@@ -2061,22 +2063,42 @@ class PartialEngine:
         if run_stage2:
             if not self._audio_queue.empty():
                 self._drain_audio_blocks()
-                if (self._catching_up or utterance.audio_incomplete
-                        or utterance.last_voice_at != voice_snapshot or utterance.silence_run_seconds <= 0.0):
-                    # User resumed speaking mid-prefetch: abort Stage 2 so live ASR is never blocked!
+                if (utterance.audio_incomplete
+                        or utterance.last_voice_at != voice_snapshot
+                        or utterance.silence_run_seconds <= 0.0):
+                    # User resumed speaking mid-prefetch: drop stale Stage 1 & skip Stage 2.
                     utterance.speculative_final = None
                     return
+                if self._catching_up:
+                    # Backlog accumulated during Stage 1 without new speech on this utterance:
+                    # keep Stage 1 ASR cached so finalize does not re-decode the whole utterance.
+                    run_stage2 = False
+        if run_stage2:
             candidate_final = utterance.transcript.preview_finish(hypothesis)
             if candidate_final and not should_drop_final_text(candidate_final, cfg):
                 polish_source = candidate_final  # Cache identity uses the unmodified transcript.
                 candidate_final = _prepare_final(candidate_final, cfg)
                 process_fn = getattr(self._polisher, "process_final", None)
 
+                def _utterance_committed() -> bool:
+                    return (
+                        end_decision is not None
+                        and utterance.silence_run_seconds >= end_decision.threshold_seconds - 1e-9
+                    )
+
                 def _abort_for_live_speech() -> bool:
                     if not self.is_listening() or not self._control_queue.empty():
                         return True
+                    # Once silence has crossed the endpoint threshold, this utterance is already
+                    # committed to finalize (no longer speculative): stop calling _drain_audio_blocks()
+                    # (which breaks immediately on _audio_processing_due and would otherwise let
+                    # trailing silence pile up into a false audio_catchup self-abort) and finish polish.
+                    if _utterance_committed():
+                        return False
                     if cfg.final_audio_trim_enabled and not self._audio_queue.empty():
                         self._drain_audio_blocks()
+                    if _utterance_committed():
+                        return False
                     return (
                         self._catching_up
                         or utterance.audio_incomplete
@@ -2096,13 +2118,12 @@ class PartialEngine:
                 else:
                     polish_result = self._polisher.polish(candidate_final, cfg)
 
-                if (
-                    (polish_result is not None and polish_result.mode == "aborted")
-                    or self._catching_up
-                    or utterance.audio_incomplete
+                resumed_or_invalid = (
+                    utterance.audio_incomplete
                     or utterance.last_voice_at != voice_snapshot
                     or utterance.silence_run_seconds <= 0.0
-                ):
+                )
+                if (polish_result is not None and polish_result.mode == "aborted") or resumed_or_invalid:
                     utterance.spec_aborted_count += 1
                     utterance.speculative_final = None
                     return

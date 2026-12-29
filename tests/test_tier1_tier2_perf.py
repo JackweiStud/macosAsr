@@ -231,6 +231,181 @@ class SilenceSpeculativePrefetchTests(unittest.TestCase):
         self.assertIsNone(utterance.speculative_final)
         self.assertEqual(utterance.silence_run_seconds, 0.0)
 
+    def test_committed_utterance_trailing_silence_does_not_self_abort_speculative_polish(self) -> None:
+        events: list[tuple[str, str]] = []
+
+        class _CB:
+            def on_partial(self, _u, t, _s): events.append(("partial", t))
+            def on_final(self, _u, t, _s): events.append(("final", t))
+            def on_filtered(self, _u, _t, r, _s): events.append(("filtered", r))
+            def on_warning(self, _m, _c): pass
+            def on_error(self, m): raise AssertionError(m)
+
+        # Covers both u=19 (silence crosses threshold mid-polish, then >2s trailing silence piles up)
+        # and u=21 (Pass 1 stalls >2s before first should_abort poll while pure silence arrives).
+        for scenario in ("after_threshold", "crosses_threshold_during_stall"):
+            with self.subTest(scenario=scenario):
+                events.clear()
+                cfg = AsrConfig(
+                    sample_rate=100,
+                    input_block_seconds=0.1,
+                    vad_rms_threshold=0.05,
+                    vad_min_utterance_seconds=0.2,
+                    vad_end_silence_seconds=1.0,
+                    final_trailing_silence_keep_seconds=0.30,
+                    speculative_final_prefetch_enabled=True,
+                    speculative_prefetch_silence_seconds=0.35,
+                    filter_fillers=False,
+                    min_final_chars=1,
+                    oral_polish_enabled=True,
+                    oral_polish_min_chars=4,
+                )
+                engine = PartialEngine(cfg, _CB())
+                engine._model = object()
+                engine._calibrated = True
+                engine._active_threshold = 0.05
+                engine.set_listening(True)
+
+                decode_calls = 0
+                abort_checks: list[bool] = []
+
+                class _StubSession:
+                    def decode(self, _blocks, _cfg, *, is_final=False, mutate_session=True):
+                        nonlocal decode_calls
+                        decode_calls += 1
+                        return StreamingStepResult("这是一段比较长的测试句子，今天顺利跑完了。", 0, 12, 1, 1, 30.0)
+
+                    def reset(self):
+                        pass
+
+                class _SlowPolisher:
+                    def process_final(self, _text: str, _cfg: AsrConfig, *, should_abort=None) -> PolishResult:
+                        # Push 2.5s (25 blocks) of pure silence during generation (exceeds 2.0s catchup threshold).
+                        for i in range(25):
+                            engine._audio_queue.put_nowait(
+                                AudioBlock(samples=np.zeros(10, dtype=np.float32), captured_at=1.0 + i * 0.1)
+                            )
+                        if callable(should_abort):
+                            abort_checks.append(bool(should_abort()))
+                            abort_checks.append(bool(should_abort()))
+                        if any(abort_checks):
+                            return PolishResult("", "aborted", "aborted", 10.0)
+                        return PolishResult("这是一段较长的测试句子，今天顺利跑完了。", "llm", "ok", 220.0)
+
+                    def unload(self) -> None:
+                        pass
+
+                engine._polisher = _SlowPolisher()  # type: ignore[assignment]
+                blocks = [AudioBlock(samples=np.ones(10, dtype=np.float32) * 0.3, captured_at=i * 0.1) for i in range(6)]
+                initial_silence = 0.65 if scenario == "after_threshold" else 0.40
+                utterance = _UtteranceState(
+                    utterance_id=1,
+                    blocks=blocks,
+                    started_at=0.0,
+                    last_voice_at=0.5,
+                    speech_started_at=0.0,
+                    silence_run_seconds=initial_silence,
+                    audio_seconds=0.6,
+                    streaming_session=_StubSession(),  # type: ignore[arg-type]
+                )
+                engine._utterance = utterance
+
+                with patch.object(engine, "_use_native_streaming", return_value=True):
+                    if scenario == "after_threshold":
+                        # Stage 1 runs while < threshold, then silence reaches threshold before polish polls.
+                        utterance.silence_run_seconds = 0.50
+                        for i in range(3):
+                            engine._audio_queue.put_nowait(
+                                AudioBlock(samples=np.zeros(10, dtype=np.float32), captured_at=0.6 + i * 0.1)
+                            )
+                    engine._process_active_utterance(1.0)
+                    self.assertEqual(abort_checks, [False, False])
+                    self.assertEqual(utterance.spec_aborted_count, 0)
+                    self.assertIsNotNone(utterance.speculative_final)
+                    assert utterance.speculative_final is not None
+                    self.assertIsNotNone(utterance.speculative_final.polish_result)
+
+                    # Finalize hits BOTH Stage 1 ASR and Stage 2 Polish with zero extra ASR decode!
+                    utterance.silence_run_seconds = max(utterance.silence_run_seconds, 0.70)
+                    with self.assertLogs("asr.partial_engine", level="INFO") as logs:
+                        engine._process_active_utterance(1.0)
+                    self.assertEqual(decode_calls, 1)
+                    self.assertIn("speculative_hit=True", "\n".join(logs.output))
+                    self.assertEqual(events[-1], ("final", "这是一段较长的测试句子，今天顺利跑完了。"))
+
+    def test_stage1_backlog_without_speech_resume_preserves_stage1_asr_cache(self) -> None:
+        cfg = AsrConfig(
+            sample_rate=100,
+            input_block_seconds=0.1,
+            vad_rms_threshold=0.05,
+            vad_min_utterance_seconds=0.2,
+            vad_end_silence_seconds=1.0,
+            speculative_final_prefetch_enabled=True,
+            speculative_prefetch_silence_seconds=0.35,
+            oral_polish_enabled=True,
+            oral_polish_min_chars=4,
+        )
+
+        class _CB:
+            def on_partial(self, _u, _t, _s): pass
+            def on_final(self, _u, _t, _s): pass
+            def on_filtered(self, _u, _t, _r, _s): pass
+            def on_warning(self, _m, _c): pass
+            def on_error(self, m): raise AssertionError(m)
+
+        engine = PartialEngine(cfg, _CB())
+        engine._model = object()
+        engine._calibrated = True
+        engine._active_threshold = 0.05
+        engine.set_listening(True)
+
+        polish_calls = 0
+
+        class _StubSession:
+            def decode(self, _blocks, _cfg, *, is_final=False, mutate_session=True):
+                # Simulate >=2.0s of silent backlog arriving during a slow Stage 1 ASR decode.
+                for i in range(25):
+                    engine._audio_queue.put_nowait(
+                        AudioBlock(samples=np.zeros(10, dtype=np.float32), captured_at=1.0 + i * 0.1)
+                    )
+                return StreamingStepResult("这段音频已经识别完成了。", 0, 8, 1, 1, 30.0)
+
+            def reset(self):
+                pass
+
+        class _StubPolisher:
+            def process_final(self, *_a, **_kw):
+                nonlocal polish_calls
+                polish_calls += 1
+                return PolishResult("不应运行", "llm", "ok", 10.0)
+
+            def unload(self):
+                pass
+
+        engine._polisher = _StubPolisher()  # type: ignore[assignment]
+        blocks = [AudioBlock(samples=np.ones(10, dtype=np.float32) * 0.3, captured_at=i * 0.1) for i in range(6)]
+        utterance = _UtteranceState(
+            utterance_id=1,
+            blocks=blocks,
+            started_at=0.0,
+            last_voice_at=0.5,
+            speech_started_at=0.0,
+            silence_run_seconds=0.40,
+            audio_seconds=0.6,
+            streaming_session=_StubSession(),  # type: ignore[arg-type]
+        )
+        engine._utterance = utterance
+
+        with patch.object(engine, "_use_native_streaming", return_value=True):
+            engine._process_active_utterance(1.0)
+
+        # Stage 2 skipped under backlog, but Stage 1 ASR stays cached so finalize avoids re-decoding!
+        self.assertEqual(polish_calls, 0)
+        self.assertIsNotNone(utterance.speculative_final)
+        assert utterance.speculative_final is not None
+        self.assertEqual(utterance.speculative_final.hypothesis, "这段音频已经识别完成了。")
+        self.assertIsNone(utterance.speculative_final.polish_result)
+
     def test_prompt_echo_partial_resets_streaming_session_to_prevent_prefix_poisoning(self) -> None:
         events: list[tuple[str, str]] = []
         order: list[str] = []
