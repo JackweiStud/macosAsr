@@ -1852,6 +1852,7 @@ class OralPolisher:
             else None
         )
         if self._model is not None and self._model_id == model_id:
+            self._last_activity_at = time.perf_counter()
             if target_language and mode_key and self._loader is None and self._generator is None:
                 self._ensure_mode_prefix_cache(mode_key, target_language=target_language, domain=domain)
             return True

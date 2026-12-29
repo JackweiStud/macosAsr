@@ -906,6 +906,11 @@ class PartialEngine:
         if not callable(idle_fn):
             return
         idle_s = idle_fn()
+        with self._lock:
+            stopped_at = self._listen_stopped_at
+        if idle_s is not None and stopped_at is not None:
+            # Idle means "not dictating": short sentences never touch the polisher.
+            idle_s = min(idle_s, time.perf_counter() - stopped_at)
         if idle_s is None or idle_s < threshold:
             return
         try:

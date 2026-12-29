@@ -230,6 +230,10 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
 
         # Not listening and idle >= threshold -> unloads cleanly with reason.
         cfg.polisher_idle_unload_seconds = 300.0
+        # Dictation just stopped: short sentences may not have touched the polisher.
+        engine._maybe_unload_idle_polisher()
+        self.assertTrue(stub.is_loaded)
+        engine._listen_stopped_at -= 400.0
         engine._maybe_unload_idle_polisher()
         self.assertFalse(stub.is_loaded)
         self.assertEqual(len(unload_reasons), 1)

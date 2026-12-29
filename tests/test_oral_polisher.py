@@ -71,6 +71,12 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
                 "这个方案，先保留原来的配置，不要直接覆盖。如果没报错，我们就按照原来的计划发布。",
             ),
             ("好像它没有做做修改，你看一下日志。", "好像它没有做修改，你看一下日志。"),
+            (
+                "好像它没有做做我对我的这个这个内内容做什么什么相关的认认色的啊，你看一下日志。",
+                "好像它没有做对我的这个内容做什么相关的认色的啊，你看一下日志。",
+            ),
+            ("没有把那个临时文件删掉。", "没有把临时文件删掉。"),
+            ("那我们我们增加的这些规则和防护哈，有没有是把它破坏掉了？", "那我们增加的这些规则和防护，有没有把它破坏掉了？"),
             ("我没，我没看到这个弹窗。", "我没看到这个弹窗。"),
             ("千万别，千万别把本地配置删掉。", "千万别把本地配置删掉。"),
             ("延迟控制在五十毫秒以内。", "延迟控制在 50 毫秒以内。"),
@@ -183,6 +189,41 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
         self.assertEqual(res_prefix.mode, "llm")
         self.assertEqual(res_prefix.text, with_output_prefix)
         self.assertIn("输出：服务端返回的内容", res_prefix.text)
+
+    def test_guard_allows_disfluency_cleanup_and_punctuation_next_to_numbers(self) -> None:
+        for orig, cand in [
+            ("服务监听在端口8080然后再重启网关。", "服务监听在端口8080，然后再重启网关。"),
+            ("这个版本号是3啊我们先灰度试试。", "这个版本号是3，我们先灰度试试。"),
+            ("内存占用大概是200。左右还能接受。", "内存占用大概是200左右，还能接受。"),
+            ("这个接口大概能到500呃还需要再压测一下。", "这个接口大概能到500，还需要再压测一下。"),
+            ("超时时间设为五十，五十毫秒，然后重试三次。", "超时时间设为五十毫秒，重试三次。"),
+            ("预算大概是三万元左右。", "预算大概是3万元左右。"),
+            ("这个单价是三点五元一个。", "这个单价是3.5元一个。"),
+            ("会议大概开了二十多分钟吧。", "会议大概开了20多分钟。"),
+            ("这个功能不要那个默认开启。", "这个功能不要默认开启。"),
+            ("我们我们不让，不让那个管理员去删除数据。", "我们不让那个管理员去删除数据。"),
+            ("上线期间不要停止，停止那个监控告警。", "上线期间不要停止那个监控告警。"),
+        ]:
+            with self.subTest(allow=(orig, cand)):
+                self.assertEqual(validate_polished_output(orig, cand), (True, "ok"))
+
+    def test_guard_blocks_dropped_content_and_changed_quantities(self) -> None:
+        for orig, bad in [
+            ("他行不行不行就换人来做。", "他行不行就换人来做。"),
+            ("能不能不删这个配置文件。", "能不删这个配置文件。"),
+            ("能不能帮我看一下日志。", "不能帮我看一下日志。"),
+            ("这个方案目前还没落实到位。", "这个方案目前还落实到位。"),
+            ("这个月我们还没收费给客户。", "这个月我们还收费给客户。"),
+            ("请不要先删除再备份数据。", "请不要先备份数据。"),
+            ("接口超时时间设为五十毫秒就行。", "接口超时时间设为五十秒就行。"),
+            ("这个单价是三点五元一个。", "这个单价是5元一个。"),
+            ("这次一共转账三千元给供应商。", "这次一共转账五千元给供应商。"),
+            ("第一步备份然后第二步删除。", "第二步备份然后第一步删除。"),
+            ("先把前100条数据导出来嗯然后发给我。", "先把前100条数据导出来。"),
+        ]:
+            with self.subTest(reject=(orig, bad)):
+                ok, reason = validate_polished_output(orig, bad)
+                self.assertFalse(ok, f"unexpectedly accepted: {orig} -> {bad}")
 
     def test_validate_polished_output_blocks_truncation_expansion_and_lost_terms(self) -> None:
         orig = "你是怎么能？解决的，首先是识别到这些问题的，然后再一一解决。最关键是怎么把这些问题识别出来的？"
