@@ -17,10 +17,12 @@ _BIE_NEGATION = (
     r"(?![人的处家名称致扭样墅针])"
 )
 # Match spoken single-char "没" as equivalent to "没有" while excluding literary "mò" words
-# (淹没, 沉没, 没收, 没落, etc.).
-_MEI_NEGATION = r"(?<![淹沉出埋吞隐覆泯湮漂寂])没(?![收落])"
+# (淹没, 沉没, 没收, 没落, etc.), still matching "没收到" ("did not receive").
+_MEI_NEGATION = r"(?<![淹沉出埋吞隐覆泯湮漂寂])没(?!收(?!到)|落)"
 _NEGATION = re.compile(rf"不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION}|勿|严禁")
 _MID_FILLER = re.compile(r"([，、,\s]+)(?:嗯+|啊+|呃+|额+|诶+|哦+|那个)(?=[，、,\s]+)")
+_POST_NEG_VOCAL_FILLER = re.compile(r"^[嗯啊呃额诶哦]+")
+_LEADING_STUTTER = re.compile(r"^([\u4e00-\u9fff]{1,2})\1+")
 _NEG_STUTTER = re.compile(rf"(不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION})[，、,\s]*(?=\1)")
 # Aborted clause-opening restarts containing a negation with ZERO intervening content words
 # (e.g. "如果没如果没没没有如果没有报错", "我不我不要", "这个不这个不能改").
@@ -33,13 +35,37 @@ _NEG_PHRASE_RESTART_SAME = re.compile(
 )
 _NON_CONTENT = re.compile(r"[\s，。！？；：、,.!?;:'\"“”‘’（）()【】\[\]《》`]+")
 _CLAUSE_SEP = re.compile(r"[，,、。！？]")
-_NEG_CLAUSE_END = re.compile(r"[，,。！？；;!?]")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.+#-]*")
 # Treat '-' as a sign only when not immediately preceded by a digit (so "10-20" yields ["10", "20"]
-# while "-20 dB" yields ["-20"]).
-_ARABIC_NUM = re.compile(r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%?(?![A-Za-z_])|(?<=\d)-\d+(?:\.\d+)?%?(?![A-Za-z_])")
+# while "-20 dB" yields ["-20"]). Never backtrack inside a multi-digit number like "16GB".
+_ARABIC_NUM = re.compile(
+    r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%?(?!\d|\.\d)|(?<=\d)-\d+(?:\.\d+)?%?(?!\d|\.\d)"
+)
 _CJK_DIGIT_MAP = str.maketrans("零〇一二两三四五六七八九", "001223456789")
 _CJK_NUM_SPAN = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+")
+_CJK_APPROX_SUFFIX = re.compile(r"^[几多余来]")
+_RANGE_FOLLOW_RE = re.compile(r"^[-–—~～到至]\s*(?:[+-]?\d|[零〇一二两三四五六七八九十百千万亿])")
+_UNIT_TOKEN_CANON: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:毫秒|ms(?![A-Za-z]))", re.I), "ms"),
+    (re.compile(r"^(?:微秒|(?:μs|µs|us)(?![A-Za-z]))", re.I), "μs"),
+    (re.compile(r"^(?:纳秒|ns(?![A-Za-z]))", re.I), "ns"),
+    (re.compile(r"^(?:秒钟|秒|(?:seconds?|secs?|s)(?![A-Za-z]))", re.I), "s"),
+    (re.compile(r"^(?:分钟|分|(?:minutes?|mins?)(?![A-Za-z]))", re.I), "min"),
+    (re.compile(r"^(?:小时|时|(?:hours?|hrs?|h)(?![A-Za-z]))", re.I), "h"),
+    (re.compile(r"^(?:吉赫|GHz(?![A-Za-z]))"), "GHz"),
+    (re.compile(r"^(?:兆赫|MHz(?![A-Za-z]))"), "MHz"),
+    (re.compile(r"^(?:千赫|kHz(?![A-Za-z]))", re.I), "kHz"),
+    (re.compile(r"^(?:毫赫|mHz(?![A-Za-z]))"), "mHz"),
+    (re.compile(r"^(?:赫兹|Hz(?![A-Za-z]))", re.I), "Hz"),
+    (re.compile(r"^(?:dBm(?![A-Za-z]))", re.I), "dBm"),
+    (re.compile(r"^(?:分贝|dB(?![A-Za-z]))", re.I), "dB"),
+    (re.compile(r"^(?:摄氏度|℃|°C)"), "°C"),
+    (re.compile(r"^(?:华氏度|℉|°F)"), "°F"),
+    (re.compile(r"^(?:字节|bytes?(?![A-Za-z]))", re.I), "B"),
+    (re.compile(r"^(?:TB|GB|MB|KB|Tb|Gb|Mb|Kb)(?![A-Za-z])"), ""),
+    (re.compile(r"^(?:%|％)"), "%"),
+)
+_ASCII_UNIT_FALLBACK = re.compile(r"^[A-Za-z°℃℉]+")
 _CJK_SECTION = re.compile(
     r"(?:(?:[1-9]千)(?:[1-9]百(?:[1-9]十[1-9]?|0[1-9])?|0(?:[1-9]十[1-9]?|[1-9]))?"
     r"|[1-9]百(?:[1-9]十[1-9]?|0[1-9])?|[1-9]?十[1-9]?|[0-9])"
@@ -55,19 +81,14 @@ def literals(text: str) -> list[str]:
     return [text[start:end] for start, end in literal_spans(text)]
 
 
-def _is_ordered_subsequence(needle: str, haystack: str) -> bool:
-    pos = 0
-    for ch in needle:
-        idx = haystack.find(ch, pos)
-        if idx == -1:
-            return False
-        pos = idx + 1
-    return True
-
-
 def _negations(text: str) -> list[tuple[str, str]]:
     # Normalize standalone correction markers, punctuated fillers, and empty-predicate
     # negation restarts (0 content words between repeated negation openings).
+    # For each negation target head, strip punctuation (preserving broken-punctuation merges
+    # like "还不能。发布" -> "还不能发布"), pure vocal hesitation fillers, and immediate
+    # stutters ("做做" -> "做", "这这种" -> "这种") while strictly preserving the exact
+    # next 2 content chars so semantic inversions ("不要忘记删除" -> "不要删除",
+    # "不开启自动删除" -> "开启不自动删除") remain 100% blocked.
     text = re.sub(r"(^|[，,。！？])\s*不对[，,。！]\s*", r"\1", text)
     text = _MID_FILLER.sub(r"\1", text)
     while True:
@@ -80,43 +101,13 @@ def _negations(text: str) -> list[tuple[str, str]]:
         if updated == text:
             break
         text = updated
-    result: list[tuple[str, str, str]] = []
+    result: list[tuple[str, str]] = []
     for m in _NEGATION.finditer(text):
-        rest = text[m.end():].lstrip("，、, \t\n\r")
-        clause = _NEG_CLAUSE_END.split(rest, 1)[0]
-        clause_content = _NON_CONTENT.sub("", clause)[:6]
-        full_window = _NON_CONTENT.sub("", rest)[:6]
-        result.append(("没" if m[0] == "没有" else m[0], clause_content, full_window))
+        tail = _NON_CONTENT.sub("", text[m.end():])
+        tail = _POST_NEG_VOCAL_FILLER.sub("", tail)
+        tail = _LEADING_STUTTER.sub(r"\1", tail)
+        result.append(("没" if m[0] == "没有" else m[0], tail[:2]))
     return result
-
-
-def _negations_preserved(source: str, candidate: str) -> bool:
-    """First-principles negation scope check: same polarity/order, and candidate's target head
-    must appear in-order within the same source clause window (allowing filler/stutter deletion
-    and broken-punctuation merges while blocking dropped negations, clause shifts, and target swaps)."""
-    src_negs = _negations(source)
-    cand_negs = _negations(candidate)
-    if len(src_negs) != len(cand_negs):
-        return False
-    for (s_neg, s_clause, s_full), (c_neg, c_clause, _c_full) in zip(src_negs, cand_negs):
-        if s_neg != c_neg:
-            return False
-        c_head = c_clause[:2]
-        if not c_head:
-            if s_clause:
-                return False
-            continue
-        if len(s_clause) >= 2:
-            if not _is_ordered_subsequence(c_head, s_clause):
-                return False
-        elif len(s_clause) == 1:
-            # 1-char clause before punctuation (e.g. "是不是。查不出来" -> "是不是查不出来"):
-            # keep the original target char first so "不要删，改一下" -> "删，不要改一下" stays blocked.
-            if not (c_head.startswith(s_clause) and _is_ordered_subsequence(c_head, s_full)):
-                return False
-        else:
-            return False
-    return True
 
 
 def _parse_cjk_integer(raw: str) -> int | None:
@@ -162,9 +153,28 @@ def _extract_cjk_number_values(span_text: str) -> list[str]:
     return []
 
 
-def _extract_number_slots(text: str) -> list[tuple[str, str]]:
-    """Return ordered list of ('req'|'opt', canonical_value) slots for Arabic and CJK numerals."""
-    slots: list[tuple[int, str, str]] = []
+def _extract_unit_tag(text: str, end_pos: int) -> str:
+    """Extract canonical trailing unit/classifier tag immediately following a number."""
+    rest = text[end_pos:].lstrip(" \t")
+    if not rest:
+        return ""
+    if _RANGE_FOLLOW_RE.match(rest):
+        return "__RANGE__"
+    for pattern, canon in _UNIT_TOKEN_CANON:
+        m = pattern.match(rest)
+        if m:
+            return canon if canon else m[0]
+    m_ascii = _ASCII_UNIT_FALLBACK.match(rest)
+    if m_ascii:
+        return m_ascii[0]
+    if "\u4e00" <= rest[0] <= "\u9fff":
+        return rest[0]
+    return ""
+
+
+def _extract_number_slots(text: str) -> list[tuple[str, str, str]]:
+    """Return ordered ('req'|'opt', canonical_value, unit_tag) slots for Arabic and CJK numerals."""
+    raw_slots: list[tuple[int, str, str, str]] = []
     arabic_spans: list[tuple[int, int]] = []
     for m in _ARABIC_NUM.finditer(text):
         raw = m[0]
@@ -172,32 +182,45 @@ def _extract_number_slots(text: str) -> list[tuple[str, str]]:
         if raw.startswith("-") and m.start() > 0 and text[m.start() - 1].isdigit():
             raw = raw[1:]
         arabic_spans.append((m.start(), m.end()))
-        slots.append((m.start(), "req", raw))
+        unit = _extract_unit_tag(text, m.end())
+        raw_slots.append((m.start(), "req", raw, unit))
     for m in _CJK_NUM_SPAN.finditer(text):
         if any(a < m.end() and m.start() < b for a, b in arabic_spans):
             continue
+        # Approximate Chinese numerals ("十几个人", "二十多个", "三十来人") are not exact integers.
+        if _CJK_APPROX_SUFFIX.match(text[m.end():]):
+            continue
         vals = _extract_cjk_number_values(m[0])
+        if not vals:
+            continue
+        prefix = text[:m.start()]
+        sign = "-" if prefix.endswith(("零下", "负", "-", "−")) else ""
+        pct = "%" if prefix.endswith("百分之") else ""
+        unit = _extract_unit_tag(text, m.end())
         for idx, val in enumerate(vals):
-            slots.append((m.start() + idx, "opt", val))
-    slots.sort(key=lambda item: item[0])
-    return [(kind, val) for _, kind, val in slots]
+            formatted = f"{sign}{val}{pct}"
+            raw_slots.append((m.start() + idx, "opt", formatted, unit))
+    raw_slots.sort(key=lambda item: item[0])
+    resolved: list[tuple[str, str, str]] = [(kind, val, unit) for _, kind, val, unit in raw_slots]
+    # Propagate trailing range unit from high endpoint to low endpoint ("1-2 天", "10 到 20 MHz").
+    for idx in range(len(resolved) - 2, -1, -1):
+        kind, val, unit = resolved[idx]
+        if unit == "__RANGE__":
+            next_unit = resolved[idx + 1][2]
+            resolved[idx] = (kind, val, "" if next_unit == "__RANGE__" else next_unit)
+    return [(kind, val, "" if unit == "__RANGE__" else unit) for kind, val, unit in resolved]
 
 
 def _numbers_preserved(source: str, candidate: str) -> bool:
-    """Verify numbers stay identical in value, sign, order, and multiplicity, allowing CJK<->Arabic integer equivalents."""
-    src_arabic = [
-        (m[0][1:] if m[0].startswith("-") and m.start() > 0 and source[m.start() - 1].isdigit() else m[0])
-        for m in _ARABIC_NUM.finditer(source)
-    ]
-    cand_arabic = [
-        (m[0][1:] if m[0].startswith("-") and m.start() > 0 and candidate[m.start() - 1].isdigit() else m[0])
-        for m in _ARABIC_NUM.finditer(candidate)
-    ]
+    """Verify numbers stay identical in value, sign, unit/classifier, order, and multiplicity,
+    allowing exact CJK<->Arabic equivalents only when sign, percentage, and unit all agree."""
+    src_slots = _extract_number_slots(source)
+    cand_slots = _extract_number_slots(candidate)
+    src_arabic = [(val, unit) for kind, val, unit in src_slots if kind == "req"]
+    cand_arabic = [(val, unit) for kind, val, unit in cand_slots if kind == "req"]
     if src_arabic == cand_arabic:
         return True
 
-    src_slots = _extract_number_slots(source)
-    cand_slots = _extract_number_slots(candidate)
     memo: dict[tuple[int, int], bool] = {}
 
     def align(i: int, j: int) -> bool:
@@ -207,7 +230,12 @@ def _numbers_preserved(source: str, candidate: str) -> bool:
         if i == len(src_slots) and j == len(cand_slots):
             return True
         res = False
-        if i < len(src_slots) and j < len(cand_slots) and src_slots[i][1] == cand_slots[j][1]:
+        if (
+            i < len(src_slots)
+            and j < len(cand_slots)
+            and src_slots[i][1] == cand_slots[j][1]
+            and src_slots[i][2] == cand_slots[j][2]
+        ):
             if align(i + 1, j + 1):
                 res = True
         if not res and i < len(src_slots) and src_slots[i][0] == "opt":
@@ -267,7 +295,7 @@ def validate_edits(source: str, candidate: str, brands: frozenset[str]) -> str |
         return None
     if literals(source) != literals(candidate):
         return "changed_literal"
-    if not _negations_preserved(source, candidate):
+    if _negations(source) != _negations(candidate):
         return "changed_negation"
     if not _numbers_preserved(source, candidate):
         return "changed_number"

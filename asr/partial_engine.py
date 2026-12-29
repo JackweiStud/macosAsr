@@ -51,7 +51,6 @@ except ImportError:  # pragma: no cover
     sd = None
 
 logger = logging.getLogger(__name__)
-_UNSET_DEVICE = object()
 
 
 def _prepare_final(text: str, cfg: AsrConfig) -> str:
@@ -260,7 +259,6 @@ class PartialEngine:
         self._last_signal_at = 0.0
         self._digital_silence_device = False
         self._after_signal_zero_logged = False
-        self._opened_device: object = _UNSET_DEVICE
         self._mic_open_attempts = 3
         self._mic_open_retry_seconds = 0.4
         self._listen_started_at = 0.0
@@ -351,6 +349,7 @@ class PartialEngine:
                 self._recovering_since = None
                 self._recovering_reason = ""
                 self._last_signal_at = 0.0
+                self._digital_silence_device = False
                 self._after_signal_zero_logged = False
                 self._session_seq += 1
                 self._session_utterance_count = 0
@@ -531,15 +530,11 @@ class PartialEngine:
         with self._stream_lock:
             if self._stream is not None:
                 return
-            current_device = self._config.device
-            if self._opened_device is not _UNSET_DEVICE and self._opened_device != current_device:
-                self._digital_silence_device = False
             if self._route_changed.is_set():
                 self._route_changed.clear()
                 self._digital_silence_device = False
                 self._refresh_audio_devices()
             self._start_input_stream()
-            self._opened_device = current_device
 
     def _start_input_stream(self) -> None:
         last_error: Exception | None = None

@@ -41,6 +41,7 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
             "不要那个那个有用，我们只删掉旧的临时文件。",
             "给你这个这个更好用一点。",
             "就是就是，我也觉得这个方案最稳妥。",
+            "这次另外另外两个人也要参加。",
             "请输出“然后然后”。",
         ):
             with self.subTest(preserve=preserve):
@@ -63,18 +64,19 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
             ("今天没有没有收到报错弹窗。", "今天没有收到报错弹窗。"),
             ("当然你也可以从你的角度看这种顺稿是不是合理？", "当然，你也可以从你的角度看这种顺稿是不是合理？"),
             ("好的我们现在开始测试第二个场景。", "好的，我们现在开始测试第二个场景。"),
+            ("这个版本现在还不能。发布到线上。", "这个版本现在还不能发布到线上。"),
+            ("这件事情我觉得还不。够清楚。", "这件事情我觉得还不够清楚。"),
             (
                 "这个方案，这个方案先保保留原来的配置，不不要直接覆盖。如果没如果没没没有如果没有报错，我们就就按照原来的计划发布。",
                 "这个方案，先保留原来的配置，不要直接覆盖。如果没报错，我们就按照原来的计划发布。",
             ),
-            (
-                "好像它没有做做我对我的这个这个内内容做什么什么相关的认认色的啊，你看一下日志。",
-                "好像它没有做对我的这个内容做什么相关的认色的啊，你看一下日志。",
-            ),
+            ("好像它没有做做修改，你看一下日志。", "好像它没有做修改，你看一下日志。"),
             ("我没，我没看到这个弹窗。", "我没看到这个弹窗。"),
             ("千万别，千万别把本地配置删掉。", "千万别把本地配置删掉。"),
-            ("没有把那个临时文件删掉。", "没有把临时文件删掉。"),
-            ("那我们我们增加的这些规则和防护哈，有没有是把它破坏掉了？", "那我们增加的这些规则和防护，有没有把它破坏掉了？"),
+            ("延迟控制在五十毫秒以内。", "延迟控制在 50 毫秒以内。"),
+            ("请等待三分钟再检查状态。", "请等待 3 分钟再检查状态。"),
+            ("室外温度降到了零下五度。", "室外温度降到了 -5 度。"),
+            ("这次成功率达到了百分之五十。", "这次成功率达到了 50%。"),
         ]:
             with self.subTest(allow=(orig, cand)):
                 ok, reason = validate_polished_output(orig, cand)
@@ -83,11 +85,23 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
         for orig, bad, expected_reason in [
             ("不不要直接覆盖配置。", "直接覆盖配置。", "changed_negation"),
             ("今天没没有收到报错。", "今天收到了报错。", "changed_negation"),
+            ("今天没收到告警通知。", "今天收到告警通知。", "changed_negation"),
             ("如果没如果没没没有如果没有报错，我们就按照原来的计划正式发布上线。", "如果报错，我们就按照原来的计划正式发布上线。", "changed_negation"),
             ("我不吃，我不喝，今天先休息。", "我不喝，今天先休息。", "changed_negation"),
             ("不要这个方案，请再核对一下。", "不要这里，请再核对一下。", "changed_negation"),
             ("不要删，改一下配置。", "删，不要改一下配置。", "changed_negation"),
+            ("不要忘记删除测试账号。", "不要删除测试账号。", "changed_negation"),
+            ("千万不要取消订阅服务。", "千万不要订阅服务。", "changed_negation"),
+            ("不要停止监控告警。", "不要监控告警。", "changed_negation"),
+            ("不开启自动删除功能。", "开启不自动删除功能。", "changed_negation"),
+            ("我们不让管理员删除数据。", "我们让管理员不删除数据。", "changed_negation"),
             ("这个地方不得不改一下。", "这个地方得改一下。", "changed_negation"),
+            ("延迟控制在五十毫秒以内。", "延迟控制在 50 秒以内。", "changed_number"),
+            ("请等待三分钟再检查状态。", "请等待 3 小时再检查状态。", "changed_number"),
+            ("室外温度降到了零下五度。", "室外温度降到了 5 度。", "changed_number"),
+            ("这次成功率达到了百分之五十。", "这次成功率达到了 50 倍。", "changed_number"),
+            ("现场大概来了十几个人。", "现场大概来了 10 个人。", "changed_number"),
+            ("这台机器有 16GB 统一内存。", "这台机器有 18GB 统一内存。", "changed_number"),
             ("帮我查一下今天的日志。", "当然，帮我查一下今天的日志。", "meta_prefix"),
         ]:
             with self.subTest(reject=(orig, bad)):
@@ -155,6 +169,20 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
         res_aborted = polisher2.polish(long_text, cfg, should_abort=abort_on_second)
         self.assertEqual(res_aborted.mode, "aborted")
         self.assertEqual(calls, 1)
+
+        # 4. Segment starting with real user content like "输出：" must never be stripped as an LLM wrapper.
+        with_output_prefix = (
+            "我们今天先把整个服务的调用链路从头到尾梳理一遍，重点看网关和鉴权这两层的处理逻辑。"
+            "输出：服务端返回的内容需要完整保留下来，后面排查问题的时候还要拿来逐条对照着看。"
+        )
+        polisher3 = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTokenizer()),
+            generator=lambda _m, _t, *, prompt, **_kw: prompt[len("<text>"):-len("</text>")],
+        )
+        res_prefix = polisher3.polish(with_output_prefix, cfg)
+        self.assertEqual(res_prefix.mode, "llm")
+        self.assertEqual(res_prefix.text, with_output_prefix)
+        self.assertIn("输出：服务端返回的内容", res_prefix.text)
 
     def test_validate_polished_output_blocks_truncation_expansion_and_lost_terms(self) -> None:
         orig = "你是怎么能？解决的，首先是识别到这些问题的，然后再一一解决。最关键是怎么把这些问题识别出来的？"

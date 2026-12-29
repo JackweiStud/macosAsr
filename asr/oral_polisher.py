@@ -316,9 +316,9 @@ _PUNCT_STUTTER_RE = re.compile(
     r"([\u4e00-\u9fff]{2,6})(?:[，、\s]+\1)+(?=$|[\s，、。！？；：,.!?;:])"
 )
 # Closed-class unpunctuated stutters with zero legitimate Chinese counterexamples.
-# Context-dependent repeats ("测试测试", "什么什么", "确保保留", "不要那个那个有用") are left to the LLM.
+# Context-dependent repeats ("测试测试", "什么什么", "另外另外两个人", "确保保留", "不要那个那个有用") are left to the LLM.
 _ADJ_CONJ_STUTTER_RE = re.compile(
-    r"(然后|因为|所以|但是|如果|或者|而且|并且|另外|虽然|因此|于是)\1+"
+    r"(然后|因为|所以|但是|如果|或者|而且|并且|虽然|因此|于是)\1+"
 )
 _ADJ_DEM_STUTTER_RE = re.compile(
     r"(^|[，。！？；：、]|把)(这个|那个|这种|那种|这些|那些)\2+"
@@ -522,7 +522,10 @@ _TEXT_TAG_RE = re.compile(r"</?(?:text|source)>", re.IGNORECASE)
 def _strip_llm_wrappers(original: str, raw_output: str) -> str:
     cleaned = _THINK_TAG_RE.sub("", raw_output).strip()
     cleaned = _TEXT_TAG_RE.sub("", cleaned).strip()
-    cleaned = _WRAPPER_PREFIX_RE.sub("", cleaned).strip()
+    # Only strip wrapper prefixes ("输出：", "正文：", "顺稿结果：", etc.) when the original
+    # text itself did not already begin with that prefix (avoids deleting real text in split segments).
+    if not _WRAPPER_PREFIX_RE.match(original.lstrip()):
+        cleaned = _WRAPPER_PREFIX_RE.sub("", cleaned).strip()
     # Strip outer quotes only if the original text was not quoted.
     if len(cleaned) >= 2:
         for left, right in (('"', '"'), ("“", "”"), ("'", "'")):
