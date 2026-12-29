@@ -126,6 +126,10 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
     if oral_polish_model_env:
         config.oral_polish_model = oral_polish_model_env.strip()
 
+    polisher_idle_unload_env = environ.get("MACOSASR_POLISHER_IDLE_UNLOAD_SECONDS")
+    if polisher_idle_unload_env:
+        config.polisher_idle_unload_seconds = max(0.0, float(polisher_idle_unload_env))
+
     output_lang_env = environ.get("MACOSASR_OUTPUT_LANGUAGE")
     if output_lang_env is not None:
         normalized_out = normalize_output_language(output_lang_env)

@@ -1629,6 +1629,7 @@ class OralPolisher:
         self._repair_prefix_caches: dict[str, tuple[list[tuple[Any, Any]], str]] = {}
         self._last_activity_at: float | None = None
         self._last_hit_eos: bool = True
+        self._metal_warmed_model_id: str | None = None
 
     @property
     def is_loaded(self) -> bool:
@@ -1690,7 +1691,7 @@ class OralPolisher:
             logger.debug("oral_polisher warm_touch skipped", exc_info=True)
             return {"touched": False, "elapsed_ms": (time.perf_counter() - t0) * 1000.0, "mode": "error"}
 
-    def unload(self) -> None:
+    def unload(self, *, reason: str = "") -> None:
         had_model = self._model is not None
         self._model = None
         self._tokenizer = None
@@ -1707,7 +1708,10 @@ class OralPolisher:
                 mx.clear_cache()
             except Exception:
                 pass
-            logger.info("oral_polisher unloaded")
+            if reason:
+                logger.info("oral_polisher unloaded reason=%s", reason)
+            else:
+                logger.info("oral_polisher unloaded")
 
     def preload_if_cached(
         self,
@@ -1819,14 +1823,17 @@ class OralPolisher:
         return True
 
     def _prepare_prefix_cache_and_warmup(self) -> None:
-        """Pre-evaluate system + few-shot KV states once and compile Metal kernels."""
+        """Pre-evaluate system + few-shot KV states once and compile Metal kernels on first load."""
         try:
             entry = self._ensure_mode_prefix_cache("polish")
             if entry is None:
                 return
             self._prefix_cache_states, self._prompt_suffix = entry
-            # Warm up the 1-pass copy-speculative path so Metal shaders are compiled before utterance #1.
-            self._generate_copy_speculative("测试预热句子。", max_tokens=16)
+            # Metal shaders stay compiled for the process lifetime across idle unloads;
+            # skip redundant dummy generation when reloading the same model.
+            if self._metal_warmed_model_id != self._model_id:
+                self._generate_copy_speculative("测试预热句子。", max_tokens=16)
+                self._metal_warmed_model_id = self._model_id
         except Exception:
             self._prefix_cache_states = None
             self._prompt_suffix = None

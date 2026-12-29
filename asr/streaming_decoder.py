@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from typing import Any
+from typing import Any, Callable
 import weakref
 
 import numpy as np
@@ -54,10 +54,20 @@ class _PromptKVEntry:
     prefix_kv_states: list[tuple[Any, Any]]
 
 
-# Module-level bounded LRU cache per model: retains only the active system prompt and
-# the zero-prompt echo-recovery KV entry, and auto-evicts on model garbage collection.
+# Module-level scan-resistant bounded cache per model (auto-evicts on model GC):
+# - Empty prompt ("") recovery entry: preserved per language, never evicted by normal prompts.
+# - Reusable baseline prompts (hotwords + window context, without transient `前文：`):
+#   true-LRU bounded to `_PROMPT_KV_CACHE_MAX_BASELINES` so hot session re-entries and
+#   alternating between active apps hit the cache without rebuilding.
+# - Transient previous-final prompts (containing `前文：`): bounded to 1 slot so per-sentence
+#   history updates replace each other instead of evicting reusable baseline prompts.
 _PROMPT_KV_CACHE: dict[int, dict[tuple[str | None, str], _PromptKVEntry]] = {}
-_PROMPT_KV_CACHE_MAX_PER_MODEL = 2
+_PROMPT_KV_CACHE_MAX_BASELINES = 2
+_PROMPT_KV_CACHE_MAX_TRANSIENT = 1
+
+
+def _is_transient_previous_final_prompt(norm_sys: str) -> bool:
+    return bool(norm_sys) and ("\n前文：" in norm_sys or norm_sys.startswith("前文："))
 
 
 def _unwrap_qwen3_model(model: Any) -> Any | None:
@@ -105,8 +115,9 @@ def warm_up_session_for_streaming(
     warm_encoder: bool = False,
     touch_decoder_if_cached: bool = False,
     encoder_frames: int = 20,
+    should_yield: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
-    """On-demand, single-shot session warmup on the MLX worker thread.
+    """On-demand, single-shot ASR session warmup on the MLX worker thread.
 
     1. Pre-builds Layer 1 static system-prompt KV (covering hotwords + fresh window/cursor
        context) during the natural pre-speech / first-450ms window so the first partial hits
@@ -115,10 +126,12 @@ def warm_up_session_for_streaming(
        mel slice (default 20 frames ≈ 0.2s) and touches Decoder weights even on a prompt-KV hit
        so macOS-paged/compressed model weights and Metal buffers fault back into hot unified
        memory before real speech triggers the first partial.
+    3. Checks ``should_yield`` between Step 1 and Step 2 so real speech or session stop that
+       arrives while Step 1 is paging weights in immediately preempts dummy encoder work.
     """
     inner = _unwrap_qwen3_model(model)
     if inner is None:
-        return {"prompt_kv": "unsupported", "encoder": False, "decoder_touch": False, "elapsed_ms": 0.0}
+        return {"prompt_kv": "unsupported", "encoder": False, "decoder_touch": False, "yielded": False, "elapsed_ms": 0.0}
 
     import mlx.core as mx
 
@@ -134,28 +147,36 @@ def warm_up_session_for_streaming(
 
     encoder_ran = False
     decoder_touched = False
+    yielded = False
     if warm_encoder:
-        frames = max(16, int(encoder_frames))
-        fe = getattr(inner, "_feature_extractor", None)
-        n_mels = int(getattr(fe, "feature_size", 128) or 128)
-        mel = mx.zeros((1, n_mels, frames), dtype=mx.float32)
-        feat = inner.get_audio_features(mel, None)
-        mx.eval(feat)
-        encoder_ran = True
-        if touch_decoder_if_cached and was_cached and prompt_entry is not None:
-            # Prompt KV was already cached, so building it did not run the Decoder layers;
-            # run a minimal 1-pass suffix forward to page cold Decoder weights back in.
-            touch_embeds = prompt_entry.suffix_embeds[None, :1, :]
-            cache = _clone_kv_cache(inner, prompt_entry.prefix_kv_states)
-            hidden = inner.model(inputs_embeds=touch_embeds, cache=cache)
-            mx.eval(hidden)
-            decoder_touched = True
+        if should_yield is not None and should_yield():
+            yielded = True
+        else:
+            frames = max(16, int(encoder_frames))
+            fe = getattr(inner, "_feature_extractor", None)
+            n_mels = int(getattr(fe, "feature_size", 128) or 128)
+            mel = mx.zeros((1, n_mels, frames), dtype=mx.float32)
+            feat = inner.get_audio_features(mel, None)
+            mx.eval(feat)
+            encoder_ran = True
+            if touch_decoder_if_cached and was_cached and prompt_entry is not None:
+                if should_yield is not None and should_yield():
+                    yielded = True
+                else:
+                    # Prompt KV was already cached, so building it did not run the Decoder layers;
+                    # run a minimal 1-pass suffix forward to page cold Decoder weights back in.
+                    touch_embeds = prompt_entry.suffix_embeds[None, :1, :]
+                    cache = _clone_kv_cache(inner, prompt_entry.prefix_kv_states)
+                    hidden = inner.model(inputs_embeds=touch_embeds, cache=cache)
+                    mx.eval(hidden)
+                    decoder_touched = True
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return {
         "prompt_kv": prompt_status,
         "encoder": encoder_ran,
         "decoder_touch": decoder_touched,
+        "yielded": yielded,
         "elapsed_ms": elapsed_ms,
     }
 
@@ -236,6 +257,9 @@ def _get_or_build_prompt_kv(
     if isinstance(model_cache, dict):
         cached = model_cache.get(sub_key)
         if cached is not None and cached.key == entry_key:
+            # Refresh LRU recency on hit.
+            model_cache.pop(sub_key, None)
+            model_cache[sub_key] = cached
             return cached
 
     prefix_ids, suffix_ids = _build_prompt_parts(inner, language, system_prompt)
@@ -264,10 +288,25 @@ def _get_or_build_prompt_kv(
             weakref.finalize(inner, _PROMPT_KV_CACHE.pop, model_key, None)
         except TypeError:
             pass
-    if len(model_cache) >= _PROMPT_KV_CACHE_MAX_PER_MODEL and sub_key not in model_cache:
-        # Preserve the empty-prompt recovery entry when evicting older dynamic prompts.
-        evict_key = next((k for k in model_cache if k[1] != ""), next(iter(model_cache)))
-        model_cache.pop(evict_key, None)
+    if sub_key in model_cache:
+        model_cache.pop(sub_key, None)
+    elif norm_sys == "":
+        # Preserve at most one empty-prompt recovery entry per language (replace same key only).
+        pass
+    elif _is_transient_previous_final_prompt(norm_sys):
+        # Transient per-sentence `前文：` prompts share a bounded slot and never evict baselines.
+        transient_keys = [k for k in model_cache if _is_transient_previous_final_prompt(k[1])]
+        while len(transient_keys) >= _PROMPT_KV_CACHE_MAX_TRANSIENT:
+            evict_key = transient_keys.pop(0)
+            model_cache.pop(evict_key, None)
+    else:
+        baseline_keys = [
+            k for k in model_cache
+            if k[1] != "" and not _is_transient_previous_final_prompt(k[1])
+        ]
+        while len(baseline_keys) >= _PROMPT_KV_CACHE_MAX_BASELINES:
+            evict_key = baseline_keys.pop(0)
+            model_cache.pop(evict_key, None)
     model_cache[sub_key] = entry
     return entry
 

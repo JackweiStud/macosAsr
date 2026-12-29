@@ -44,20 +44,24 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
         cfg = AsrConfig()
         self.assertTrue(cfg.session_warmup_enabled)
         self.assertEqual(cfg.session_warmup_idle_seconds, 30.0)
+        self.assertEqual(cfg.polisher_idle_unload_seconds, 300.0)
         self.assertIn("session_warmup=True", cfg.log_summary())
         self.assertIn("session_warmup_idle=30s", cfg.log_summary())
+        self.assertIn("polisher_idle_unload=300s", cfg.log_summary())
 
         apply_env_overrides(
             cfg,
             {
                 "MACOSASR_SESSION_WARMUP": "0",
                 "MACOSASR_SESSION_WARMUP_IDLE_SECONDS": "45",
+                "MACOSASR_POLISHER_IDLE_UNLOAD_SECONDS": "180",
             },
         )
         self.assertFalse(cfg.session_warmup_enabled)
         self.assertEqual(cfg.session_warmup_idle_seconds, 45.0)
+        self.assertEqual(cfg.polisher_idle_unload_seconds, 180.0)
 
-    def test_session_warmup_is_oneshot_per_session_and_yields_to_ready_real_speech(self) -> None:
+    def test_session_warmup_is_oneshot_asr_only_and_yields_to_real_speech(self) -> None:
         cfg = AsrConfig(
             sample_rate=100,
             input_block_seconds=0.1,
@@ -88,39 +92,57 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
                 polisher_touches.append(True)
                 return {"touched": True, "elapsed_ms": 12.0, "mode": "polish"}
 
-            def unload(self) -> None:
+            def unload(self, *, reason: str = "") -> None:
                 pass
 
         engine._polisher = _StubPolisher()  # type: ignore[assignment]
 
-        def _fake_warm(model, config, *, warm_encoder=False, touch_decoder_if_cached=False, encoder_frames=20):
+        def _fake_warm(
+            model,
+            config,
+            *,
+            warm_encoder=False,
+            touch_decoder_if_cached=False,
+            encoder_frames=20,
+            should_yield=None,
+        ):
             warm_calls.append({
                 "warm_encoder": warm_encoder,
                 "touch_decoder_if_cached": touch_decoder_if_cached,
                 "encoder_frames": encoder_frames,
+                "has_should_yield": callable(should_yield),
             })
-            return {"prompt_kv": "built", "encoder": warm_encoder, "decoder_touch": False, "elapsed_ms": 15.0}
+            yielded = bool(warm_encoder and callable(should_yield) and should_yield())
+            return {
+                "prompt_kv": "built",
+                "encoder": warm_encoder and not yielded,
+                "decoder_touch": False,
+                "yielded": yielded,
+                "elapsed_ms": 15.0,
+            }
 
         with (
             patch("asr.partial_engine.supports_native_streaming", return_value=True),
             patch("asr.partial_engine.has_cached_prompt_kv", return_value=False),
             patch("asr.partial_engine.warm_up_session_for_streaming", side_effect=_fake_warm),
         ):
-            # Case 1: Idle recovery with no speech ready -> warms Prompt KV + AudioEncoder + Polisher ONCE.
+            # Case 1: Idle recovery with no speech ready -> warms ASR Prompt KV + AudioEncoder ONCE,
+            # and NEVER synchronously blocks hotkey-start on OralPolisher.warm_touch.
             engine.set_listening(True)
             engine.request_session_warmup()
             engine._maybe_run_pending_session_warmup()
             self.assertEqual(len(warm_calls), 1)
             self.assertTrue(warm_calls[0]["warm_encoder"])
-            self.assertEqual(len(polisher_touches), 1)
+            self.assertTrue(warm_calls[0]["has_should_yield"])
+            self.assertEqual(polisher_touches, [])
 
             # Calling again in the same session MUST NOT repeat warmup per utterance.
             engine.request_session_warmup()
             engine._maybe_run_pending_session_warmup()
             self.assertEqual(len(warm_calls), 1)
-            self.assertEqual(len(polisher_touches), 1)
+            self.assertEqual(polisher_touches, [])
 
-            # Case 2: New session where real speech is ALREADY ready -> yields encoder & polisher touch!
+            # Case 2: New session where real speech is ALREADY ready -> skips dummy encoder too.
             engine.set_listening(False)
             engine._last_asr_activity_at = time.perf_counter() - 120.0
             engine.set_listening(True)
@@ -129,9 +151,222 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
             engine.request_session_warmup()
             engine._maybe_run_pending_session_warmup()
             self.assertEqual(len(warm_calls), 2)
-            # Real speech priority: prompt KV built (needed by u=1 anyway), dummy encoder & polisher skipped!
             self.assertFalse(warm_calls[1]["warm_encoder"])
-            self.assertEqual(len(polisher_touches), 1)
+            self.assertEqual(polisher_touches, [])
+
+            # Case 3: Real speech arrives DURING Step 1 (Prompt KV) -> should_yield preempts Step 2 encoder!
+            def _fake_warm_speech_arrives_midway(
+                model,
+                config,
+                *,
+                warm_encoder=False,
+                touch_decoder_if_cached=False,
+                encoder_frames=20,
+                should_yield=None,
+            ):
+                # Simulate speech arriving while Step 1 was building Prompt KV.
+                for i in range(4):
+                    engine._audio_queue.put_nowait(AudioBlock(np.ones(10, dtype=np.float32) * 0.2, captured_at=20.0 + i * 0.1))
+                yielded = bool(warm_encoder and callable(should_yield) and should_yield())
+                return {
+                    "prompt_kv": "built",
+                    "encoder": warm_encoder and not yielded,
+                    "decoder_touch": False,
+                    "yielded": yielded,
+                    "elapsed_ms": 25.0,
+                }
+
+            engine.set_listening(False)
+            engine._last_asr_activity_at = time.perf_counter() - 120.0
+            engine.set_listening(True)
+            with (
+                patch("asr.partial_engine.warm_up_session_for_streaming", side_effect=_fake_warm_speech_arrives_midway),
+                self.assertLogs("asr.partial_engine", level="INFO") as logs,
+            ):
+                engine.request_session_warmup()
+                engine._maybe_run_pending_session_warmup()
+            joined = "\n".join(logs.output)
+            self.assertIn("encoder=False", joined)
+            self.assertIn("skipped_for_speech=True", joined)
+            self.assertEqual(polisher_touches, [])
+
+    def test_idle_polisher_unloads_only_when_idle_and_skips_redundant_metal_warmup_on_reload(self) -> None:
+        cfg = AsrConfig(polisher_idle_unload_seconds=300.0, oral_polish_enabled=True)
+        engine = PartialEngine(cfg, _RecordingCallback())
+        unload_reasons: list[str] = []
+
+        class _IdlePolisher:
+            def __init__(self) -> None:
+                self.is_loaded = True
+                self.idle = 250.0
+
+            def idle_seconds(self) -> float:
+                return self.idle
+
+            def unload(self, *, reason: str = "") -> None:
+                unload_reasons.append(reason)
+                self.is_loaded = False
+
+        stub = _IdlePolisher()
+        engine._polisher = stub  # type: ignore[assignment]
+
+        # Below threshold -> stays resident.
+        engine._maybe_unload_idle_polisher()
+        self.assertTrue(stub.is_loaded)
+        self.assertEqual(unload_reasons, [])
+
+        # Above threshold while actively listening -> MUST NOT unload mid-session.
+        stub.idle = 350.0
+        engine.set_listening(True)
+        engine._maybe_unload_idle_polisher()
+        self.assertTrue(stub.is_loaded)
+        self.assertEqual(unload_reasons, [])
+
+        # Idle threshold disabled (<= 0) -> never unloads.
+        engine.set_listening(False)
+        cfg.polisher_idle_unload_seconds = 0.0
+        engine._maybe_unload_idle_polisher()
+        self.assertTrue(stub.is_loaded)
+
+        # Not listening and idle >= threshold -> unloads cleanly with reason.
+        cfg.polisher_idle_unload_seconds = 300.0
+        engine._maybe_unload_idle_polisher()
+        self.assertFalse(stub.is_loaded)
+        self.assertEqual(len(unload_reasons), 1)
+        self.assertIn("idle(", unload_reasons[0])
+
+        # Verify OralPolisher skips redundant dummy Metal generation on same-model reload.
+        from asr.oral_polisher import OralPolisher
+
+        dummy_gen_calls: list[str] = []
+        pol = OralPolisher()
+        pol._model_id = "mlx-community/Qwen3-1.7B-4bit"
+        pol._ensure_mode_prefix_cache = lambda mode: ([(object(), object())], "<END>")  # type: ignore[method-assign]
+        pol._generate_copy_speculative = lambda text, max_tokens=16: (dummy_gen_calls.append(text), "")[1]  # type: ignore[method-assign]
+
+        pol._prepare_prefix_cache_and_warmup()
+        self.assertEqual(len(dummy_gen_calls), 1)
+        pol.unload(reason="idle(300s)")
+        pol._model_id = "mlx-community/Qwen3-1.7B-4bit"
+        pol._prepare_prefix_cache_and_warmup()
+        # Same model reload keeps Metal shaders warmed -> no duplicate dummy decode!
+        self.assertEqual(len(dummy_gen_calls), 1)
+
+    def test_prompt_kv_cache_is_scan_resistant_against_previous_final_prompts(self) -> None:
+        from asr.streaming_decoder import (
+            _PROMPT_KV_CACHE,
+            _get_or_build_prompt_kv,
+            has_cached_prompt_kv,
+            warm_up_session_for_streaming,
+        )
+
+        encoder_calls: list[int] = []
+
+        class _FakeInner:
+            class _AudioCfg:
+                n_window_infer = 800
+
+            class _Cfg:
+                support_languages = ["chinese", "english"]
+                audio_config = None
+
+            class _FeatureExtractor:
+                feature_size = 128
+
+            class _Tok:
+                def encode(self, s: str):
+                    return [1, 2]
+
+            def __init__(self) -> None:
+                self.config = self._Cfg()
+                self.config.audio_config = self._AudioCfg()
+                self._feature_extractor = self._FeatureExtractor()
+                self._tokenizer = self._Tok()
+                self.model = type("_M", (), {
+                    "__call__": lambda self, inputs_embeds=None, cache=None: inputs_embeds,
+                    "embed_tokens": lambda self, arr: arr,
+                })()
+
+            def make_cache(self):
+                return []
+
+            def get_audio_features(self, mel, _mask):
+                encoder_calls.append(1)
+                return mel
+
+            def _build_prompt(self, language=None, context=None):
+                return f"{language}|{context}|<|audio_pad|>"
+
+        inner = _FakeInner()
+        _PROMPT_KV_CACHE.pop(id(inner), None)
+        try:
+            class _FakeMx:
+                int32 = "int32"
+                float32 = "float32"
+
+                @staticmethod
+                def array(val, dtype=None):
+                    return val
+
+                @staticmethod
+                def zeros(shape, dtype=None):
+                    return shape
+
+                @staticmethod
+                def eval(*_args):
+                    pass
+
+            with (
+                patch.dict("sys.modules", {"mlx": type("_P", (), {"core": _FakeMx})(), "mlx.core": _FakeMx}),
+                patch("asr.streaming_decoder._snapshot_kv_cache", return_value=[]),
+            ):
+                base_codex = "常用术语：macosAsr\n当前窗口：Codex"
+                base_chrome = "常用术语：macosAsr\n当前窗口：Chrome"
+                # Seed empty recovery + 2 active app baselines.
+                _get_or_build_prompt_kv(inner, "Chinese", "")
+                _get_or_build_prompt_kv(inner, "Chinese", base_codex)
+                _get_or_build_prompt_kv(inner, "Chinese", base_chrome)
+
+                # Now simulate 5 sentences with unique `前文：` transient prompts.
+                for idx in range(5):
+                    _get_or_build_prompt_kv(inner, "Chinese", f"{base_codex}\n前文：第{idx}句内容")
+
+                # Empty recovery and BOTH app baselines must still be hot in cache!
+                self.assertTrue(has_cached_prompt_kv(inner, "Chinese", ""))
+                self.assertTrue(has_cached_prompt_kv(inner, "Chinese", base_codex))
+                self.assertTrue(has_cached_prompt_kv(inner, "Chinese", base_chrome))
+                # Only the most recent transient `前文：` entry is retained (no unbounded growth).
+                self.assertTrue(has_cached_prompt_kv(inner, "Chinese", f"{base_codex}\n前文：第4句内容"))
+                self.assertFalse(has_cached_prompt_kv(inner, "Chinese", f"{base_codex}\n前文：第0句内容"))
+                self.assertEqual(len(_PROMPT_KV_CACHE[id(inner)]), 4)
+
+                # Direct test of warm_up_session_for_streaming yielding before dummy encoder.
+                cfg = AsrConfig(language="Chinese", system_prompt=base_codex)
+                res_yielded = warm_up_session_for_streaming(
+                    inner,
+                    cfg,
+                    warm_encoder=True,
+                    touch_decoder_if_cached=True,
+                    should_yield=lambda: True,
+                )
+                self.assertEqual(res_yielded["prompt_kv"], "hit")
+                self.assertFalse(res_yielded["encoder"])
+                self.assertTrue(res_yielded["yielded"])
+                self.assertEqual(encoder_calls, [])
+
+                res_ran = warm_up_session_for_streaming(
+                    inner,
+                    cfg,
+                    warm_encoder=True,
+                    touch_decoder_if_cached=False,
+                    should_yield=lambda: False,
+                )
+                self.assertEqual(res_ran["prompt_kv"], "hit")
+                self.assertTrue(res_ran["encoder"])
+                self.assertFalse(res_ran["yielded"])
+                self.assertEqual(encoder_calls, [1])
+        finally:
+            _PROMPT_KV_CACHE.pop(id(inner), None)
 
     def test_two_stage_speculative_prefetch_defers_polish_on_long_thinking_pause_and_reuses_asr(self) -> None:
         cb = _RecordingCallback()

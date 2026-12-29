@@ -108,6 +108,7 @@ class AsrConfig:
     oral_polish_enabled: bool = False  # 默认关闭（0 内存）；开启后规则快洗 + 本地 LLM 语义顺稿 + 强守卫
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
+    polisher_idle_unload_seconds: float = 300.0  # 非听写空闲超此时长自动释放顺稿/翻译模型（<=0 禁用），避免被换入 Swap
     hf_endpoint_mode: str = "auto"  # "auto" | "official" | "mirror"（国内自动切 hf-mirror.com）
 
     def __post_init__(self) -> None:
@@ -231,5 +232,6 @@ class AsrConfig:
             f"min_final_chars={self.min_final_chars} "
             f"filter_fillers={self.filter_fillers} "
             f"oral_polish={self.oral_polish_enabled} "
+            f"polisher_idle_unload={self.polisher_idle_unload_seconds:.0f}s "
             f"speculative_prefetch={self.speculative_final_prefetch_enabled}"
         )

@@ -727,6 +727,7 @@ class PartialEngine:
                 self._maybe_warn_silent_mic()
                 if not self.is_listening():
                     if self._control_queue.empty():
+                        self._maybe_unload_idle_polisher()
                         self._wake_event.wait(timeout=0.25)
                         self._wake_event.clear()
                     continue
@@ -816,6 +817,14 @@ class PartialEngine:
                     # subsequent accepted block on which to carry a gap marker.
                     utterance.audio_incomplete |= self._gap_pending
                     self._finalize_utterance(utterance, force_short=True, reason="flush")
+                elif not self.is_listening() and self._model is not None and supports_native_streaming(self._model):
+                    # Release transient Metal scratch pool right at session end even when
+                    # the final utterance already settled before stop, keeping weights & KV hot.
+                    try:
+                        import mlx.core as mx
+                        mx.clear_cache()
+                    except Exception:
+                        pass
                 if self._dropped_blocks or self._input_overflows:
                     logger.warning("audio_loss dropped_blocks=%d input_overflows=%d",
                                    self._dropped_blocks, self._input_overflows)
@@ -876,6 +885,26 @@ class PartialEngine:
             # 1B：每句定稿释放后复位 Silero 隐状态（句末已经历 0.65~1.5s 静音），防止长会话数值漂移。
             self._vad.reset()
 
+    def _maybe_unload_idle_polisher(self) -> None:
+        """Worker only: release post-processor LLM weights after prolonged idle to avoid swap thrashing."""
+        if self.is_listening() or self._flush_in_progress():
+            return
+        threshold = float(self._config.polisher_idle_unload_seconds)
+        if threshold <= 0.0:
+            return
+        if not bool(getattr(self._polisher, "is_loaded", False)):
+            return
+        idle_fn = getattr(self._polisher, "idle_seconds", None)
+        if not callable(idle_fn):
+            return
+        idle_s = idle_fn()
+        if idle_s is None or idle_s < threshold:
+            return
+        try:
+            self._polisher.unload(reason=f"idle({idle_s:.0f}s)")
+        except TypeError:
+            self._polisher.unload()
+
     def _maybe_run_pending_session_warmup(self) -> None:
         with self._lock:
             seq = self._pending_session_warmup_seq
@@ -885,15 +914,15 @@ class PartialEngine:
         self._run_session_warmup(seq)
 
     def _run_session_warmup(self, session_seq: int) -> None:
-        """Warm Layer 1 Prompt KV and (when idle) AudioEncoder on the MLX worker thread.
+        """Warm ASR Layer 1 Prompt KV and (when idle) AudioEncoder on the MLX worker thread.
 
         Speech-first design:
         - Runs at most once per listening session (never per utterance, never background polling).
-        - Drains queued audio first so we can check whether real speech is already ready to decode.
-        - If Layer 1 Prompt KV for the fresh session_context is missing, building it now pays zero
-          extra work because the upcoming first partial requires that exact KV anyway.
-        - Dummy AudioEncoder / Decoder-weight touch ONLY runs when idle >= threshold AND real
-          speech has not yet reached the first-partial threshold (so real speech always wins).
+        - Strictly owns ASR readiness ONLY: never synchronously touches OralPolisher on the
+          session-start critical path, because post-processing is not needed until sentence end
+          and paging a second 1.7B model in at hotkey-press freezes live audio capture.
+        - Drains queued audio before AND between Prompt KV and dummy AudioEncoder steps so real
+          speech or session stop immediately preempts dummy encoder work.
         """
         cfg = self._config
         if not cfg.session_warmup_enabled or self._model is None:
@@ -912,16 +941,22 @@ class PartialEngine:
             )
             self._session_warmed_seq = session_seq
 
+        def _speech_or_stop_ready() -> bool:
+            self._drain_audio_blocks()
+            with self._lock:
+                if not self._listening or self._session_seq != session_seq or self._catching_up:
+                    return True
+                utt = self._utterance
+                return (
+                    utt is not None
+                    and self._has_min_partial_audio(utt, self._audio_seconds(utt.blocks))
+                )
+
         # Drain any frames already captured while mic opened so real speech priority is accurate.
-        self._drain_audio_blocks()
+        speech_ready = _speech_or_stop_ready()
         with self._lock:
             if not self._listening or self._session_seq != session_seq:
                 return
-            utterance = self._utterance
-            speech_ready = (
-                utterance is not None
-                and self._has_min_partial_audio(utterance, self._audio_seconds(utterance.blocks))
-            )
 
         idle_threshold = max(0.0, float(cfg.session_warmup_idle_seconds))
         needs_idle_recovery = idle_s >= idle_threshold
@@ -943,85 +978,54 @@ class PartialEngine:
         prompt_cached = has_cached_prompt_kv(self._model, cfg.language, cfg.system_prompt or None)
         warm_encoder = needs_idle_recovery and not speech_ready
 
-        polisher_idle_fn = getattr(self._polisher, "idle_seconds", None)
-        polisher_cache_fn = getattr(self._polisher, "has_active_prefix_cache", None)
-        polisher_loaded = bool(getattr(self._polisher, "is_loaded", False))
-        polisher_idle_s = polisher_idle_fn() if callable(polisher_idle_fn) else None
-        polisher_cache_missing = (
-            polisher_loaded
-            and callable(polisher_cache_fn)
-            and not bool(polisher_cache_fn(cfg))
-        )
-        needs_polisher_warm = (
-            cfg.requires_post_processor_llm
-            and polisher_loaded
-            and not speech_ready
-            and (
-                needs_idle_recovery
-                or polisher_cache_missing
-                or (polisher_idle_s is not None and polisher_idle_s >= idle_threshold)
+        # Fast-path hit: prompt KV is already hot and no idle encoder recovery is needed.
+        if prompt_cached and not warm_encoder:
+            logger.info(
+                "session_warmup idle_s=%.1f prompt_kv=hit encoder=False decoder_touch=False polisher_warm=False polisher_ms=0.0 skipped_for_speech=%s elapsed_ms=0.0",
+                idle_s,
+                bool(needs_idle_recovery and speech_ready),
             )
-        )
-
-        # Skip completely if prompt KV is already hot and neither ASR nor polisher needs idle recovery.
-        if prompt_cached and not warm_encoder and not needs_polisher_warm:
-            if needs_idle_recovery and speech_ready:
-                logger.info(
-                    "session_warmup idle_s=%.1f prompt_kv=hit encoder=False polisher_warm=False skipped_for_speech=True elapsed_ms=0.0",
-                    idle_s,
-                )
             return
 
-        asr_result: dict[str, object] = {"prompt_kv": "hit" if prompt_cached else "skipped", "encoder": False, "decoder_touch": False, "elapsed_ms": 0.0}
+        asr_result: dict[str, object] = {
+            "prompt_kv": "hit" if prompt_cached else "skipped",
+            "encoder": False,
+            "decoder_touch": False,
+            "yielded": False,
+            "elapsed_ms": 0.0,
+        }
         if not prompt_cached or warm_encoder:
             try:
-                asr_result = warm_up_session_for_streaming(
-                    self._model,
-                    cfg,
-                    warm_encoder=warm_encoder,
-                    touch_decoder_if_cached=warm_encoder,
-                    encoder_frames=cfg.session_warmup_encoder_frames,
-                )
+                try:
+                    asr_result = warm_up_session_for_streaming(
+                        self._model,
+                        cfg,
+                        warm_encoder=warm_encoder,
+                        touch_decoder_if_cached=warm_encoder,
+                        encoder_frames=cfg.session_warmup_encoder_frames,
+                        should_yield=_speech_or_stop_ready if warm_encoder else None,
+                    )
+                except TypeError:
+                    asr_result = warm_up_session_for_streaming(
+                        self._model,
+                        cfg,
+                        warm_encoder=warm_encoder,
+                        touch_decoder_if_cached=warm_encoder,
+                        encoder_frames=cfg.session_warmup_encoder_frames,
+                    )
                 if asr_result.get("prompt_kv") == "built" or asr_result.get("encoder") or asr_result.get("decoder_touch"):
                     self._last_asr_activity_at = time.perf_counter()
             except Exception:
                 logger.debug("session_warmup ASR step failed; continuing with normal decode", exc_info=True)
 
-        # Re-check live audio BEFORE touching OralPolisher so real speech always takes priority.
-        polisher_touched = False
-        polisher_ms = 0.0
-        polisher_skipped_for_speech = False
-        if needs_polisher_warm:
-            self._drain_audio_blocks()
-            with self._lock:
-                still_listening = self._listening and self._session_seq == session_seq
-                utt = self._utterance
-                speech_arrived = (
-                    utt is not None
-                    and self._has_min_partial_audio(utt, self._audio_seconds(utt.blocks))
-                )
-            if still_listening and not speech_arrived:
-                warm_touch_fn = getattr(self._polisher, "warm_touch", None)
-                if callable(warm_touch_fn):
-                    try:
-                        pres = warm_touch_fn(cfg)
-                        polisher_touched = bool(pres.get("touched", False))
-                        polisher_ms = float(pres.get("elapsed_ms", 0.0))
-                    except Exception:
-                        logger.debug("session_warmup polisher touch failed", exc_info=True)
-            elif speech_arrived:
-                polisher_skipped_for_speech = True
-
         logger.info(
-            "session_warmup idle_s=%.1f prompt_kv=%s encoder=%s decoder_touch=%s polisher_warm=%s polisher_ms=%.1f skipped_for_speech=%s elapsed_ms=%.1f",
+            "session_warmup idle_s=%.1f prompt_kv=%s encoder=%s decoder_touch=%s polisher_warm=False polisher_ms=0.0 skipped_for_speech=%s elapsed_ms=%.1f",
             idle_s,
             asr_result.get("prompt_kv", "none"),
             bool(asr_result.get("encoder", False)),
             bool(asr_result.get("decoder_touch", False)),
-            polisher_touched,
-            polisher_ms,
-            bool((needs_idle_recovery and speech_ready) or polisher_skipped_for_speech),
-            float(asr_result.get("elapsed_ms", 0.0)) + polisher_ms,
+            bool((needs_idle_recovery and speech_ready) or asr_result.get("yielded", False)),
+            float(asr_result.get("elapsed_ms", 0.0)),
         )
 
     def _run_recalibrate_noise(self) -> None:
