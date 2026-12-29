@@ -51,6 +51,7 @@ except ImportError:  # pragma: no cover
     sd = None
 
 logger = logging.getLogger(__name__)
+_UNSET_DEVICE = object()
 
 
 def _prepare_final(text: str, cfg: AsrConfig) -> str:
@@ -255,7 +256,11 @@ class PartialEngine:
         self._silent_seconds = 0.0
         self._next_zero_check = 4.0
         self._recovering_since: float | None = None
+        self._recovering_reason: str = ""
         self._last_signal_at = 0.0
+        self._digital_silence_device = False
+        self._after_signal_zero_logged = False
+        self._opened_device: object = _UNSET_DEVICE
         self._mic_open_attempts = 3
         self._mic_open_retry_seconds = 0.4
         self._listen_started_at = 0.0
@@ -344,7 +349,9 @@ class PartialEngine:
                 self._silent_seconds = 0.0
                 self._next_zero_check = 4.0
                 self._recovering_since = None
+                self._recovering_reason = ""
                 self._last_signal_at = 0.0
+                self._after_signal_zero_logged = False
                 self._session_seq += 1
                 self._session_utterance_count = 0
                 self._pause_samples = None
@@ -487,6 +494,7 @@ class PartialEngine:
     def input_device_changed(self) -> None:
         """Coalesce CoreAudio route notifications. Never switch an explicit device."""
         if self._config.device is None:
+            self._digital_silence_device = False
             self._route_changed.set()
             self._wake_event.set()
 
@@ -523,10 +531,15 @@ class PartialEngine:
         with self._stream_lock:
             if self._stream is not None:
                 return
+            current_device = self._config.device
+            if self._opened_device is not _UNSET_DEVICE and self._opened_device != current_device:
+                self._digital_silence_device = False
             if self._route_changed.is_set():
                 self._route_changed.clear()
+                self._digital_silence_device = False
                 self._refresh_audio_devices()
             self._start_input_stream()
+            self._opened_device = current_device
 
     def _start_input_stream(self) -> None:
         last_error: Exception | None = None
@@ -1217,23 +1230,57 @@ class PartialEngine:
             if self._last_signal_at >= self._recovering_since:
                 logger.info("mic_signal_restored elapsed_s=%.2f", now - self._recovering_since)
                 self._recovering_since = None
+                self._recovering_reason = ""
                 self._mic_silent_warned = False
                 self._callback.on_warning("Microphone signal restored.", "mic_recovered")
             elif no_audio and now - self._recovering_since >= 3.0:
                 raise RuntimeError("No microphone data after reconnect. Check the input device and restart dictation.")
-            # A muted input may continue sending zeros. Do not reopen it in a loop.
+            elif (
+                not no_audio
+                and self._recovering_reason == "zero_samples"
+                and not self._digital_silence_device
+                and self._silent_seconds + 1e-9 >= 2.0
+            ):
+                # Reopening succeeded with live callbacks yet still delivers exact zeros:
+                # this input hardware/DSP uses a digital silence gate (or hardware mute).
+                self._digital_silence_device = True
+                logger.info(
+                    "mic_zero_check phase=after_reopen zero_s=%.2f input=%s action=mark_digital_silence",
+                    self._silent_seconds,
+                    "default" if self._config.device is None else "pinned",
+                )
+            # A muted or noise-gated input may continue sending zeros. Do not reopen it in a loop.
             return
         if not changed and (self._mic_silent_warned or not (no_audio or silent)):
             return
         if not changed and not no_audio:
+            has_signal = self._last_signal_at > 0.0
+            if has_signal:
+                # Same open stream already delivered live audio and callbacks are still on time
+                # with no route change. Exact digital zeros here indicate a hardware noise gate /
+                # Voice Isolation / Bluetooth DTX rather than a dead stream.
+                if self._silent_seconds + 1e-9 >= 8.0 and not self._after_signal_zero_logged:
+                    self._after_signal_zero_logged = True
+                    self._digital_silence_device = True
+                    logger.info(
+                        "mic_zero_check phase=after_signal zero_s=%.2f input=%s action=ignore_digital_silence",
+                        self._silent_seconds,
+                        "default" if self._config.device is None else "pinned",
+                    )
+                self._next_zero_check = self._silent_seconds + 4.0
+                return
+            if self._digital_silence_device:
+                # Current input device was already observed delivering valid digital silence on
+                # this route; wait quietly for speech while keeping no_callback/route recovery live.
+                self._next_zero_check = self._silent_seconds + 4.0
+                return
             # A healthy stream can supply digital silence. Probe only on the
             # worker, and never infer a pinned input's state from the default.
             muted = default_input_muted() if self._config.device is None else None
             reopen = muted is not True and self._silent_seconds + 1e-9 >= 8.0
             if self._next_zero_check == 4.0 or reopen:
                 logger.info(
-                    "mic_zero_check phase=%s zero_s=%.2f input=%s muted=%s action=%s",
-                    "startup" if not self._last_signal_at else "after_signal",
+                    "mic_zero_check phase=startup zero_s=%.2f input=%s muted=%s action=%s",
                     self._silent_seconds, "default" if self._config.device is None else "pinned",
                     "unknown" if muted is None else muted, "reopen" if reopen else "wait",
                 )
@@ -1254,6 +1301,7 @@ class PartialEngine:
             self._silent_seconds = 0.0
             self._next_zero_check = 4.0
             self._recovering_since = self._last_audio_at = time.perf_counter()
+            self._recovering_reason = reason
             # Do not call start_recording(): already buffered speech belongs to this session.
             self._open_mic_stream()
             if not self.is_listening() or self._stop_event.is_set():

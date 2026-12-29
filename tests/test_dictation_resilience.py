@@ -168,7 +168,7 @@ class ResilienceTests(unittest.TestCase):
         self.assertEqual(len(self.sd.streams), 1)
 
     @patch("asr.partial_engine.default_input_muted", return_value=False)
-    def test_exact_zero_after_speech_reconnects_once_but_quiet_audio_does_not(self, probe):
+    def test_exact_zero_after_speech_treats_healthy_stream_as_digital_silence_gate(self, probe):
         self.cfg.vad_end_silence_seconds = 0.12
         self.s.start_session()
         self.feed(10)
@@ -180,12 +180,46 @@ class ResilienceTests(unittest.TestCase):
         self.e._drain_audio_blocks()
         self.e._maybe_warn_silent_mic()
         self.assertEqual(len(self.sd.streams), 1)
+        # Healthy callbacks delivering exact zeros after live speech indicate a hardware
+        # noise gate / Voice Isolation / Bluetooth DTX, NOT a dead stream: zero reconnects!
+        for _ in range(4):
+            self.feed(210, 0)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+        self.assertEqual(len(self.sd.streams), 1)
+        self.assertEqual(self.events_of("warning"), [])
+        self.assertTrue(self.e._digital_silence_device)
+
+        # Next session on the SAME route inherits the digital-silence observation so waiting
+        # >8s before speaking does not spuriously reconnect either.
+        self.flush()
+        self.s.start_session()
+        self.assertEqual(len(self.sd.streams), 2)
         for _ in range(3):
             self.feed(210, 0)
             self.e._drain_audio_blocks()
             self.e._maybe_warn_silent_mic()
         self.assertEqual(len(self.sd.streams), 2)
+        self.assertEqual(self.events_of("warning"), [])
+
+        # Real callback stall STILL triggers immediate reconnect even on a digital-silence device!
+        self.e._last_audio_at = self.e._listen_started_at = time.perf_counter() - 5
+        self.e._maybe_warn_silent_mic()
+        self.assertEqual(len(self.sd.streams), 3)
         self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent"])
+
+        # Route switch clears the digital-silence observation so an unknown new device
+        # still receives one startup defensive reopen if stuck at exact zeros.
+        self.flush()
+        self.e.input_device_changed()
+        self.assertFalse(self.e._digital_silence_device)
+        self.s.start_session()
+        self.assertEqual(len(self.sd.streams), 4)
+        for _ in range(2):
+            self.feed(200, 0)
+            self.e._drain_audio_blocks()
+            self.e._maybe_warn_silent_mic()
+        self.assertEqual(len(self.sd.streams), 5)
 
     @patch("asr.partial_engine.default_input_muted", return_value=None)
     def test_startup_zeros_reopen_after_grace_then_wait_for_signal(self, probe):
@@ -207,10 +241,15 @@ class ResilienceTests(unittest.TestCase):
         self.assertTrue(self.sd.streams[0].closed)
         deliver(500, 0)
         self.assertEqual(len(self.sd.streams), 2)
+        self.assertTrue(self.e._digital_silence_device)
         self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent"])
         deliver(2, 0.00001)
         self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent", "mic_recovered"])
         self.assertIsNone(self.e._utterance)
+        # Once speech ends and digital silence resumes on this same stream, do not reconnect again!
+        deliver(450, 0)
+        self.assertEqual(len(self.sd.streams), 2)
+        self.assertEqual([e["code"] for e in self.events_of("warning")], ["mic_silent", "mic_recovered"])
 
     @patch("asr.partial_engine.default_input_muted", return_value=True)
     def test_muted_input_defers_reopen_but_not_callback_failure(self, probe):
