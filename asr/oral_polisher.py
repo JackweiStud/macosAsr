@@ -358,6 +358,9 @@ _CORE_PROTECTED_BRANDS: frozenset[str] = frozenset({
     "firefox", "electron", "kubernetes", "postgres", "mysql", "sqlite", "mongodb",
     "kafka", "cursor", "codex", "claude", "gemini", "github", "gitlab", "linear",
     "obsidian", "notion", "slack", "vercel", "cloudflare", "stripe", "figma", "git",
+    "app", "api", "ios", "ipad", "iphone", "cpu", "gpu", "ram", "ssd", "llm",
+    "asr", "vad", "hud", "cli", "sdk", "ide", "json", "yaml", "http", "https",
+    "sql", "usb",
 })
 _GENERIC_TRANSLATABLE_WORDS: frozenset[str] = frozenset({
     "ok", "okay", "pc", "tv",
@@ -514,10 +517,14 @@ def _strip_llm_wrappers(original: str, raw_output: str) -> str:
 
 
 def _extract_protected_tokens(text: str) -> set[str]:
-    """Return lowercased technical identifiers & numbers that must survive polishing."""
+    """Return lowercased technical identifiers (including alphanumeric like 5G/APIv2) that must survive polishing.
+
+    Pure standalone numeric tokens are verified by ``validate_edits`` + ``_quantities_preserved``
+    with full sign, order, unit, and CJK<->Arabic equivalence checks rather than raw substring match.
+    """
     tokens: set[str] = set()
     for match in _ASCII_TOKEN_RE.findall(text):
-        if match[0].isdigit() or len(match) >= 2 or match.isupper():
+        if any(ch.isalpha() for ch in match) and (len(match) >= 2 or match.isupper() or match[0].isdigit()):
             tokens.add(match.lower())
     return tokens
 
@@ -2268,7 +2275,14 @@ class OralPolisher:
         self._last_activity_at = time.perf_counter()
         return tok.decode(generated, skip_special_tokens=True)
 
-    def _generate_copy_speculative(self, text: str, max_tokens: int, *, draft_k: int = 48) -> str:
+    def _generate_copy_speculative(
+        self,
+        text: str,
+        max_tokens: int,
+        *,
+        draft_k: int = 48,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> str:
         """Bit-exact greedy Prompt-Lookup Copy-Speculative Decoding on the cached prefix.
 
         Fuses user prompt prefill + head draft verification into Pass 1 and projects
@@ -2276,6 +2290,8 @@ class OralPolisher:
         """
         import mlx.core as mx
 
+        if should_abort is not None and should_abort():
+            raise _TranslationAborted()
         assert self._prefix_cache_states is not None and self._prompt_suffix is not None
         tok = self._tokenizer
         model = self._model
@@ -2317,6 +2333,8 @@ class OralPolisher:
 
         src_cursor = min(len(src_tokens), len(generated))
         while len(generated) < max_tokens:
+            if should_abort is not None and should_abort():
+                raise _TranslationAborted()
             draft: list[int] = []
             if len(generated) >= 2:
                 positions = bi_index.get((generated[-2], generated[-1]))
@@ -2359,7 +2377,15 @@ class OralPolisher:
         self._last_activity_at = time.perf_counter()
         return tok.decode(generated[:max_tokens], skip_special_tokens=True)
 
-    def _generate(self, text: str, max_tokens: int) -> str:
+    def _generate(
+        self,
+        text: str,
+        max_tokens: int,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> str:
+        if should_abort is not None and should_abort():
+            raise _TranslationAborted()
         if self._generator is not None:
             prompt = self._build_prompt(text)
             return self._generator(self._model, self._tokenizer, prompt=prompt, max_tokens=max_tokens)
@@ -2370,9 +2396,17 @@ class OralPolisher:
             self._ensure_mode_prefix_cache("polish")
         if self._prefix_cache_states is not None and self._prompt_suffix is not None:
             try:
-                return self._generate_copy_speculative(text, max_tokens=max_tokens)
+                return self._generate_copy_speculative(
+                    text,
+                    max_tokens=max_tokens,
+                    should_abort=should_abort,
+                )
+            except _TranslationAborted:
+                raise
             except Exception:
                 logger.debug("copy-speculative polish fell back to standard generate", exc_info=True)
+            if should_abort is not None and should_abort():
+                raise _TranslationAborted()
             user_tokens = self._tokenizer.encode(text + self._prompt_suffix, add_special_tokens=False)
             return lm_generate(
                 self._model,
@@ -2384,6 +2418,8 @@ class OralPolisher:
                 verbose=False,
             )
 
+        if should_abort is not None and should_abort():
+            raise _TranslationAborted()
         prompt = self._build_prompt(text)
         return lm_generate(
             self._model,
@@ -2821,9 +2857,15 @@ class OralPolisher:
                 target_language=config.effective_output_language(),
                 should_abort=should_abort,
             )
-        return self.polish(text, config)
+        return self.polish(text, config, should_abort=should_abort)
 
-    def polish(self, text: str, config: AsrConfig) -> PolishResult:
+    def polish(
+        self,
+        text: str,
+        config: AsrConfig,
+        *,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> PolishResult:
         if not config.oral_polish_enabled or not text.strip():
             return PolishResult(text=text, mode="disabled", reason="disabled", elapsed_ms=0.0)
 
@@ -2845,6 +2887,14 @@ class OralPolisher:
                 elapsed_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        if should_abort is not None and should_abort():
+            return PolishResult(
+                text="",
+                mode="aborted",
+                reason="aborted",
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
+
         model_id = config.oral_polish_model.strip()
         if not model_id or not self._ensure_loaded(
             model_id,
@@ -2860,7 +2910,14 @@ class OralPolisher:
 
         try:
             max_tokens = min(384, max(48, int(len(rule_cleaned) * 1.4)))
-            raw_out = self._generate(rule_cleaned, max_tokens=max_tokens)
+            raw_out = self._generate(rule_cleaned, max_tokens=max_tokens, should_abort=should_abort)
+        except _TranslationAborted:
+            return PolishResult(
+                text="",
+                mode="aborted",
+                reason="aborted",
+                elapsed_ms=(time.perf_counter() - start) * 1000.0,
+            )
         except Exception:
             logger.exception("oral_polisher generation failed; falling back to rules")
             return PolishResult(

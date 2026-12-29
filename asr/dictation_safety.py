@@ -16,12 +16,26 @@ _BIE_NEGATION = (
     r"(?<![区特分识个差性告级类辨鉴判离派组国科诀永道辞送阔甄之无有])别"
     r"(?![人的处家名称致扭样墅针])"
 )
-_NEGATION = re.compile(rf"不要|不得|不能|不准|不允许|禁止|没有|不|{_BIE_NEGATION}|勿|严禁")
+# Match spoken single-char "没" as equivalent to "没有" while excluding literary "mò" words
+# (淹没, 沉没, 没收, 没落, etc.).
+_MEI_NEGATION = r"(?<![淹沉出埋吞隐覆泯湮漂寂])没(?![收落])"
+_NEGATION = re.compile(rf"不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION}|勿|严禁")
 _MID_FILLER = re.compile(r"([，、,\s]+)(?:嗯+|啊+|呃+|额+|诶+|哦+|那个)(?=[，、,\s]+)")
-_NEG_STUTTER = re.compile(rf"(不要|不得|不能|不准|不允许|禁止|没有|不|{_BIE_NEGATION})[，、,\s]+(?=\1)")
+_POST_NEG_VOCAL_FILLER = re.compile(r"(?<=[不要得能准许止有没不别勿禁])[，、,\s]*(?:嗯+|呃+|诶+)[，、,\s]*")
+_NEG_STUTTER = re.compile(rf"(不要|不得|不能|不准|不允许|禁止|没有|{_MEI_NEGATION}|不|{_BIE_NEGATION})[，、,\s]+(?=\1)")
 _NON_CONTENT = re.compile(r"[\s，。！？；：、,.!?;:'\"“”‘’（）()【】\[\]《》`]+")
 _CLAUSE_SEP = re.compile(r"[，,、。！？]")
-_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.+#-]*|[+-]?\d+(?:\.\d+)?%?")
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_.+#-]*")
+# Treat '-' as a sign only when not immediately preceded by a digit (so "10-20" yields ["10", "20"]
+# while "-20 dB" yields ["-20"]).
+_ARABIC_NUM = re.compile(r"(?<![A-Za-z0-9_])[+-]?\d+(?:\.\d+)?%?(?![A-Za-z_])|(?<=\d)-\d+(?:\.\d+)?%?(?![A-Za-z_])")
+_CJK_DIGIT_MAP = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+_CJK_NUM_SPAN = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+")
+_CJK_SECTION = re.compile(
+    r"(?:(?:[1-9]千)(?:[1-9]百(?:[1-9]十[1-9]?|0[1-9])?|0(?:[1-9]十[1-9]?|[1-9]))?"
+    r"|[1-9]百(?:[1-9]十[1-9]?|0[1-9])?|[1-9]?十[1-9]?|[0-9])"
+)
+_CJK_FACTORS = {"千": 1000, "百": 100, "十": 10}
 
 
 def literal_spans(text: str) -> list[tuple[int, int]]:
@@ -37,9 +51,117 @@ def _negations(text: str) -> list[tuple[str, str]]:
     # stutters, and adjacent punctuation changes should not trigger rejection.
     text = re.sub(r"(^|[，,。！？])\s*不对[，,。！]\s*", r"\1", text)
     text = _MID_FILLER.sub(r"\1", text)
+    text = _POST_NEG_VOCAL_FILLER.sub("", text)
     text = re.sub(r"不[，、,\s]+(?=不)", "", text)
+    text = re.sub(r"(?:没有|没)[，、,\s]+(?=没)", "", text)
     text = _NEG_STUTTER.sub("", text)
-    return [(m[0], _NON_CONTENT.sub("", text[m.end():])[:2]) for m in _NEGATION.finditer(text)]
+    return [
+        ("没" if m[0] == "没有" else m[0], _NON_CONTENT.sub("", text[m.end():])[:2])
+        for m in _NEGATION.finditer(text)
+    ]
+
+
+def _parse_cjk_integer(raw: str) -> int | None:
+    value = raw.translate(_CJK_DIGIT_MAP)
+    for marker, scale in (("亿", 100_000_000), ("万", 10_000)):
+        if marker in value:
+            high, low = value.split(marker, 1)
+            if not high or marker in low or low == "0":
+                return None
+            head = _parse_cjk_integer(high)
+            tail = _parse_cjk_integer(low.removeprefix("0")) if low else 0
+            if not head or tail is None or tail >= scale or (low and not low.startswith("0") and tail < scale // 10):
+                return None
+            return head * scale + tail
+    if not _CJK_SECTION.fullmatch(value):
+        return None
+    result = digit = 0
+    for ch in value:
+        if ch in _CJK_FACTORS:
+            result += (digit or 1) * _CJK_FACTORS[ch]
+            digit = 0
+        else:
+            digit = int(ch)
+    return result + digit
+
+
+def _extract_cjk_number_values(span_text: str) -> list[str]:
+    """Parse a Chinese numeral span into canonical unsigned integer string(s), including spoken ranges like '一两'/'两三'."""
+    parsed = _parse_cjk_integer(span_text)
+    if parsed is not None:
+        return [str(parsed)]
+    # Adjacent spoken range pairs such as "一两" (1-2), "两三" (2-3), "三四" (3-4), "一二十" (10-20).
+    if len(span_text) == 2:
+        a = _parse_cjk_integer(span_text[0])
+        b = _parse_cjk_integer(span_text[1])
+        if a is not None and b is not None and b == a + 1:
+            return [str(a), str(b)]
+    if len(span_text) == 3 and span_text.endswith("十"):
+        a = _parse_cjk_integer(span_text[0])
+        b = _parse_cjk_integer(span_text[1])
+        if a is not None and b is not None and b == a + 1:
+            return [str(a * 10), str(b * 10)]
+    return []
+
+
+def _extract_number_slots(text: str) -> list[tuple[str, str]]:
+    """Return ordered list of ('req'|'opt', canonical_value) slots for Arabic and CJK numerals."""
+    slots: list[tuple[int, str, str]] = []
+    arabic_spans: list[tuple[int, int]] = []
+    for m in _ARABIC_NUM.finditer(text):
+        raw = m[0]
+        # Range hyphen after a digit (e.g. "-20" in "10-20") represents endpoint "20", not negative 20.
+        if raw.startswith("-") and m.start() > 0 and text[m.start() - 1].isdigit():
+            raw = raw[1:]
+        arabic_spans.append((m.start(), m.end()))
+        slots.append((m.start(), "req", raw))
+    for m in _CJK_NUM_SPAN.finditer(text):
+        if any(a < m.end() and m.start() < b for a, b in arabic_spans):
+            continue
+        vals = _extract_cjk_number_values(m[0])
+        for idx, val in enumerate(vals):
+            slots.append((m.start() + idx, "opt", val))
+    slots.sort(key=lambda item: item[0])
+    return [(kind, val) for _, kind, val in slots]
+
+
+def _numbers_preserved(source: str, candidate: str) -> bool:
+    """Verify numbers stay identical in value, sign, order, and multiplicity, allowing CJK<->Arabic integer equivalents."""
+    src_arabic = [
+        (m[0][1:] if m[0].startswith("-") and m.start() > 0 and source[m.start() - 1].isdigit() else m[0])
+        for m in _ARABIC_NUM.finditer(source)
+    ]
+    cand_arabic = [
+        (m[0][1:] if m[0].startswith("-") and m.start() > 0 and candidate[m.start() - 1].isdigit() else m[0])
+        for m in _ARABIC_NUM.finditer(candidate)
+    ]
+    if src_arabic == cand_arabic:
+        return True
+
+    src_slots = _extract_number_slots(source)
+    cand_slots = _extract_number_slots(candidate)
+    memo: dict[tuple[int, int], bool] = {}
+
+    def align(i: int, j: int) -> bool:
+        key = (i, j)
+        if key in memo:
+            return memo[key]
+        if i == len(src_slots) and j == len(cand_slots):
+            return True
+        res = False
+        if i < len(src_slots) and j < len(cand_slots) and src_slots[i][1] == cand_slots[j][1]:
+            if align(i + 1, j + 1):
+                res = True
+        if not res and i < len(src_slots) and src_slots[i][0] == "opt":
+            if align(i + 1, j):
+                res = True
+        if not res and j < len(cand_slots) and cand_slots[j][0] == "opt":
+            if align(i, j + 1):
+                res = True
+        memo[key] = res
+        return res
+
+    return align(0, 0)
 
 
 def _identifiers(text: str, brands: frozenset[str]) -> list[str]:
@@ -89,7 +211,7 @@ def validate_edits(source: str, candidate: str, brands: frozenset[str]) -> str |
         return "changed_literal"
     if _negations(source) != _negations(candidate):
         return "changed_negation"
-    if re.findall(r"[+-]?\d+(?:\.\d+)?%?", source) != re.findall(r"[+-]?\d+(?:\.\d+)?%?", candidate):
+    if not _numbers_preserved(source, candidate):
         return "changed_number"
     if re.search(r"[\u4e00-\u9fff]", source):
         # Permit a restarted phrase ("先用 Git，先用 GitHub ...", including mid-sentence

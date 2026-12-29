@@ -47,13 +47,23 @@ struct InjectionTargetToken {
     var acceptsText: Bool = true
     var postToBoundApp = false
 
-    // Some WebKit text areas report AXSelectedText as settable and return
-    // success without updating the DOM. Decide before the first write.
-    var isWebEditor: Bool {
+    // Some WebKit/Chromium/Electron text areas report AXSelectedText as settable and
+    // return success without updating the DOM (or with asynchronous/mismatched caret
+    // offsets). Decide before the first write via both DOM attributes and ancestor role.
+    static func isWebEditorElement(_ element: AXUIElement, role: String? = nil) -> Bool {
         if role == "AXWebArea" { return true }
-        guard case let .axElement(element) = element else { return false }
+        var domClassList: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXDOMClassList" as CFString, &domClassList) == .success {
+            return true
+        }
+        var domID: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, "AXDOMIdentifier" as CFString, &domID) == .success,
+           let str = domID as? String, !str.isEmpty
+        {
+            return true
+        }
         var node = element
-        for _ in 0..<12 {
+        for _ in 0..<64 {
             var parent: CFTypeRef?
             guard AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parent) == .success,
                   let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
@@ -65,6 +75,12 @@ struct InjectionTargetToken {
             if parentRole == kAXWindowRole || parentRole == kAXApplicationRole { break }
         }
         return false
+    }
+
+    var isWebEditor: Bool {
+        if role == "AXWebArea" { return true }
+        guard case let .axElement(element) = element else { return false }
+        return Self.isWebEditorElement(element, role: role)
     }
 
     var diagnosticApp: String {
@@ -309,7 +325,10 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             }
             if isAXElementSecure(axElement, role: role) {
                 isSecureElement = true
-            } else if !isBlockedCredentialApp, !TextInputCompatibility.alwaysPreview(bundleID), let role {
+            } else if !isBlockedCredentialApp,
+                      !TextInputCompatibility.alwaysPreview(bundleID),
+                      !InjectionTargetToken.isWebEditorElement(axElement, role: role),
+                      let role {
                 supportsAtomicAX = checkAtomicAXSupport(axElement, role: role)
             }
             if !isSecureElement, let role {

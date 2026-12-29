@@ -66,6 +66,76 @@ class OralPolisherRuleAndGuardrailTests(unittest.TestCase):
         ok, reason = validate_polished_output(orig, cand)
         self.assertTrue(ok, reason)
 
+    def test_validate_polished_output_handles_mei_meiyou_cjk_arabic_numbers_and_core_acronyms(self) -> None:
+        # 1. `没` <-> `没有` equivalence passes, while dropping `没` is strictly blocked.
+        for orig, cand in [
+            ("我就没重启，现在直接在说话。", "我就没有重启，现在直接在说话。"),
+            ("我没有看到这个弹窗或者重连。", "我没看到这个弹窗或者重连。"),
+            ("没，没有发现任何报错。", "没有发现任何报错。"),
+            ("这个不能呃直接改，先查一下。", "这个不能直接改，先查一下。"),
+            # 2. Natural CJK <-> Arabic integer and spoken range equivalents pass.
+            ("等十秒再试一下吧。", "等 10 秒再试一下吧。"),
+            ("等 20 秒再拿起来试试。", "等二十秒再拿起来试试。"),
+            ("我们刚才试了三个地方。", "我们刚才试了 3 个地方。"),
+            ("项目在本地运行了一两天。", "项目在本地运行了 1-2 天。"),
+            ("频率范围为 10-20 MHz。", "频率范围为 10 到 20 MHz。"),
+            # 3. Core technical abbreviations casing normalization passes.
+            ("你把 app 重启过了是吧，顺便查一下 api 和 llm 日志。", "你把 App 重启过了是吧，顺便查一下 API 和 LLM 日志。"),
+        ]:
+            with self.subTest(allow=(orig, cand)):
+                ok, reason = validate_polished_output(orig, cand)
+                self.assertTrue(ok, f"unexpectedly rejected ({reason}): {orig} -> {cand}")
+
+        # Negative guardrails: real negation drops, number edits, and non-brand identifier case edits stay blocked.
+        for orig, bad, expected_reason in [
+            ("我就没重启，现在直接在说话。", "我就重启了，现在直接在说话。", "changed_negation"),
+            ("项目在本地运行了一两天。", "项目在本地运行了 1-3 天。", "changed_number"),
+            ("等十秒再试一下吧。", "等 20 秒再试一下吧。", "changed_number"),
+            ("等 20 秒再拿起来试试。", "等三十秒再拿起来试试。", "changed_number"),
+            ("请把增益改为-20 dB。", "请把增益改为20 dB。", "changed_number"),
+            ("请把端口设置为8080。", "请把端口设置为80801。", "changed_number"),
+            ("请保留端口8080和Foo。", "请保留端口8080和foo。", "changed_identifier"),
+            ("带宽 10、100。", "带宽 100。", "changed_number"),
+            ("今天把问题修好了。", "今天把 2 个问题修好了。", "changed_number"),
+        ]:
+            with self.subTest(reject=(orig, bad)):
+                ok, reason = validate_polished_output(orig, bad)
+                self.assertFalse(ok, f"unexpectedly accepted: {orig} -> {bad}")
+                self.assertEqual(reason, expected_reason)
+
+    def test_chinese_polish_honors_should_abort_for_live_speech_preemption(self) -> None:
+        calls = 0
+
+        def fake_gen(_m, _t, **_kw):
+            nonlocal calls
+            calls += 1
+            return "不会执行到这里。"
+
+        polisher = OralPolisher(
+            loader=lambda _mid: (object(), _FakeTokenizer()),
+            generator=fake_gen,
+        )
+        cfg = AsrConfig(oral_polish_enabled=True, oral_polish_min_chars=10)
+        res = polisher.process_final(
+            "这是一段超过十个字的长口语测试句子，在预取期间用户立刻开口续说了。",
+            cfg,
+            should_abort=lambda: True,
+        )
+        self.assertEqual(res.mode, "aborted")
+        self.assertEqual(res.reason, "aborted")
+        self.assertEqual(res.text, "")
+        self.assertEqual(calls, 0)
+
+    def test_text_injector_unifies_web_editor_detection_in_capture_focused_target(self) -> None:
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        src = (root / "MacApp/macosAsrApp/TextInjector.swift").read_text()
+        self.assertIn("static func isWebEditorElement(", src)
+        self.assertIn("AXDOMClassList", src)
+        self.assertIn("for _ in 0..<64", src)
+        self.assertIn("!InjectionTargetToken.isWebEditorElement(axElement, role: role)", src)
+
     def test_polisher_disabled_and_short_utterance_never_load_llm(self) -> None:
         loads = 0
 
