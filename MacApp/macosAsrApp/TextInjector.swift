@@ -677,40 +677,10 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
 
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
         switch token.element {
-        case let .inProcessTextView(ref):
-            let execution = Self.runOnMainTransactional(timeout: mainThreadTimeout) { gate -> AXTextWriteResult in
-                guard !self.isMenuTrackingActive(),
-                      let tv = self.liveFocusedInProcessTextView(ref),
-                      tv.isEditable,
-                      !Self.isInProcessTextViewSecure(tv),
-                      !tv.hasMarkedText()
-                else { return .failed }
-                let range = tv.selectedRange()
-                guard range.location != NSNotFound else { return .failed }
-                let nsLen = (tv.string as NSString).length
-                guard range.location <= nsLen, range.location + range.length <= nsLen else {
-                    return .failed
-                }
-                guard tv.shouldChangeText(in: range, replacementString: text) else {
-                    return .failed
-                }
-                guard !self.isMenuTrackingActive(),
-                      self.liveFocusedInProcessTextView(ref) === tv,
-                      tv.isEditable,
-                      !tv.hasMarkedText(),
-                      tv.selectedRange() == range,
-                      gate.tryBeginCommit()
-                else { return .failed }
-                tv.replaceCharacters(in: range, with: text)
-                tv.didChangeText()
-                let updatedLen = (tv.string as NSString).length
-                let newCaret = NSRange(location: min(range.location + text.utf16.count, updatedLen), length: 0)
-                tv.setSelectedRange(newCaret)
-                tv.scrollRangeToVisible(newCaret)
-                return .succeeded
-            }
-            if case let .completed(res) = execution { return res }
-            return .failed
+        case .inProcessTextView:
+            // Never bypass the transaction or overwrite a user selection via the AX adapter.
+            return replaceInProcessText(removedSuffix: "", insertText: text, target: token,
+                                        shouldContinue: { true }) == .succeeded ? .succeeded : .failed
         case let .axElement(element):
             let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
             switch err {
@@ -783,7 +753,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             guard shouldContinue(), gate.isStillValid else {
                 return shouldContinue() ? .targetConflict(reason: "in_process_main_thread_timeout") : .cancelled
             }
-            guard tv.shouldChangeText(in: replaceRange, replacementString: insertText) else {
+            guard Self.validateEdit(tv, range: replaceRange, replacement: insertText) else {
                 return .targetConflict(reason: "in_process_write_vetoed")
             }
 
@@ -815,11 +785,19 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                     return .targetConflict(reason: "suffix_mismatch")
                 }
             }
+            let previous = tv.allowsUndo ? tv.textStorage?.attributedSubstring(from: replaceRange) : nil
             guard gate.tryBeginCommit() else {
                 return .targetConflict(reason: "in_process_main_thread_timeout")
             }
+            // The timeout gate is now irrevocable. Authorize the edit against one
+            // generation + focus snapshot after all AppKit callbacks. Neither lock
+            // is held while talking to the editor or while acquiring the other.
+            guard shouldContinue() else { return .cancelled }
 
             tv.replaceCharacters(in: replaceRange, with: insertText)
+            if let previous {
+                Self.registerUndo(in: tv, ref: ref, at: replaceRange.location, replacing: insertText, with: previous)
+            }
             tv.didChangeText()
             let expectedLocation = replaceRange.location + insertText.utf16.count
             let updatedNS = tv.string as NSString
@@ -900,7 +878,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                 down.postToPid(targetPID)
                 up.postToPid(targetPID)
             } else {
-                guard frontmostAppProvider()?.pid != ownPID else { return false }
+                guard let frontPID = frontmostAppProvider()?.pid,
+                      frontPID > 0, frontPID != ownPID,
+                      shouldContinue() else { return false }
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
             }
@@ -912,6 +892,61 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     }
 
     // MARK: - In-process AppKit helpers (strictly main-thread confined, zero AX IPC)
+
+    // shouldChangeText can register undo before we know whether the edit will commit.
+    // Scope suppression to this editor and restore it even when the delegate vetoes.
+    private static func validateEdit(_ view: NSTextView, range: NSRange, replacement: String) -> Bool {
+        let allowsUndo = view.allowsUndo
+        if allowsUndo {
+            view.breakUndoCoalescing()
+            view.allowsUndo = false
+        }
+        defer { if allowsUndo { view.allowsUndo = true } }
+        return view.shouldChangeText(in: range, replacementString: replacement)
+    }
+
+    private static func utf16Digest(_ text: NSString) -> UInt64 {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let count = text.length
+        for idx in 0 ..< count {
+            hash ^= UInt64(text.character(at: idx))
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+
+    // Register only a committed delta. During undo the inverse is recorded as redo
+    // by the same manager. Keep the original attributes and never retain the view.
+    private static func registerUndo(
+        in view: NSTextView, ref: WeakTextViewRef, at location: Int,
+        replacing expected: String, with original: NSAttributedString
+    ) {
+        let range = NSRange(location: location, length: expected.utf16.count)
+        let snapshot = view.string as NSString
+        let length = snapshot.length
+        let digest = utf16Digest(snapshot)
+        view.undoManager?.registerUndo(withTarget: view) { editor in
+            // A window field editor can be reassigned, and settings can be reloaded.
+            func matchesEdit() -> Bool {
+                guard editor.isEditable, !editor.hasMarkedText(), !Self.isInProcessTextViewSecure(editor),
+                      ref.matches(WeakTextViewRef(editor)) else { return false }
+                let current = editor.string as NSString
+                return current.length == length && NSMaxRange(range) <= length
+                    && current.substring(with: range) == expected
+                    && Self.utf16Digest(current) == digest
+            }
+            guard matchesEdit(), Self.validateEdit(editor, range: range, replacement: original.string),
+                  matchesEdit(), let storage = editor.textStorage else { return }
+            let inverse = storage.attributedSubstring(from: range)
+            storage.replaceCharacters(in: range, with: original)
+            registerUndo(in: editor, ref: ref, at: location, replacing: original.string, with: inverse)
+            editor.didChangeText()
+            let updatedLen = (editor.string as NSString).length
+            let caret = NSRange(location: min(location + original.length, updatedLen), length: 0)
+            editor.setSelectedRange(caret)
+            editor.scrollRangeToVisible(caret)
+        }
+    }
 
     private func adjustMenuTracking(delta: Int) {
         menuLock.lock()
@@ -943,7 +978,10 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         Self.runOnMain(timeout: mainThreadTimeout) {
             guard self.frontmostAppProvider()?.pid == appPID else { return nil }
             guard !self.isMenuTrackingActive() else { return nil }
-            guard let window = self.keyWindowProvider(), window.attachedSheet == nil else { return nil }
+            guard let window = self.keyWindowProvider(),
+                  window.attachedSheet == nil,
+                  window.sheetParent == nil
+            else { return nil }
             let responder = window.firstResponder
             var elementIdentity: InjectionElementIdentity?
             var isSecureElement = isBlockedCredentialApp
@@ -1003,6 +1041,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
               !isMenuTrackingActive(),
               let window = keyWindowProvider(),
               window.attachedSheet == nil,
+              window.sheetParent == nil,
               let tv = ref.textView,
               tv.window === window,
               window.firstResponder === tv

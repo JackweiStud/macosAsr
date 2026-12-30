@@ -16,6 +16,13 @@ private func check(_ condition: @autoclosure () -> Bool, _ message: String) {
 
 private final class DirtyTracker: NSObject, NSTextViewDelegate {
     var changeCount = 0
+    var beforeChange: (() -> Void)?
+
+    func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString: String?) -> Bool {
+        beforeChange?()
+        return true
+    }
+
     func textDidChange(_ notification: Notification) {
         changeCount += 1
     }
@@ -249,6 +256,7 @@ struct SettingsEditorSelfTest {
         print("PASS: Settings hotwords EditablePlainTextView ⌘V/⌘C/⌘X/⌘A/⌘Z/⌘⇧Z self-test (7 cases)")
 
         testInProcessDictationAndConcurrentLayoutDeadlockRegression()
+        testInProcessCommit()
     }
 
     private static func pumpMainRunLoop(until condition: () -> Bool, timeout: TimeInterval = 5.0) -> Bool {
@@ -257,6 +265,169 @@ struct SettingsEditorSelfTest {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.005))
         }
         return condition()
+    }
+
+    private static func testInProcessCommit() {
+        let rect = NSRect(x: 0, y: 0, width: 360, height: 110)
+        let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
+        let editor = EditablePlainTextView(frame: rect)
+        editor.isRichText = false
+        editor.allowsUndo = true
+        window.contentView!.addSubview(editor)
+        check(window.makeFirstResponder(editor), "commit: could not focus editor")
+        let tracker = DirtyTracker()
+        editor.delegate = tracker
+        defer { editor.delegate = nil }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        var onRecheck: (() -> Void)?
+        let backend = SystemTextInjectionBackend(
+            frontmostAppProvider: { (pid, "com.macosasr.app") },
+            keyWindowProvider: {
+                let hook = onRecheck
+                onRecheck = nil
+                hook?()
+                return window
+            }
+        )
+        let injector = TextInjector(backend: backend)
+        let machine = InjectionStateMachine(injector: injector)
+        editor.string = "KEEPtail"
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+
+        // Cancel from the event-tap side during the focus check AFTER shouldChangeText.
+        // Keep the selection empty so selection protection cannot mask a missed cancellation.
+        var interrupted = false
+        tracker.beforeChange = {
+            onRecheck = {
+                let done = DispatchSemaphore(value: 0)
+                DispatchQueue.global().async {
+                    check(machine.onUserInputInterrupted() == "late-cancel", "commit: interrupt missed session")
+                    done.signal()
+                }
+                check(done.wait(timeout: .now() + 0.3) == .success, "commit: interrupt blocked on main")
+                interrupted = true
+            }
+        }
+        var settled: String? = "UNSET"
+        machine.onFinalSettledPreview = { text, _ in DispatchQueue.main.async { settled = text } }
+        machine.onSessionStarted("late-cancel")
+        machine.onFinal("X", utterance: DictationUtterance(sessionID: "late-cancel", utteranceID: 1, startedAt: 1))
+        check(pumpMainRunLoop(until: { settled != "UNSET" }), "commit: final timed out")
+        tracker.beforeChange = nil
+        check(interrupted && settled == nil && editor.string == "KEEPtail" && tracker.changeCount == 0,
+              "commit: late cancellation wrote or confirmed text: \(editor.string), \(String(describing: settled))")
+        print("PASS: cancellation during final focus recheck")
+
+        guard let undo = editor.undoManager else { fatalError("commit: no undo manager") }
+        func undoKey(redo: Bool = false) {
+            let event = keyEvent(chars: redo ? "Z" : "z", modifiers: redo ? [.command, .shift] : .command, keyCode: 6)
+            check(window.performKeyEquivalent(with: event), "commit: editor did not handle undo/redo")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        check(!undo.canUndo, "commit: cancelled edit registered an undo")
+        undoKey()
+        check(editor.string == "KEEPtail", "commit: undo after cancellation deleted user text")
+
+        // Keep a real edit on both the undo and redo stacks before rejecting a dictation.
+        func type(_ text: String) {
+            editor.insertText(text, replacementRange: editor.selectedRange())
+            editor.breakUndoCoalescing()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        type("A")
+        type("B")
+        undoKey()
+        check(editor.string == "KEEPAtail" && undo.canUndo && undo.canRedo, "commit: history setup")
+
+        for reason in ["cancel", "selection", "timeout"] {
+            let session = "undo-" + reason
+            editor.setSelectedRange(NSRange(location: 5, length: 0))
+            var entered = false
+            tracker.beforeChange = {
+                entered = true
+                switch reason {
+                case "cancel": _ = machine.onUserInputInterrupted()
+                case "selection": editor.setSelectedRange(NSRange(location: 5, length: 2))
+                default: Thread.sleep(forTimeInterval: 0.65)
+                }
+            }
+            settled = "UNSET"
+            machine.onSessionStarted(session)
+            machine.onFinal("X", utterance: DictationUtterance(sessionID: session, utteranceID: 1, startedAt: 1))
+            check(pumpMainRunLoop(until: { settled != "UNSET" }), "commit: \(reason) did not settle")
+            tracker.beforeChange = nil
+            check(entered && settled == nil && editor.string == "KEEPAtail", "commit: \(reason) changed text")
+            check(undo.canUndo && undo.canRedo, "commit: \(reason) lost history")
+            undoKey(redo: true)
+            check(editor.string == "KEEPABtail", "commit: \(reason) broke redo")
+            undoKey()
+            undoKey()
+            check(editor.string == "KEEPtail", "commit: \(reason) broke undo")
+            undoKey(redo: true)
+            check(editor.string == "KEEPAtail", "commit: \(reason) broke first edit")
+        }
+        print("PASS: cancelled, conflicted and timed-out dictation preserve undo and redo")
+
+        // Exercise both directions across a user edit, insertion, correction and filtered deletion.
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        guard case let .ready(target) = injector.probeTarget() else { fatalError("commit: missing target") }
+        func edit(_ removed: String, _ inserted: String, expected: String) {
+            let result = injector.replaceSuffixChecked(removedSuffix: removed, insertText: inserted, target: target) { true }
+            check(result == .succeeded && editor.string == expected, "commit: \(result), \(editor.string)")
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        edit("", "🚀", expected: "KEEPA🚀tail")
+        edit("A🚀", "热词", expected: "KEEP热词tail")
+        edit("热词", "", expected: "KEEPtail")
+        let history = ["KEEPtail", "KEEPAtail", "KEEPA🚀tail", "KEEP热词tail", "KEEPtail"]
+        for expected in history.dropLast().reversed() {
+            undoKey()
+            check(editor.string == expected, "commit: undo expected \(expected), got \(editor.string)")
+        }
+        for expected in history.dropFirst() {
+            undoKey(redo: true)
+            check(editor.string == expected, "commit: redo expected \(expected), got \(editor.string)")
+        }
+        print("PASS: user typing and UTF-16 dictation edits undo and redo in order")
+
+        // Stale dictated undo records must NEVER corrupt content reloaded externally —
+        // even when reloaded text happens to have the exact same length and substring at `range`.
+        undo.removeAllActions()
+        editor.string = "12345678"
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        edit("", "a", expected: "1234a5678")
+        check(undo.canUndo, "commit: reload test expected undo record")
+        editor.string = "xxxxayyyy" // Same length (9) and same 'a' at offset 4!
+        undoKey()
+        check(editor.string == "xxxxayyyy" && !undo.canRedo,
+              "commit: stale undo corrupted same-length reloaded text: \(editor.string)")
+
+        // Shared fieldEditor: an undo recorded on field A must NEVER mutate field B
+        // even when field B holds identical text.
+        let fieldA = NSTextField(frame: NSRect(x: 0, y: 0, width: 140, height: 22))
+        let fieldB = NSTextField(frame: NSRect(x: 150, y: 0, width: 140, height: 22))
+        window.contentView!.addSubview(fieldA)
+        window.contentView!.addSubview(fieldB)
+        fieldA.stringValue = "KEEPtail"
+        fieldB.stringValue = "KEEPXtail"
+        check(window.makeFirstResponder(fieldA), "commit: focus fieldA")
+        guard let feA = window.firstResponder as? NSTextView else { fatalError("commit: missing feA") }
+        feA.setSelectedRange(NSRange(location: 4, length: 0))
+        guard case let .ready(tokA) = injector.probeTarget() else { fatalError("commit: probe fieldA") }
+        check(
+            injector.replaceSuffixChecked(removedSuffix: "", insertText: "X", target: tokA) { true } == .succeeded,
+            "commit: fieldA insert failed"
+        )
+        check(feA.string == "KEEPXtail", "commit: fieldA mismatch: \(feA.string)")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        check(window.makeFirstResponder(fieldB), "commit: focus fieldB")
+        guard let feB = window.firstResponder as? NSTextView else { fatalError("commit: missing feB") }
+        check(feA === feB && feB.string == "KEEPXtail", "commit: shared fieldEditor setup mismatch")
+        feB.undoManager?.undo()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        check(feB.string == "KEEPXtail" && fieldB.stringValue == "KEEPXtail",
+              "commit: fieldA undo record mutated fieldB: \(feB.string)")
+        print("PASS: stale undo safely ignores reloaded content and reassigned fieldEditor")
     }
 
     private static func testInProcessDictationAndConcurrentLayoutDeadlockRegression() {

@@ -546,9 +546,10 @@ final class InjectionStateMachine {
         return (generation, sessionGeneration)
     }
 
-    private func isCurrent(_ utterance: DictationUtterance, token: UInt64) -> Bool {
+    private func isCurrent(_ utterance: DictationUtterance, token: UInt64, expectedFocus: UInt64? = nil) -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
+        if let expectedFocus, focusEpoch != expectedFocus { return false }
         return sessionID == utterance.sessionID && generation == token
             && utterance.utteranceID > discardedThroughID && utterance.startedAt > lastUserInputAt
     }
@@ -709,7 +710,7 @@ final class InjectionStateMachine {
         let decorated = Self.decorateForInterSentenceSpacing(text, after: prevChar)
         let (removedSuffix, suffix) = diff(old: pendingText, new: decorated)
         let shouldContinue = { [writeFocus] in
-            self.isCurrent(utterance, token: token) && self.focusSnapshot().epoch == writeFocus
+            self.isCurrent(utterance, token: token, expectedFocus: writeFocus)
         }
         var outcome = injector.replaceSuffixChecked(
             removedSuffix: removedSuffix,
