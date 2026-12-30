@@ -21,7 +21,8 @@ enum AXTextWriteResult: Equatable {
 }
 
 /// Non-owning handle for an in-process AppKit text view so tokens never retain windows or views,
-/// never release AppKit objects off the main thread, and never route own-process controls through
+/// never release AppKit objects off the main thread, distinguish shared window field editors by
+/// their owning control (`textView.delegate`), and never route own-process controls through
 /// cross-process `AXUIElement*` IPC (whose in-process `_AXXMIG*` short-circuit invokes AppKit on
 /// the caller's background thread and deadlocks `NSViewHierarchyLock` <-> `NSTextContentStorage`).
 final class WeakTextViewRef {
@@ -30,21 +31,39 @@ final class WeakTextViewRef {
     private static var nextInstanceID: UInt64 = 1
 
     fileprivate weak var textView: NSTextView?
+    fileprivate weak var fieldEditorOwner: AnyObject?
     let instanceID: UInt64
+    let isFieldEditor: Bool
+    let ownerInstanceID: UInt64
 
     /// Must be called on the main thread.
     init(_ textView: NSTextView) {
         precondition(Thread.isMainThread)
         self.textView = textView
         self.instanceID = Self.stableInstanceID(for: textView)
+        self.isFieldEditor = textView.isFieldEditor
+        if textView.isFieldEditor, let owner = textView.delegate as AnyObject? {
+            self.fieldEditorOwner = owner
+            self.ownerInstanceID = Self.stableInstanceID(for: owner)
+        } else {
+            self.fieldEditorOwner = nil
+            self.ownerInstanceID = 0
+        }
     }
 
     func matches(_ other: WeakTextViewRef) -> Bool {
-        instanceID == other.instanceID
+        guard instanceID == other.instanceID,
+              isFieldEditor == other.isFieldEditor,
+              ownerInstanceID == other.ownerInstanceID
+        else { return false }
+        if isFieldEditor {
+            return ownerInstanceID != 0
+        }
+        return true
     }
 
-    private static func stableInstanceID(for textView: NSTextView) -> UInt64 {
-        if let existing = objc_getAssociatedObject(textView, &instanceIDKey) as? NSNumber {
+    private static func stableInstanceID(for object: AnyObject) -> UInt64 {
+        if let existing = objc_getAssociatedObject(object, &instanceIDKey) as? NSNumber {
             return existing.uint64Value
         }
         idLock.lock()
@@ -52,13 +71,85 @@ final class WeakTextViewRef {
         nextInstanceID &+= 1
         idLock.unlock()
         objc_setAssociatedObject(
-            textView,
+            object,
             &instanceIDKey,
             NSNumber(value: assigned),
             .OBJC_ASSOCIATION_RETAIN_NONATOMIC
         )
         return assigned
     }
+}
+
+/// Commit gate handed to a main-thread transactional closure so the background caller
+/// can time out cleanly BEFORE any buffer mutation, while strictly distinguishing
+/// pre-commit timeout (`.timedOutBeforeCommit`) from post-commit uncertainty (`.timedOutAfterCommit`).
+final class MainThreadCommitGate {
+    private enum Phase {
+        case pending
+        case running
+        case committing
+        case completed
+        case timedOut
+    }
+
+    private let lock = NSLock()
+    private var phase: Phase = .pending
+
+    fileprivate func tryClaimForExecution() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard phase == .pending else { return false }
+        phase = .running
+        return true
+    }
+
+    /// Called on main thread immediately before mutating the buffer.
+    /// Returns `false` if the background caller already timed out before commit.
+    func tryBeginCommit() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard phase == .running else { return false }
+        phase = .committing
+        return true
+    }
+
+    var isStillValid: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return phase == .running || phase == .committing
+    }
+
+    fileprivate func markCompleted() {
+        lock.lock()
+        phase = .completed
+        lock.unlock()
+    }
+
+    /// Returns `true` if cancelled strictly BEFORE commit (guaranteed zero buffer mutation),
+    /// or `false` if main thread already entered `.committing` / `.completed`.
+    fileprivate func tryTimeOutBeforeCommit() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch phase {
+        case .pending, .running:
+            phase = .timedOut
+            return true
+        case .committing, .completed, .timedOut:
+            return false
+        }
+    }
+
+    fileprivate var hasCompleted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return phase == .completed
+    }
+}
+
+enum MainThreadExecutionOutcome<T> {
+    case completed(T)
+    case timedOutBeforeCommit
+    case timedOutAfterCommit
 }
 
 /// A write and any later edits to it must stay on the same control.
@@ -118,6 +209,11 @@ struct InjectionTargetToken {
             if parentRole == "AXWebArea" { return true }
             if parentRole == kAXWindowRole || parentRole == kAXApplicationRole { break }
         }
+        return false
+    }
+
+    var isInProcess: Bool {
+        if case .inProcessTextView = element { return true }
         return false
     }
 
@@ -225,31 +321,48 @@ protocol TextInjectionBackend: AnyObject {
     func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String?
     func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult
+    func replaceInProcessText(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken,
+        shouldContinue: @escaping () -> Bool
+    ) -> TextInjectionOutcome?
     func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool
     func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool
+}
+
+extension TextInjectionBackend {
+    func replaceInProcessText(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken,
+        shouldContinue: @escaping () -> Bool
+    ) -> TextInjectionOutcome? {
+        nil
+    }
 }
 
 /// Simulated keyboard input via verified AX atomic replacement + guarded UTF-16 chunked CGEvent.
 protocol TextInjecting: AnyObject {
     func backspace(count: Int, shouldContinue: () -> Bool) -> Bool
     func typeText(_ text: String, shouldContinue: () -> Bool) -> Bool
-    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: () -> Bool) -> Bool
+    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: @escaping () -> Bool) -> Bool
     func probeTarget() -> TargetProbeResult
     func replaceSuffixChecked(
         removedSuffix: String,
         insertText: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome
     func removeDraftChecked(
         removedSuffix: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome
 }
 
 extension TextInjecting {
-    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: () -> Bool) -> Bool {
+    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: @escaping () -> Bool) -> Bool {
         guard backspace(count: removedSuffix.count, shouldContinue: shouldContinue) else {
             return false
         }
@@ -272,7 +385,7 @@ extension TextInjecting {
         removedSuffix: String,
         insertText: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome {
         guard shouldContinue() else { return .cancelled }
         let ok = replaceSuffix(removedSuffix: removedSuffix, insertText: insertText, shouldContinue: shouldContinue)
@@ -283,7 +396,7 @@ extension TextInjecting {
     func removeDraftChecked(
         removedSuffix: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome {
         guard shouldContinue() else { return .cancelled }
         guard !removedSuffix.isEmpty else { return .succeeded }
@@ -308,6 +421,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     private let frontmostAppProvider: () -> (pid: pid_t, bundleID: String?)?
     private let keyWindowProvider: () -> NSWindow?
     private let mainThreadTimeout: TimeInterval
+    private let menuLock = NSLock()
+    private var menuTrackingDepth = 0
+    private var menuObservers: [NSObjectProtocol] = []
 
     private static let blockedCredentialBundleIDs: Set<String> = [
         "com.apple.keychainaccess",
@@ -334,6 +450,28 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         }
         self.keyWindowProvider = keyWindowProvider ?? { NSApp?.keyWindow }
         self.mainThreadTimeout = max(0.02, mainThreadTimeout)
+
+        let beginObs = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.adjustMenuTracking(delta: 1)
+        }
+        let endObs = NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.adjustMenuTracking(delta: -1)
+        }
+        self.menuObservers = [beginObs, endObs]
+    }
+
+    deinit {
+        for obs in menuObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     var isAccessibilityTrusted: Bool {
@@ -520,7 +658,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         case let .inProcessTextView(ref):
             guard range.location >= 0, range.length >= 0 else { return false }
             return Self.runOnMain(timeout: mainThreadTimeout) {
-                guard let tv = self.liveFocusedInProcessTextView(ref), tv.isEditable else { return false }
+                guard let tv = self.liveFocusedInProcessTextView(ref), tv.isEditable, !tv.hasMarkedText() else {
+                    return false
+                }
                 let nsLen = (tv.string as NSString).length
                 guard range.location <= nsLen, range.location + range.length <= nsLen else { return false }
                 tv.setSelectedRange(NSRange(location: range.location, length: range.length))
@@ -538,11 +678,13 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
         switch token.element {
         case let .inProcessTextView(ref):
-            return Self.runOnMain(timeout: mainThreadTimeout) {
-                guard let tv = self.liveFocusedInProcessTextView(ref), tv.isEditable else {
-                    return .failed
-                }
-                guard !tv.hasMarkedText() else { return .failed }
+            let execution = Self.runOnMainTransactional(timeout: mainThreadTimeout) { gate -> AXTextWriteResult in
+                guard !self.isMenuTrackingActive(),
+                      let tv = self.liveFocusedInProcessTextView(ref),
+                      tv.isEditable,
+                      !Self.isInProcessTextViewSecure(tv),
+                      !tv.hasMarkedText()
+                else { return .failed }
                 let range = tv.selectedRange()
                 guard range.location != NSNotFound else { return .failed }
                 let nsLen = (tv.string as NSString).length
@@ -552,6 +694,13 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                 guard tv.shouldChangeText(in: range, replacementString: text) else {
                     return .failed
                 }
+                guard !self.isMenuTrackingActive(),
+                      self.liveFocusedInProcessTextView(ref) === tv,
+                      tv.isEditable,
+                      !tv.hasMarkedText(),
+                      tv.selectedRange() == range,
+                      gate.tryBeginCommit()
+                else { return .failed }
                 tv.replaceCharacters(in: range, with: text)
                 tv.didChangeText()
                 let updatedLen = (tv.string as NSString).length
@@ -559,7 +708,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                 tv.setSelectedRange(newCaret)
                 tv.scrollRangeToVisible(newCaret)
                 return .succeeded
-            } ?? .failed
+            }
+            if case let .completed(res) = execution { return res }
+            return .failed
         case let .axElement(element):
             let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
             switch err {
@@ -572,6 +723,135 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             }
         case .synthetic, .none:
             return .unsupported
+        }
+    }
+
+    /// Executes an in-process AppKit replacement as ONE atomic main-thread transaction:
+    /// re-verifies cancellation, secure input, menu tracking, window/responder/field-editor owner,
+    /// IME marked text, empty selection, and suffix match immediately before committing, and gates
+    /// the actual buffer mutation through `MainThreadCommitGate` so timeouts never produce late writes.
+    func replaceInProcessText(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken,
+        shouldContinue: @escaping () -> Bool
+    ) -> TextInjectionOutcome? {
+        guard case let .inProcessTextView(ref) = target.element else { return nil }
+        let execution = Self.runOnMainTransactional(timeout: mainThreadTimeout) { gate -> TextInjectionOutcome in
+            guard shouldContinue() else { return .cancelled }
+            if self.isSecureEventInputEnabled() {
+                return .blockedSecureInput
+            }
+            if self.isMenuTrackingActive() {
+                return .targetConflict(reason: "menu_tracking_active")
+            }
+            guard let tv = self.liveFocusedInProcessTextView(ref) else {
+                return .targetConflict(reason: "focus_changed")
+            }
+            if Self.isInProcessTextViewSecure(tv) {
+                return .blockedSecureInput
+            }
+            guard tv.isEditable else {
+                return .targetConflict(reason: "in_process_not_editable")
+            }
+            guard !tv.hasMarkedText() else {
+                return .targetConflict(reason: "ime_marked_text")
+            }
+
+            let currentRange = tv.selectedRange()
+            guard currentRange.location != NSNotFound else {
+                return .targetConflict(reason: "selection_unreadable")
+            }
+            guard currentRange.length == 0 else {
+                return .targetConflict(reason: "non_empty_selection")
+            }
+            let removedUTF16Len = removedSuffix.utf16.count
+            let nsText = tv.string as NSString
+            guard currentRange.location >= removedUTF16Len, currentRange.location <= nsText.length else {
+                return .targetConflict(reason: "caret_before_suffix")
+            }
+            let replaceRange = NSRange(location: currentRange.location - removedUTF16Len, length: removedUTF16Len)
+            if removedUTF16Len > 0 {
+                guard nsText.substring(with: replaceRange) == removedSuffix else {
+                    return .targetConflict(reason: "suffix_mismatch")
+                }
+            }
+            if removedSuffix.isEmpty && insertText.isEmpty {
+                return shouldContinue() ? .succeeded : .cancelled
+            }
+
+            guard shouldContinue(), gate.isStillValid else {
+                return shouldContinue() ? .targetConflict(reason: "in_process_main_thread_timeout") : .cancelled
+            }
+            guard tv.shouldChangeText(in: replaceRange, replacementString: insertText) else {
+                return .targetConflict(reason: "in_process_write_vetoed")
+            }
+
+            // Re-verify all invariants after delegate returns (in case delegate spun RunLoop or stalled),
+            // then acquire the commit gate atomically before mutating textStorage.
+            guard shouldContinue() else { return .cancelled }
+            if self.isSecureEventInputEnabled() || Self.isInProcessTextViewSecure(tv) {
+                return .blockedSecureInput
+            }
+            if self.isMenuTrackingActive() {
+                return .targetConflict(reason: "menu_tracking_active")
+            }
+            guard self.liveFocusedInProcessTextView(ref) === tv, tv.isEditable else {
+                return .targetConflict(reason: "focus_changed")
+            }
+            guard !tv.hasMarkedText() else {
+                return .targetConflict(reason: "ime_marked_text")
+            }
+            let postDelegateRange = tv.selectedRange()
+            guard postDelegateRange == currentRange else {
+                return .targetConflict(reason: postDelegateRange.length != 0 ? "non_empty_selection" : "caret_moved")
+            }
+            let postDelegateNS = tv.string as NSString
+            guard postDelegateRange.location <= postDelegateNS.length else {
+                return .targetConflict(reason: "caret_before_suffix")
+            }
+            if removedUTF16Len > 0 {
+                guard postDelegateNS.substring(with: replaceRange) == removedSuffix else {
+                    return .targetConflict(reason: "suffix_mismatch")
+                }
+            }
+            guard gate.tryBeginCommit() else {
+                return .targetConflict(reason: "in_process_main_thread_timeout")
+            }
+
+            tv.replaceCharacters(in: replaceRange, with: insertText)
+            tv.didChangeText()
+            let expectedLocation = replaceRange.location + insertText.utf16.count
+            let updatedNS = tv.string as NSString
+            let clampedCaret = NSRange(location: min(expectedLocation, updatedNS.length), length: 0)
+            tv.setSelectedRange(clampedCaret)
+            tv.scrollRangeToVisible(clampedCaret)
+
+            let verifiedRange = tv.selectedRange()
+            guard verifiedRange.length == 0, verifiedRange.location == expectedLocation else {
+                return .writeUncertain(reason: "post_write_caret_mismatch")
+            }
+            if !insertText.isEmpty {
+                let finalNS = tv.string as NSString
+                let insertedLen = insertText.utf16.count
+                guard verifiedRange.location >= insertedLen, verifiedRange.location <= finalNS.length else {
+                    return .writeUncertain(reason: "post_write_text_unreadable")
+                }
+                let written = finalNS.substring(with: NSRange(location: verifiedRange.location - insertedLen, length: insertedLen))
+                guard written == insertText else {
+                    return .writeUncertain(reason: "post_write_text_mismatch")
+                }
+            }
+            return .succeeded
+        }
+
+        switch execution {
+        case let .completed(outcome):
+            return outcome
+        case .timedOutBeforeCommit:
+            return .targetConflict(reason: "in_process_main_thread_timeout")
+        case .timedOutAfterCommit:
+            return .writeUncertain(reason: "in_process_write_timeout")
         }
     }
 
@@ -613,13 +893,14 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             markInjected(up)
             guard shouldContinue() else { return false }
             if let targetPID {
-                guard targetPID > 0, frontmostAppProvider()?.pid == targetPID,
+                guard targetPID > 0, targetPID != ownPID, frontmostAppProvider()?.pid == targetPID,
                       shouldContinue() else { return false }
                 down.flags = []
                 up.flags = []
                 down.postToPid(targetPID)
                 up.postToPid(targetPID)
             } else {
+                guard frontmostAppProvider()?.pid != ownPID else { return false }
                 down.post(tap: .cghidEventTap)
                 up.post(tap: .cghidEventTap)
             }
@@ -632,6 +913,28 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
 
     // MARK: - In-process AppKit helpers (strictly main-thread confined, zero AX IPC)
 
+    private func adjustMenuTracking(delta: Int) {
+        menuLock.lock()
+        menuTrackingDepth = max(0, menuTrackingDepth + delta)
+        menuLock.unlock()
+    }
+
+    private func isMenuTrackingActive() -> Bool {
+        precondition(Thread.isMainThread)
+        menuLock.lock()
+        let depth = menuTrackingDepth
+        menuLock.unlock()
+        return depth > 0 || RunLoop.current.currentMode == .eventTracking
+    }
+
+    private static func isInProcessTextViewSecure(_ textView: NSTextView) -> Bool {
+        precondition(Thread.isMainThread)
+        let className = NSStringFromClass(type(of: textView)).lowercased()
+        return (textView.delegate is NSSecureTextField)
+            || className.contains("secure")
+            || (textView.accessibilitySubrole() == .secureTextField)
+    }
+
     private func captureInProcessFocusedTarget(
         appPID: pid_t,
         bundleID: String?,
@@ -639,8 +942,9 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     ) -> FocusedTargetSnapshot? {
         Self.runOnMain(timeout: mainThreadTimeout) {
             guard self.frontmostAppProvider()?.pid == appPID else { return nil }
-            let window = self.keyWindowProvider()
-            let responder = window?.firstResponder
+            guard !self.isMenuTrackingActive() else { return nil }
+            guard let window = self.keyWindowProvider(), window.attachedSheet == nil else { return nil }
+            let responder = window.firstResponder
             var elementIdentity: InjectionElementIdentity?
             var isSecureElement = isBlockedCredentialApp
             var supportsAtomic = false
@@ -648,10 +952,10 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             var role: String?
 
             if let textView = responder as? NSTextView {
-                let className = NSStringFromClass(type(of: textView)).lowercased()
-                let isSecureText = (textView.delegate is NSSecureTextField)
-                    || className.contains("secure")
-                    || (textView.accessibilitySubrole() == .secureTextField)
+                if textView.isFieldEditor && textView.delegate == nil {
+                    return nil
+                }
+                let isSecureText = Self.isInProcessTextViewSecure(textView)
                 elementIdentity = .inProcessTextView(WeakTextViewRef(textView))
                 role = textView.isFieldEditor ? (kAXTextFieldRole as String) : (kAXTextAreaRole as String)
                 if isSecureText {
@@ -660,6 +964,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
                     acceptsText = true
                     let selection = textView.selectedRange()
                     if !TextInputCompatibility.alwaysPreview(bundleID),
+                       !textView.hasMarkedText(),
                        selection.location != NSNotFound,
                        selection.length == 0
                     {
@@ -673,7 +978,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             if !isSecureElement && !acceptsText {
                 return nil
             }
-            let windowTitle: String? = elementIdentity == nil ? window?.title : nil
+            let windowTitle: String? = elementIdentity == nil ? window.title : nil
             guard self.frontmostAppProvider()?.pid == appPID else { return nil }
             let token = InjectionTargetToken(
                 appPID: appPID,
@@ -695,56 +1000,85 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     private func liveFocusedInProcessTextView(_ ref: WeakTextViewRef) -> NSTextView? {
         precondition(Thread.isMainThread)
         guard frontmostAppProvider()?.pid == ownPID,
+              !isMenuTrackingActive(),
               let window = keyWindowProvider(),
+              window.attachedSheet == nil,
               let tv = ref.textView,
               tv.window === window,
               window.firstResponder === tv
         else { return nil }
+        if ref.isFieldEditor {
+            guard tv.isFieldEditor,
+                  ref.ownerInstanceID != 0,
+                  let expectedOwner = ref.fieldEditorOwner,
+                  let currentOwner = tv.delegate as AnyObject?,
+                  currentOwner === expectedOwner
+            else { return nil }
+        } else if tv.isFieldEditor {
+            return nil
+        }
         return tv
     }
 
-    /// Runs `work` on the main thread with a bounded wait so a blocked main runloop (e.g., modal
-    /// loop, menu tracking, shutdown, or test barrier) can never deadlock `injectionQueue`.
-    /// If the wait expires before the main thread claims the task, `work` is skipped when drained.
-    static func runOnMain<T>(timeout: TimeInterval, _ work: @escaping () -> T) -> T? {
+    /// Runs `work` on the main thread with a bounded wait and explicit pre-commit / post-commit gate.
+    /// If the wait expires before `gate.tryBeginCommit()`, returns `.timedOutBeforeCommit` and ensures
+    /// `tryBeginCommit()` will return `false` when the main thread reaches it (zero late writes).
+    static func runOnMainTransactional<T>(
+        timeout: TimeInterval,
+        postCommitGrace: TimeInterval = 2.0,
+        _ work: @escaping (MainThreadCommitGate) -> T
+    ) -> MainThreadExecutionOutcome<T> {
+        let gate = MainThreadCommitGate()
         if Thread.isMainThread {
-            return work()
+            _ = gate.tryClaimForExecution()
+            let value = work(gate)
+            gate.markCompleted()
+            return .completed(value)
         }
-        let lock = NSLock()
-        var state = 0 // 0 = pending, 1 = running/done, 2 = timedOut
+        let resultLock = NSLock()
         var result: T?
         let sem = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
-            lock.lock()
-            guard state == 0 else {
-                lock.unlock()
-                return
-            }
-            state = 1
-            lock.unlock()
-            let value = work()
-            lock.lock()
+            guard gate.tryClaimForExecution() else { return }
+            let value = work(gate)
+            resultLock.lock()
             result = value
-            lock.unlock()
+            resultLock.unlock()
+            gate.markCompleted()
             sem.signal()
         }
         if sem.wait(timeout: .now() + timeout) == .timedOut {
-            lock.lock()
-            if state == 0 {
-                state = 2
-                lock.unlock()
-                return nil
+            if gate.tryTimeOutBeforeCommit() {
+                return .timedOutBeforeCommit
             }
-            lock.unlock()
-            // Main thread already started executing `work`; wait briefly for completion so we
-            // never report a committed in-process edit as failed.
-            if sem.wait(timeout: .now() + 2.0) == .timedOut {
-                return nil
+            if !gate.hasCompleted {
+                _ = sem.wait(timeout: .now() + postCommitGrace)
             }
+            resultLock.lock()
+            let maybeResult = result
+            resultLock.unlock()
+            if let value = maybeResult, gate.hasCompleted {
+                return .completed(value)
+            }
+            return .timedOutAfterCommit
         }
-        lock.lock()
-        defer { lock.unlock() }
-        return result
+        resultLock.lock()
+        let value = result
+        resultLock.unlock()
+        if let value {
+            return .completed(value)
+        }
+        return .timedOutAfterCommit
+    }
+
+    /// Convenience wrapper for read-only main-thread queries.
+    static func runOnMain<T>(timeout: TimeInterval, _ work: @escaping () -> T) -> T? {
+        switch runOnMainTransactional(timeout: timeout, { _ in work() }) {
+        case let .completed(value):
+            return value
+        case .timedOutBeforeCommit, .timedOutAfterCommit:
+            return nil
+        }
     }
 
     // MARK: - Private AX inspection helpers
@@ -885,7 +1219,7 @@ final class TextInjector: TextInjecting {
         return .ready(snapshot.token)
     }
 
-    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: () -> Bool) -> Bool {
+    func replaceSuffix(removedSuffix: String, insertText: String, shouldContinue: @escaping () -> Bool) -> Bool {
         replaceSuffixChecked(
             removedSuffix: removedSuffix,
             insertText: insertText,
@@ -898,7 +1232,7 @@ final class TextInjector: TextInjecting {
         removedSuffix: String,
         insertText: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome {
         guard shouldContinue() else { return .cancelled }
 
@@ -914,6 +1248,23 @@ final class TextInjector: TextInjecting {
         }
         if let boundTarget = target, !boundTarget.matches(snapshot.token) {
             return .targetConflict(reason: "focus_changed")
+        }
+
+        // In-process AppKit targets MUST execute as a single main-thread atomic transaction
+        // and NEVER downgrade to blind CGEvent keystrokes (even if selection/IME/timeout fails).
+        if snapshot.token.isInProcess || target?.isInProcess == true {
+            guard snapshot.token.isInProcess else {
+                return .targetConflict(reason: "focus_changed")
+            }
+            if let outcome = backend.replaceInProcessText(
+                removedSuffix: removedSuffix,
+                insertText: insertText,
+                target: snapshot.token,
+                shouldContinue: shouldContinue
+            ) {
+                return outcome
+            }
+            return .targetConflict(reason: "in_process_transaction_unavailable")
         }
 
         if removedSuffix.isEmpty && insertText.isEmpty {
@@ -981,7 +1332,7 @@ final class TextInjector: TextInjecting {
     func removeDraftChecked(
         removedSuffix: String,
         target: InjectionTargetToken?,
-        shouldContinue: () -> Bool
+        shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome {
         guard shouldContinue() else { return .cancelled }
         if backend.isSecureEventInputEnabled() {

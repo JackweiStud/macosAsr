@@ -672,10 +672,12 @@ final class InjectionStateMachine {
             case let .ready(current):
                 let change = original.map { $0.matches(current) ? "same" : ($0.appPID == current.appPID ? "field" : "app") } ?? "initial"
                 boundUtterance = utterance
-                let preferKeys = compatibilityPreviewReason(for: current) != nil
-                    || (current.supportsVerifiedAX && current.isWebEditor)
+                let preferKeys = !current.isInProcess && (
+                    compatibilityPreviewReason(for: current) != nil
+                        || (current.supportsVerifiedAX && current.isWebEditor)
+                )
                 var destination = preferKeys ? current.withVerifiedAX(false) : current
-                destination.postToBoundApp = true
+                destination.postToBoundApp = !current.isInProcess
                 boundTarget = destination
                 if change == "app" || change == "field" {
                     AppLogger.log("translation_retarget u=\(utterance.utteranceID) change=\(change) from=\(original?.diagnosticApp ?? "unknown") to=\(current.diagnosticApp)")
@@ -719,7 +721,7 @@ final class InjectionStateMachine {
         // Confirmed-unwritten AX unsupported fallback:
         // - During partial with no prior writes: downgrade target to HUD-staged mode (zero editor writes, zero blind deletes).
         // - During final with pure forward insert (`removedSuffix.isEmpty`): allow single clean CGEvent commit on stable non-secure target.
-        if case .axUnsupported = outcome, removedSuffix.isEmpty, pendingText.isEmpty {
+        if case .axUnsupported = outcome, removedSuffix.isEmpty, pendingText.isEmpty, !target.isInProcess {
             deferLiveWrites(for: target)
             canRecheckAX = false
             boundTarget = target.withVerifiedAX(false)
@@ -745,16 +747,21 @@ final class InjectionStateMachine {
             outcome = .writeUncertain(reason: "focus_navigation_during_write")
         }
         if isFinal {
-            let ax = boundTarget?.supportsVerifiedAX == true
+            let route: String
+            if target.isInProcess {
+                route = "appkit"
+            } else {
+                route = (boundTarget?.supportsVerifiedAX == true) ? "ax" : "cg"
+            }
             let result: String
             switch outcome {
             case .succeeded:
-                result = removedSuffix.isEmpty && suffix.isEmpty ? "unchanged" : (ax ? "verified" : "posted")
+                result = removedSuffix.isEmpty && suffix.isEmpty ? "unchanged" : (route == "cg" ? "posted" : "verified")
             case .cancelled: result = "cancelled"
             case .blockedSecureInput: result = "secure"
             case let .targetConflict(reason), let .writeUncertain(reason), let .axUnsupported(reason): result = reason
             }
-            AppLogger.log("injection_final sid=\(utterance.sessionID) u=\(utterance.utteranceID) app=\(target.diagnosticApp) route=\(ax ? "ax" : "cg") result=\(result)")
+            AppLogger.log("injection_final sid=\(utterance.sessionID) u=\(utterance.utteranceID) app=\(target.diagnosticApp) route=\(route) result=\(result)")
         }
         switch outcome {
         case .succeeded:

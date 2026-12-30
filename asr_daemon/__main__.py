@@ -132,7 +132,14 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
 
     mlx_cache_limit_env = environ.get("MACOSASR_MLX_CACHE_LIMIT_MB")
     if mlx_cache_limit_env:
-        config.mlx_cache_limit_mb = max(0, int(mlx_cache_limit_env))
+        try:
+            config.mlx_cache_limit_mb = max(0, int(mlx_cache_limit_env.strip()))
+        except ValueError:
+            logging.warning(
+                "Ignoring invalid MACOSASR_MLX_CACHE_LIMIT_MB=%r; keeping default=%d",
+                mlx_cache_limit_env,
+                config.mlx_cache_limit_mb,
+            )
 
     output_lang_env = environ.get("MACOSASR_OUTPUT_LANGUAGE")
     if output_lang_env is not None:

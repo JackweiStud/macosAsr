@@ -21,6 +21,82 @@ private final class DirtyTracker: NSObject, NSTextViewDelegate {
     }
 }
 
+private final class SlowShouldChangeDelegate: NSObject, NSTextViewDelegate {
+    let delaySeconds: TimeInterval
+    init(delaySeconds: TimeInterval) { self.delaySeconds = delaySeconds }
+    func textView(
+        _ textView: NSTextView,
+        shouldChangeTextIn affectedCharRange: NSRange,
+        replacementString: String?
+    ) -> Bool {
+        Thread.sleep(forTimeInterval: delaySeconds)
+        return true
+    }
+}
+
+private final class MainThreadDeinitTextView: NSTextView {
+    static var deinitCount = 0
+    static var allDeinitsOnMain = true
+    deinit {
+        Self.deinitCount += 1
+        if !Thread.isMainThread {
+            Self.allDeinitsOnMain = false
+        }
+    }
+}
+
+private final class SpyInProcessBackend: TextInjectionBackend {
+    let inner: SystemTextInjectionBackend
+    var cgEventPosts = 0
+    var stallNextTransactionSeconds: TimeInterval = 0
+    var beforeTransaction: (() -> Void)?
+
+    var isAccessibilityTrusted: Bool { true }
+    func registerForAccessibilityPrompt() {}
+    func isSecureEventInputEnabled() -> Bool { false }
+
+    init(_ inner: SystemTextInjectionBackend) { self.inner = inner }
+
+    func captureFocusedTarget() -> FocusedTargetSnapshot? { inner.captureFocusedTarget() }
+    func readSelectedRange(for token: InjectionTargetToken) -> CFRange? { inner.readSelectedRange(for: token) }
+    func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String? {
+        inner.readSuffixBeforeCaret(for: token, caretLocation: caretLocation, utf16Length: utf16Length)
+    }
+    func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool {
+        inner.setSelectedRange(range, for: token)
+    }
+    func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
+        inner.setSelectedText(text, for: token)
+    }
+    func replaceInProcessText(
+        removedSuffix: String,
+        insertText: String,
+        target: InjectionTargetToken,
+        shouldContinue: @escaping () -> Bool
+    ) -> TextInjectionOutcome? {
+        if stallNextTransactionSeconds > 0 {
+            let delay = stallNextTransactionSeconds
+            stallNextTransactionSeconds = 0
+            DispatchQueue.main.async { Thread.sleep(forTimeInterval: delay) }
+        }
+        beforeTransaction?()
+        return inner.replaceInProcessText(
+            removedSuffix: removedSuffix,
+            insertText: insertText,
+            target: target,
+            shouldContinue: shouldContinue
+        )
+    }
+    func postBackspace(count: Int, shouldContinue: () -> Bool) -> Bool {
+        cgEventPosts += 1
+        return true
+    }
+    func postUnicodeText(_ text: String, targetPID: pid_t?, shouldContinue: () -> Bool, beforeNextChunk: () -> Bool) -> Bool {
+        cgEventPosts += 1
+        return true
+    }
+}
+
 private func keyEvent(
     chars: String,
     ignoringModifiers: String? = nil,
@@ -399,6 +475,278 @@ struct SettingsEditorSelfTest {
         }
         check(pumpMainRunLoop(until: { stopped }, timeout: 2.0), "onSessionStopped timed out")
 
-        print("PASS: In-process Settings dictation, concurrent layout deadlock regression & guardrails (12 cases)")
+        func runOffMain<T>(_ work: @escaping () -> T) -> T {
+            let boxLock = NSLock()
+            var output: T?
+            var finished = false
+            DispatchQueue.global().async {
+                let value = work()
+                boxLock.lock()
+                output = value
+                finished = true
+                boxLock.unlock()
+            }
+            let ok = pumpMainRunLoop(until: {
+                boxLock.lock()
+                defer { boxLock.unlock() }
+                return finished
+            }, timeout: 5.0)
+            check(ok, "background helper timed out")
+            boxLock.lock()
+            defer { boxLock.unlock() }
+            return output!
+        }
+
+        // 13. P1-1 regression: selection change / real cancellation right before main-thread commit
+        //     must NEVER overwrite user-selected text ("KEEPtail" must never become "Xtail").
+        do {
+            let spy = SpyInProcessBackend(
+                SystemTextInjectionBackend(
+                    ownPID: ownPID,
+                    frontmostAppProvider: { (ownPID, "com.macosasr.app") },
+                    keyWindowProvider: { window },
+                    mainThreadTimeout: 0.10
+                )
+            )
+            let spyInjector = TextInjector(backend: spy)
+            let spyMachine = InjectionStateMachine(injector: spyInjector)
+            check(window.makeFirstResponder(editor), "P1-1: failed to focus editor")
+            editor.string = "KEEPtail"
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+
+            var settledResult: String? = "UNSET"
+            spyMachine.onFinalSettledPreview = { committed, _ in
+                DispatchQueue.main.async { settledResult = committed }
+            }
+            spy.beforeTransaction = {
+                DispatchQueue.main.async {
+                    _ = spyMachine.onUserInputInterrupted()
+                    editor.setSelectedRange(NSRange(location: 0, length: 4))
+                }
+            }
+            spyMachine.onSessionStarted("s-p1-1")
+            spyMachine.onFinal("X", utterance: DictationUtterance(sessionID: "s-p1-1", utteranceID: 1, startedAt: 200))
+            check(pumpMainRunLoop(until: { settledResult != "UNSET" }, timeout: 3.0), "P1-1: cancel test timed out")
+            spy.beforeTransaction = nil
+            check(editor.string == "KEEPtail", "P1-1: cancelled write mutated editor: \(editor.string)")
+            check(spy.cgEventPosts == 0, "P1-1: unexpected CGEvent fallback")
+
+            // Selection change without cancellation right before transaction executes -> non_empty_selection.
+            editor.string = "KEEPtail"
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            guard case let .ready(tok) = spyInjector.probeTarget() else { fatalError("P1-1b: probe failed") }
+            spy.beforeTransaction = {
+                DispatchQueue.main.async {
+                    editor.setSelectedRange(NSRange(location: 0, length: 4))
+                }
+            }
+            let outcome = runOffMain {
+                spyInjector.replaceSuffixChecked(removedSuffix: "", insertText: "X", target: tok) { true }
+            }
+            spy.beforeTransaction = nil
+            check(outcome == .targetConflict(reason: "non_empty_selection"),
+                  "P1-1b: expected non_empty_selection, got \(outcome)")
+            check(editor.string == "KEEPtail", "P1-1b: selection was overwritten: \(editor.string)")
+            check(spy.cgEventPosts == 0, "P1-1b: unexpected CGEvent fallback")
+        }
+
+        // 14. P1-2 regression: main-thread timeout on BOTH non-empty selection and verified in-process target
+        //     must NEVER downgrade to CGEvent keystrokes.
+        do {
+            let spy = SpyInProcessBackend(
+                SystemTextInjectionBackend(
+                    ownPID: ownPID,
+                    frontmostAppProvider: { (ownPID, "com.macosasr.app") },
+                    keyWindowProvider: { window },
+                    mainThreadTimeout: 0.08
+                )
+            )
+            let spyInjector = TextInjector(backend: spy)
+            let spyMachine = InjectionStateMachine(injector: spyInjector)
+            check(window.makeFirstResponder(editor), "P1-2: failed to focus editor")
+
+            // Subcase A: non-empty selection + stalled main thread.
+            editor.string = "preserve"
+            editor.setSelectedRange(NSRange(location: 0, length: 8))
+            guard case let .ready(nonEmptyTok) = spyInjector.probeTarget() else { fatalError("P1-2a: probe failed") }
+            check(!nonEmptyTok.supportsVerifiedAX, "P1-2a: non-empty selection should not be verifiedAX")
+            spy.stallNextTransactionSeconds = 0.22
+            let outA = runOffMain {
+                spyInjector.replaceSuffixChecked(removedSuffix: "", insertText: "X", target: nonEmptyTok) { true }
+            }
+            check(outA == .targetConflict(reason: "in_process_main_thread_timeout"),
+                  "P1-2a: expected in_process_main_thread_timeout, got \(outA)")
+            check(editor.string == "preserve", "P1-2a: text mutated on timeout: \(editor.string)")
+            check(spy.cgEventPosts == 0, "P1-2a: in-process timeout downgraded to CGEvent")
+
+            // Subcase B: verified empty caret + stalled main thread inside InjectionStateMachine.onFinal.
+            editor.string = "preserve"
+            editor.setSelectedRange(NSRange(location: 8, length: 0))
+            var settledB: String? = "UNSET"
+            spyMachine.onFinalSettledPreview = { committed, _ in
+                DispatchQueue.main.async { settledB = committed }
+            }
+            spy.stallNextTransactionSeconds = 0.22
+            spyMachine.onSessionStarted("s-p1-2b")
+            spyMachine.onFinal("X", utterance: DictationUtterance(sessionID: "s-p1-2b", utteranceID: 1, startedAt: 201))
+            check(pumpMainRunLoop(until: { settledB != "UNSET" }, timeout: 3.0), "P1-2b: timed out")
+            check(settledB == nil, "P1-2b: timed-out final should not report committed")
+            check(editor.string == "preserve", "P1-2b: text mutated on verified timeout: \(editor.string)")
+            check(spy.cgEventPosts == 0, "P1-2b: verified in-process timeout downgraded to CGEvent")
+        }
+
+        // 15. P1-3 regression: slow delegate inside shouldChangeText past timeout -> ZERO late write;
+        //     and post-commit stall -> explicitly distinguished as .timedOutAfterCommit.
+        do {
+            let fastBackend = SystemTextInjectionBackend(
+                ownPID: ownPID,
+                frontmostAppProvider: { (ownPID, "com.macosasr.app") },
+                keyWindowProvider: { window },
+                mainThreadTimeout: 0.06
+            )
+            let fastInjector = TextInjector(backend: fastBackend)
+            check(window.makeFirstResponder(editor), "P1-3: failed to focus editor")
+            editor.string = "base"
+            editor.setSelectedRange(NSRange(location: 4, length: 0))
+            guard case let .ready(tok) = fastInjector.probeTarget() else { fatalError("P1-3: probe failed") }
+
+            let slowDelegate = SlowShouldChangeDelegate(delaySeconds: 0.25)
+            editor.delegate = slowDelegate
+            let outcome = runOffMain {
+                fastInjector.replaceSuffixChecked(removedSuffix: "", insertText: "-LATE", target: tok) { true }
+            }
+            // Wait well past slowDelegate's 0.25s sleep to prove ZERO late write occurs.
+            _ = pumpMainRunLoop(until: { false }, timeout: 0.15)
+            editor.delegate = tracker
+            withExtendedLifetime(slowDelegate) {}
+            check(outcome == .targetConflict(reason: "in_process_main_thread_timeout"),
+                  "P1-3: expected pre-commit timeout, got \(outcome)")
+            check(editor.string == "base", "P1-3: slow delegate caused late write after timeout: \(editor.string)")
+
+            // Subcase B: post-commit stall returns .timedOutAfterCommit (truthful write uncertainty).
+            let postCommitOutcome: MainThreadExecutionOutcome<Int> = runOffMain {
+                SystemTextInjectionBackend.runOnMainTransactional(timeout: 0.04, postCommitGrace: 0.05) { gate in
+                    check(gate.tryBeginCommit(), "P1-3b: expected commit gate acquisition")
+                    Thread.sleep(forTimeInterval: 0.18)
+                    return 1
+                }
+            }
+            if case .timedOutAfterCommit = postCommitOutcome {
+                // Expected.
+            } else {
+                fatalError("FAIL: P1-3b expected .timedOutAfterCommit, got \(postCommitOutcome)")
+            }
+        }
+
+        // 16. P1-4 regression: two NSTextFields sharing the same window fieldEditor MUST NOT match
+        //     across controls or write text from field A into field B.
+        do {
+            let fieldA = NSTextField(frame: NSRect(x: 16, y: 10, width: 150, height: 22))
+            let fieldB = NSTextField(frame: NSRect(x: 180, y: 10, width: 150, height: 22))
+            window.contentView?.addSubview(fieldA)
+            window.contentView?.addSubview(fieldB)
+
+            check(window.makeFirstResponder(fieldA), "P1-4: failed to focus fieldA")
+            guard let feA = window.firstResponder as? NSTextView else { fatalError("P1-4: missing fieldEditor A") }
+            feA.setSelectedRange(NSRange(location: 0, length: 0))
+            guard case let .ready(tokA) = injector.probeTarget() else { fatalError("P1-4: probe A failed") }
+
+            check(window.makeFirstResponder(fieldB), "P1-4: failed to focus fieldB")
+            guard let feB = window.firstResponder as? NSTextView else { fatalError("P1-4: missing fieldEditor B") }
+            feB.setSelectedRange(NSRange(location: 0, length: 0))
+            guard case let .ready(tokB) = injector.probeTarget() else { fatalError("P1-4: probe B failed") }
+
+            check(feA === feB, "P1-4: expected AppKit to share window fieldEditor between fieldA and fieldB")
+            check(!tokA.matches(tokB), "P1-4: shared fieldEditor tokens matched across fieldA and fieldB")
+
+            let crossOutcome = runOffMain {
+                injector.replaceSuffixChecked(removedSuffix: "", insertText: "WRONG", target: tokA) { true }
+            }
+            check(crossOutcome == .targetConflict(reason: "focus_changed"),
+                  "P1-4: expected focus_changed across shared fieldEditor, got \(crossOutcome)")
+            check(feB.string.isEmpty && fieldB.stringValue.isEmpty,
+                  "P1-4: wrote fieldA dictation into fieldB: '\(feB.string)'")
+        }
+
+        // 17. IME marked text protection: probe reports supportsVerifiedAX == false and replace refuses
+        //     without touching marked text or selection.
+        do {
+            check(window.makeFirstResponder(editor), "IME: failed to focus editor")
+            editor.string = ""
+            editor.setMarkedText(
+                "pin",
+                selectedRange: NSRange(location: 3, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+            guard case let .ready(imeTok) = injector.probeTarget() else { fatalError("IME: probe failed") }
+            check(!imeTok.supportsVerifiedAX, "IME: marked text must not advertise supportsVerifiedAX")
+            let imeOutcome = runOffMain {
+                injector.replaceSuffixChecked(removedSuffix: "pin", insertText: "X", target: imeTok) { true }
+            }
+            check(imeOutcome == .targetConflict(reason: "ime_marked_text"),
+                  "IME: expected ime_marked_text conflict, got \(imeOutcome)")
+            check(editor.hasMarkedText() && editor.string == "pin",
+                  "IME: marked text was corrupted: '\(editor.string)' hasMarked=\(editor.hasMarkedText())")
+            editor.unmarkText()
+        }
+
+        // 18. Menu tracking pauses in-process probe and writes cleanly, then resumes after menu closes.
+        do {
+            check(window.makeFirstResponder(editor), "Menu: failed to focus editor")
+            editor.string = "menu"
+            editor.setSelectedRange(NSRange(location: 4, length: 0))
+            guard case let .ready(preMenuTok) = injector.probeTarget() else { fatalError("Menu: pre-probe failed") }
+            let dummyMenu = NSMenu(title: "Test")
+            NotificationCenter.default.post(name: NSMenu.didBeginTrackingNotification, object: dummyMenu)
+            if case .unavailable = injector.probeTarget() {
+                // Expected while menu is open.
+            } else {
+                fatalError("FAIL: Menu: probeTarget must return .unavailable during NSMenu tracking")
+            }
+            let menuWriteOutcome = runOffMain {
+                injector.replaceSuffixChecked(removedSuffix: "", insertText: "BAD", target: preMenuTok) { true }
+            }
+            check(menuWriteOutcome == .targetConflict(reason: "no_focused_target")
+                  || menuWriteOutcome == .targetConflict(reason: "menu_tracking_active"),
+                  "Menu: expected menu conflict, got \(menuWriteOutcome)")
+            check(editor.string == "menu", "Menu: wrote into editor while menu was tracking")
+            NotificationCenter.default.post(name: NSMenu.didEndTrackingNotification, object: dummyMenu)
+            let resumedOutcome = runOffMain {
+                injector.replaceSuffixChecked(removedSuffix: "", insertText: "-ok", target: preMenuTok) { true }
+            }
+            check(resumedOutcome == .succeeded && editor.string == "menu-ok",
+                  "Menu: failed to resume after menu closed: \(resumedOutcome) '\(editor.string)'")
+        }
+
+        // 19. Dropping InjectionTargetToken on a background thread never triggers NSTextView deinit off-main.
+        do {
+            MainThreadDeinitTextView.deinitCount = 0
+            MainThreadDeinitTextView.allDeinitsOnMain = true
+            var bgToken: InjectionTargetToken?
+            weak var weakView: MainThreadDeinitTextView?
+            autoreleasepool {
+                let transient = MainThreadDeinitTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+                weakView = transient
+                bgToken = InjectionTargetToken(
+                    appPID: ownPID,
+                    bundleIdentifier: "com.macosasr.app",
+                    element: .inProcessTextView(WeakTextViewRef(transient)),
+                    windowTitle: nil,
+                    supportsVerifiedAX: true
+                )
+            }
+            _ = pumpMainRunLoop(until: { weakView == nil }, timeout: 0.5)
+            check(weakView == nil, "Lifetime: WeakTextViewRef retained NSTextView strongly")
+            let droppedOffMain: Bool = runOffMain {
+                let hadToken = (bgToken != nil)
+                bgToken = nil
+                return hadToken && !Thread.isMainThread
+            }
+            check(droppedOffMain, "Lifetime: expected background drop")
+            check(MainThreadDeinitTextView.deinitCount == 1 && MainThreadDeinitTextView.allDeinitsOnMain,
+                  "Lifetime: NSTextView deinit did not happen cleanly on main thread")
+        }
+
+        print("PASS: In-process Settings dictation, atomic transaction, deadlock & Codex guardrail regression (19 cases)")
     }
 }

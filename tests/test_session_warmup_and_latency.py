@@ -679,6 +679,8 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
         self.assertEqual(cfg.mlx_cache_limit_mb, 768)
         apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "1024"})
         self.assertEqual(cfg.mlx_cache_limit_mb, 1024)
+        apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "768MiB"})
+        self.assertEqual(cfg.mlx_cache_limit_mb, 1024)
         apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "0"})
         self.assertEqual(cfg.mlx_cache_limit_mb, 0)
 
