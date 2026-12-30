@@ -28,17 +28,11 @@ private final class DirtyTracker: NSObject, NSTextViewDelegate {
     }
 }
 
-private final class SlowShouldChangeDelegate: NSObject, NSTextViewDelegate {
-    let delaySeconds: TimeInterval
-    init(delaySeconds: TimeInterval) { self.delaySeconds = delaySeconds }
-    func textView(
-        _ textView: NSTextView,
-        shouldChangeTextIn affectedCharRange: NSRange,
-        replacementString: String?
-    ) -> Bool {
-        Thread.sleep(forTimeInterval: delaySeconds)
-        return true
-    }
+// Hold the main thread at the phase under test until the worker observes its
+// timeout. A fixed sleep can finish first when a busy runner deschedules the worker.
+private func waitForWorkerTimeout(_ returned: DispatchSemaphore, _ phase: String) {
+    check(Thread.isMainThread, "\(phase): expected main-thread stall")
+    check(returned.wait(timeout: .now() + 3) == .success, "\(phase): worker failed to return")
 }
 
 private final class MainThreadDeinitTextView: NSTextView {
@@ -55,7 +49,7 @@ private final class MainThreadDeinitTextView: NSTextView {
 private final class SpyInProcessBackend: TextInjectionBackend {
     let inner: SystemTextInjectionBackend
     var cgEventPosts = 0
-    var stallNextTransactionSeconds: TimeInterval = 0
+    var stallNextTransaction = false
     var beforeTransaction: (() -> Void)?
 
     var isAccessibilityTrusted: Bool { true }
@@ -81,11 +75,12 @@ private final class SpyInProcessBackend: TextInjectionBackend {
         target: InjectionTargetToken,
         shouldContinue: @escaping () -> Bool
     ) -> TextInjectionOutcome? {
-        if stallNextTransactionSeconds > 0 {
-            let delay = stallNextTransactionSeconds
-            stallNextTransactionSeconds = 0
-            DispatchQueue.main.async { Thread.sleep(forTimeInterval: delay) }
+        let returned = stallNextTransaction ? DispatchSemaphore(value: 0) : nil
+        if let returned {
+            stallNextTransaction = false
+            DispatchQueue.main.async { waitForWorkerTimeout(returned, "P1-2") }
         }
+        defer { returned?.signal() }
         beforeTransaction?()
         return inner.replaceInProcessText(
             removedSuffix: removedSuffix,
@@ -342,13 +337,19 @@ struct SettingsEditorSelfTest {
         for reason in ["cancel", "selection", "timeout"] {
             let session = "undo-" + reason
             editor.setSelectedRange(NSRange(location: 5, length: 0))
+            let returned = DispatchSemaphore(value: 0)
+            machine.onFinalSettledPreview = { text, _ in
+                returned.signal()
+                DispatchQueue.main.async { settled = text }
+            }
             var entered = false
             tracker.beforeChange = {
                 entered = true
                 switch reason {
                 case "cancel": _ = machine.onUserInputInterrupted()
                 case "selection": editor.setSelectedRange(NSRange(location: 5, length: 2))
-                default: Thread.sleep(forTimeInterval: 0.65)
+                case "timeout": waitForWorkerTimeout(returned, "commit: undo")
+                default: fatalError("unexpected rejection case")
                 }
             }
             settled = "UNSET"
@@ -623,7 +624,6 @@ struct SettingsEditorSelfTest {
             bgDone.signal()
         }
         // Intentionally block main thread without pumping RunLoop so timeout triggers.
-        Thread.sleep(forTimeInterval: 0.12)
         check(bgDone.wait(timeout: .now() + 1.0) == .success, "runOnMain deadlocked when main thread was blocked")
         check(timedOutResult == nil, "runOnMain should return nil on timeout")
         // Now pump RunLoop to verify the timed-out block is skipped when drained.
@@ -752,8 +752,7 @@ struct SettingsEditorSelfTest {
                 SystemTextInjectionBackend(
                     ownPID: ownPID,
                     frontmostAppProvider: { (ownPID, "com.macosasr.app") },
-                    keyWindowProvider: { window },
-                    mainThreadTimeout: 0.08
+                    keyWindowProvider: { window }
                 )
             )
             let spyInjector = TextInjector(backend: spy)
@@ -765,7 +764,7 @@ struct SettingsEditorSelfTest {
             editor.setSelectedRange(NSRange(location: 0, length: 8))
             guard case let .ready(nonEmptyTok) = spyInjector.probeTarget() else { fatalError("P1-2a: probe failed") }
             check(!nonEmptyTok.supportsVerifiedAX, "P1-2a: non-empty selection should not be verifiedAX")
-            spy.stallNextTransactionSeconds = 0.22
+            spy.stallNextTransaction = true
             let outA = runOffMain {
                 spyInjector.replaceSuffixChecked(removedSuffix: "", insertText: "X", target: nonEmptyTok) { true }
             }
@@ -781,7 +780,7 @@ struct SettingsEditorSelfTest {
             spyMachine.onFinalSettledPreview = { committed, _ in
                 DispatchQueue.main.async { settledB = committed }
             }
-            spy.stallNextTransactionSeconds = 0.22
+            spy.stallNextTransaction = true
             spyMachine.onSessionStarted("s-p1-2b")
             spyMachine.onFinal("X", utterance: DictationUtterance(sessionID: "s-p1-2b", utteranceID: 1, startedAt: 201))
             check(pumpMainRunLoop(until: { settledB != "UNSET" }, timeout: 3.0), "P1-2b: timed out")
@@ -793,36 +792,34 @@ struct SettingsEditorSelfTest {
         // 15. P1-3 regression: slow delegate inside shouldChangeText past timeout -> ZERO late write;
         //     and post-commit stall -> explicitly distinguished as .timedOutAfterCommit.
         do {
-            let fastBackend = SystemTextInjectionBackend(
-                ownPID: ownPID,
-                frontmostAppProvider: { (ownPID, "com.macosasr.app") },
-                keyWindowProvider: { window },
-                mainThreadTimeout: 0.06
-            )
-            let fastInjector = TextInjector(backend: fastBackend)
             check(window.makeFirstResponder(editor), "P1-3: failed to focus editor")
             editor.string = "base"
             editor.setSelectedRange(NSRange(location: 4, length: 0))
-            guard case let .ready(tok) = fastInjector.probeTarget() else { fatalError("P1-3: probe failed") }
+            guard case let .ready(tok) = injector.probeTarget() else { fatalError("P1-3: probe failed") }
 
-            let slowDelegate = SlowShouldChangeDelegate(delaySeconds: 0.25)
-            editor.delegate = slowDelegate
-            let outcome = runOffMain {
-                fastInjector.replaceSuffixChecked(removedSuffix: "", insertText: "-LATE", target: tok) { true }
+            let beforeCommitReturned = DispatchSemaphore(value: 0)
+            var delegateEntered = false
+            tracker.beforeChange = {
+                delegateEntered = true
+                waitForWorkerTimeout(beforeCommitReturned, "P1-3a")
             }
-            // Wait well past slowDelegate's 0.25s sleep to prove ZERO late write occurs.
-            _ = pumpMainRunLoop(until: { false }, timeout: 0.15)
-            editor.delegate = tracker
-            withExtendedLifetime(slowDelegate) {}
+            let outcome = runOffMain {
+                defer { beforeCommitReturned.signal() }
+                return injector.replaceSuffixChecked(removedSuffix: "", insertText: "-LATE", target: tok) { true }
+            }
+            tracker.beforeChange = nil
+            check(delegateEntered, "P1-3a: timeout did not occur inside shouldChangeText")
             check(outcome == .targetConflict(reason: "in_process_main_thread_timeout"),
                   "P1-3: expected pre-commit timeout, got \(outcome)")
             check(editor.string == "base", "P1-3: slow delegate caused late write after timeout: \(editor.string)")
 
             // Subcase B: post-commit stall returns .timedOutAfterCommit (truthful write uncertainty).
+            let afterCommitReturned = DispatchSemaphore(value: 0)
             let postCommitOutcome: MainThreadExecutionOutcome<Int> = runOffMain {
-                SystemTextInjectionBackend.runOnMainTransactional(timeout: 0.04, postCommitGrace: 0.05) { gate in
+                defer { afterCommitReturned.signal() }
+                return SystemTextInjectionBackend.runOnMainTransactional(timeout: 0.5, postCommitGrace: 0.05) { gate in
                     check(gate.tryBeginCommit(), "P1-3b: expected commit gate acquisition")
-                    Thread.sleep(forTimeInterval: 0.18)
+                    waitForWorkerTimeout(afterCommitReturned, "P1-3b")
                     return 1
                 }
             }
