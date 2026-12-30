@@ -237,14 +237,24 @@ final class InjectionStateMachine {
     /// Lightweight read-only probe used right before session start so the HUD can open directly
     /// in its fixed 2-line draft frame for non-AX targets (Electron/WebView/Terminal) or apps
     /// previously deferred by compatibility checks, without flashing from compact to expanded.
+    /// Never blocks on `injectionQueue` from the main thread (keeps main -> stateLock strictly acyclic).
     func prefersHUDDraftForCurrentTarget() -> Bool {
         let probe = injector.probeTarget()
         guard case let .ready(token) = probe else { return false }
         if !token.supportsVerifiedAX { return true }
-        if DispatchQueue.getSpecific(key: queueKey) != nil {
-            return compatibility.previewReason(for: token) != nil
-        }
-        return injectionQueue.sync { compatibility.previewReason(for: token) != nil }
+        return compatibilityPreviewReason(for: token) != nil
+    }
+
+    private func compatibilityPreviewReason(for target: InjectionTargetToken) -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return compatibility.previewReason(for: target)
+    }
+
+    private func deferLiveWrites(for target: InjectionTargetToken) {
+        stateLock.lock()
+        compatibility.deferLiveWrites(for: target)
+        stateLock.unlock()
     }
 
     func onSessionStarted(_ sessionID: String, discardBefore: TimeInterval = 0) {
@@ -383,7 +393,7 @@ final class InjectionStateMachine {
                 cleanupOutcome = .cancelled
             default:
                 if case let .writeUncertain(reason) = outcome, reason.hasPrefix("post_write_"), let target {
-                    self.compatibility.deferLiveWrites(for: target)
+                    self.deferLiveWrites(for: target)
                 }
                 AppLogger.log("filtered_delete_skipped u=\(utterance.utteranceID) outcome=\(outcome)", level: "WARN")
                 if outcome == .blockedSecureInput {
@@ -662,7 +672,7 @@ final class InjectionStateMachine {
             case let .ready(current):
                 let change = original.map { $0.matches(current) ? "same" : ($0.appPID == current.appPID ? "field" : "app") } ?? "initial"
                 boundUtterance = utterance
-                let preferKeys = compatibility.previewReason(for: current) != nil
+                let preferKeys = compatibilityPreviewReason(for: current) != nil
                     || (current.supportsVerifiedAX && current.isWebEditor)
                 var destination = preferKeys ? current.withVerifiedAX(false) : current
                 destination.postToBoundApp = true
@@ -710,7 +720,7 @@ final class InjectionStateMachine {
         // - During partial with no prior writes: downgrade target to HUD-staged mode (zero editor writes, zero blind deletes).
         // - During final with pure forward insert (`removedSuffix.isEmpty`): allow single clean CGEvent commit on stable non-secure target.
         if case .axUnsupported = outcome, removedSuffix.isEmpty, pendingText.isEmpty {
-            compatibility.deferLiveWrites(for: target)
+            deferLiveWrites(for: target)
             canRecheckAX = false
             boundTarget = target.withVerifiedAX(false)
             if !isFinal {
@@ -775,7 +785,7 @@ final class InjectionStateMachine {
             return nil
 
         case let .axUnsupported(reason):
-            compatibility.deferLiveWrites(for: target)
+            deferLiveWrites(for: target)
             AppLogger.log("injection_ax_unsupported u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
         case let .targetConflict(reason):
             if reason.hasPrefix("post_write_") {
@@ -786,7 +796,7 @@ final class InjectionStateMachine {
         case let .writeUncertain(reason):
             dirtyEditorDraftUtterance = utterance
             refreshHasPendingDraftFlag()
-            if reason.hasPrefix("post_write_") { compatibility.deferLiveWrites(for: target) }
+            if reason.hasPrefix("post_write_") { deferLiveWrites(for: target) }
             AppLogger.log("injection_write_uncertain u=\(utterance.utteranceID) reason=\(reason)", level: "WARN")
         }
         clearPending()
@@ -804,7 +814,7 @@ final class InjectionStateMachine {
         canRecheckAX = false
         switch probe {
         case let .ready(token):
-            if let reason = compatibility.previewReason(for: token) {
+            if let reason = compatibilityPreviewReason(for: token) {
                 boundTarget = token.withVerifiedAX(false)
                 AppLogger.log("injection_final_only u=\(utterance.utteranceID) reason=\(reason)")
             } else {

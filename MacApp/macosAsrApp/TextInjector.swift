@@ -20,15 +20,59 @@ enum AXTextWriteResult: Equatable {
     case failed
 }
 
+/// Non-owning handle for an in-process AppKit text view so tokens never retain windows or views,
+/// never release AppKit objects off the main thread, and never route own-process controls through
+/// cross-process `AXUIElement*` IPC (whose in-process `_AXXMIG*` short-circuit invokes AppKit on
+/// the caller's background thread and deadlocks `NSViewHierarchyLock` <-> `NSTextContentStorage`).
+final class WeakTextViewRef {
+    private static var instanceIDKey: UInt8 = 0
+    private static let idLock = NSLock()
+    private static var nextInstanceID: UInt64 = 1
+
+    fileprivate weak var textView: NSTextView?
+    let instanceID: UInt64
+
+    /// Must be called on the main thread.
+    init(_ textView: NSTextView) {
+        precondition(Thread.isMainThread)
+        self.textView = textView
+        self.instanceID = Self.stableInstanceID(for: textView)
+    }
+
+    func matches(_ other: WeakTextViewRef) -> Bool {
+        instanceID == other.instanceID
+    }
+
+    private static func stableInstanceID(for textView: NSTextView) -> UInt64 {
+        if let existing = objc_getAssociatedObject(textView, &instanceIDKey) as? NSNumber {
+            return existing.uint64Value
+        }
+        idLock.lock()
+        let assigned = nextInstanceID
+        nextInstanceID &+= 1
+        idLock.unlock()
+        objc_setAssociatedObject(
+            textView,
+            &instanceIDKey,
+            NSNumber(value: assigned),
+            .OBJC_ASSOCIATION_RETAIN_NONATOMIC
+        )
+        return assigned
+    }
+}
+
 /// A write and any later edits to it must stay on the same control.
 enum InjectionElementIdentity {
     case axElement(AXUIElement)
+    case inProcessTextView(WeakTextViewRef)
     case synthetic(String)
 
     func matches(_ other: InjectionElementIdentity) -> Bool {
         switch (self, other) {
         case let (.axElement(lhs), .axElement(rhs)):
             return CFEqual(lhs, rhs)
+        case let (.inProcessTextView(lhs), .inProcessTextView(rhs)):
+            return lhs.matches(rhs)
         case let (.synthetic(lhs), .synthetic(rhs)):
             return lhs == rhs
         default:
@@ -260,6 +304,10 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     private let bulkBackspaceDelayMicros: useconds_t = 600
     private let bulkBackspaceThreshold = 6
     private let chunkDelayMicros: useconds_t = 250
+    private let ownPID: pid_t
+    private let frontmostAppProvider: () -> (pid: pid_t, bundleID: String?)?
+    private let keyWindowProvider: () -> NSWindow?
+    private let mainThreadTimeout: TimeInterval
 
     private static let blockedCredentialBundleIDs: Set<String> = [
         "com.apple.keychainaccess",
@@ -272,6 +320,21 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         "com.lastpass.LastPass",
         "in.sinew.Enpass-Desktop",
     ]
+
+    init(
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        frontmostAppProvider: (() -> (pid: pid_t, bundleID: String?)?)? = nil,
+        keyWindowProvider: (() -> NSWindow?)? = nil,
+        mainThreadTimeout: TimeInterval = 0.5
+    ) {
+        self.ownPID = ownPID
+        self.frontmostAppProvider = frontmostAppProvider ?? {
+            guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+            return (front.processIdentifier, front.bundleIdentifier)
+        }
+        self.keyWindowProvider = keyWindowProvider ?? { NSApp?.keyWindow }
+        self.mainThreadTimeout = max(0.02, mainThreadTimeout)
+    }
 
     var isAccessibilityTrusted: Bool {
         AXIsProcessTrusted()
@@ -288,12 +351,19 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     }
 
     func captureFocusedTarget() -> FocusedTargetSnapshot? {
-        let frontApp = NSWorkspace.shared.frontmostApplication
-        let appPID = frontApp?.processIdentifier ?? 0
-        let bundleID = frontApp?.bundleIdentifier
+        guard let frontApp = frontmostAppProvider() else { return nil }
+        let appPID = frontApp.pid
+        let bundleID = frontApp.bundleID
         let isBlockedCredentialApp = bundleID.map { Self.blockedCredentialBundleIDs.contains($0) } ?? false
 
         guard appPID > 0 else { return nil }
+        if appPID == ownPID {
+            return captureInProcessFocusedTarget(
+                appPID: appPID,
+                bundleID: bundleID,
+                isBlockedCredentialApp: isBlockedCredentialApp
+            )
+        }
         let axApp = AXUIElementCreateApplication(appPID)
         func focusedElement(_ root: AXUIElement) -> AXUIElement? {
             var value: CFTypeRef?
@@ -305,9 +375,11 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
         // return cannotComplete. The front app can also vend a WebKit proxy
         // owned by its renderer process, so prefer its own focused element.
         var focused = focusedElement(axApp)
-        if focused == nil, let fallback = focusedElement(AXUIElementCreateSystemWide()) {
+        if focused == nil, frontmostAppProvider()?.pid == appPID,
+           let fallback = focusedElement(AXUIElementCreateSystemWide()) {
             var owner: pid_t = 0
-            guard AXUIElementGetPid(fallback, &owner) == .success, owner == appPID else { return nil }
+            guard AXUIElementGetPid(fallback, &owner) == .success,
+                  owner == appPID, owner != ownPID else { return nil }
             focused = fallback
         }
 
@@ -359,7 +431,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             return title
         }()
 
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == appPID else { return nil }
+        guard frontmostAppProvider()?.pid == appPID else { return nil }
         // Keep the existing forward-only keyboard path for opaque web editors.
         // Require an actual focused window, never a button or a menu item.
         if elementIdentity == nil && hasFocusedWindow { acceptsText = true }
@@ -380,63 +452,126 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
     }
 
     func readSelectedRange(for token: InjectionTargetToken) -> CFRange? {
-        guard case let .axElement(element) = token.element else { return nil }
-        var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let axVal = rangeRef,
-              CFGetTypeID(axVal) == AXValueGetTypeID()
-        else { return nil }
-        var range = CFRange(location: 0, length: 0)
-        guard AXValueGetValue(axVal as! AXValue, .cfRange, &range) else { return nil }
-        return range
+        switch token.element {
+        case let .inProcessTextView(ref):
+            return Self.runOnMain(timeout: mainThreadTimeout) {
+                guard let tv = self.liveFocusedInProcessTextView(ref) else { return nil }
+                let range = tv.selectedRange()
+                guard range.location != NSNotFound else { return nil }
+                return CFRange(location: range.location, length: range.length)
+            } ?? nil
+        case let .axElement(element):
+            var rangeRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+                  let axVal = rangeRef,
+                  CFGetTypeID(axVal) == AXValueGetTypeID()
+            else { return nil }
+            var range = CFRange(location: 0, length: 0)
+            guard AXValueGetValue(axVal as! AXValue, .cfRange, &range) else { return nil }
+            return range
+        case .synthetic, .none:
+            return nil
+        }
     }
 
     func readSuffixBeforeCaret(for token: InjectionTargetToken, caretLocation: Int, utf16Length: Int) -> String? {
-        guard case let .axElement(element) = token.element else { return nil }
         guard caretLocation >= utf16Length, utf16Length >= 0 else { return nil }
-        if utf16Length == 0 { return "" }
+        switch token.element {
+        case let .inProcessTextView(ref):
+            if utf16Length == 0 { return "" }
+            return Self.runOnMain(timeout: mainThreadTimeout) {
+                guard let tv = self.liveFocusedInProcessTextView(ref) else { return nil }
+                let nsText = tv.string as NSString
+                guard caretLocation <= nsText.length else { return nil }
+                return nsText.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+            } ?? nil
+        case let .axElement(element):
+            if utf16Length == 0 { return "" }
 
-        // Prefer parameterized range lookup so large documents are never copied in full.
-        var queryRange = CFRange(location: caretLocation - utf16Length, length: utf16Length)
-        if let axRange = AXValueCreate(.cfRange, &queryRange) {
-            var sliceObj: CFTypeRef?
-            let err = AXUIElementCopyParameterizedAttributeValue(
-                element,
-                kAXStringForRangeParameterizedAttribute as CFString,
-                axRange,
-                &sliceObj
-            )
-            if err == .success, let slice = sliceObj as? String {
-                return slice
+            // Prefer parameterized range lookup so large documents are never copied in full.
+            var queryRange = CFRange(location: caretLocation - utf16Length, length: utf16Length)
+            if let axRange = AXValueCreate(.cfRange, &queryRange) {
+                var sliceObj: CFTypeRef?
+                let err = AXUIElementCopyParameterizedAttributeValue(
+                    element,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &sliceObj
+                )
+                if err == .success, let slice = sliceObj as? String {
+                    return slice
+                }
             }
-        }
 
-        var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
-              let axText = valueRef as? NSString
-        else { return nil }
-        if axText.length > 65536 { return nil }
-        guard caretLocation <= axText.length else { return nil }
-        return axText.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+            var valueRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
+                  let axText = valueRef as? NSString
+            else { return nil }
+            if axText.length > 65536 { return nil }
+            guard caretLocation <= axText.length else { return nil }
+            return axText.substring(with: NSRange(location: caretLocation - utf16Length, length: utf16Length))
+        case .synthetic, .none:
+            return nil
+        }
     }
 
     func setSelectedRange(_ range: CFRange, for token: InjectionTargetToken) -> Bool {
-        guard case let .axElement(element) = token.element else { return false }
-        var mutable = range
-        guard let axRange = AXValueCreate(.cfRange, &mutable) else { return false }
-        return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
+        switch token.element {
+        case let .inProcessTextView(ref):
+            guard range.location >= 0, range.length >= 0 else { return false }
+            return Self.runOnMain(timeout: mainThreadTimeout) {
+                guard let tv = self.liveFocusedInProcessTextView(ref), tv.isEditable else { return false }
+                let nsLen = (tv.string as NSString).length
+                guard range.location <= nsLen, range.location + range.length <= nsLen else { return false }
+                tv.setSelectedRange(NSRange(location: range.location, length: range.length))
+                return true
+            } ?? false
+        case let .axElement(element):
+            var mutable = range
+            guard let axRange = AXValueCreate(.cfRange, &mutable) else { return false }
+            return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success
+        case .synthetic, .none:
+            return false
+        }
     }
 
     func setSelectedText(_ text: String, for token: InjectionTargetToken) -> AXTextWriteResult {
-        guard case let .axElement(element) = token.element else { return .unsupported }
-        let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
-        switch err {
-        case .success:
-            return .succeeded
-        case .attributeUnsupported, .actionUnsupported, .notImplemented, .illegalArgument:
+        switch token.element {
+        case let .inProcessTextView(ref):
+            return Self.runOnMain(timeout: mainThreadTimeout) {
+                guard let tv = self.liveFocusedInProcessTextView(ref), tv.isEditable else {
+                    return .failed
+                }
+                guard !tv.hasMarkedText() else { return .failed }
+                let range = tv.selectedRange()
+                guard range.location != NSNotFound else { return .failed }
+                let nsLen = (tv.string as NSString).length
+                guard range.location <= nsLen, range.location + range.length <= nsLen else {
+                    return .failed
+                }
+                guard tv.shouldChangeText(in: range, replacementString: text) else {
+                    return .failed
+                }
+                tv.replaceCharacters(in: range, with: text)
+                tv.didChangeText()
+                let updatedLen = (tv.string as NSString).length
+                let newCaret = NSRange(location: min(range.location + text.utf16.count, updatedLen), length: 0)
+                tv.setSelectedRange(newCaret)
+                tv.scrollRangeToVisible(newCaret)
+                return .succeeded
+            } ?? .failed
+        case let .axElement(element):
+            let err = AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef)
+            switch err {
+            case .success:
+                return .succeeded
+            case .attributeUnsupported, .actionUnsupported, .notImplemented, .illegalArgument:
+                return .unsupported
+            default:
+                return .failed
+            }
+        case .synthetic, .none:
             return .unsupported
-        default:
-            return .failed
         }
     }
 
@@ -478,7 +613,7 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             markInjected(up)
             guard shouldContinue() else { return false }
             if let targetPID {
-                guard targetPID > 0, NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID,
+                guard targetPID > 0, frontmostAppProvider()?.pid == targetPID,
                       shouldContinue() else { return false }
                 down.flags = []
                 up.flags = []
@@ -493,6 +628,123 @@ final class SystemTextInjectionBackend: TextInjectionBackend {
             }
         }
         return shouldContinue()
+    }
+
+    // MARK: - In-process AppKit helpers (strictly main-thread confined, zero AX IPC)
+
+    private func captureInProcessFocusedTarget(
+        appPID: pid_t,
+        bundleID: String?,
+        isBlockedCredentialApp: Bool
+    ) -> FocusedTargetSnapshot? {
+        Self.runOnMain(timeout: mainThreadTimeout) {
+            guard self.frontmostAppProvider()?.pid == appPID else { return nil }
+            let window = self.keyWindowProvider()
+            let responder = window?.firstResponder
+            var elementIdentity: InjectionElementIdentity?
+            var isSecureElement = isBlockedCredentialApp
+            var supportsAtomic = false
+            var acceptsText = false
+            var role: String?
+
+            if let textView = responder as? NSTextView {
+                let className = NSStringFromClass(type(of: textView)).lowercased()
+                let isSecureText = (textView.delegate is NSSecureTextField)
+                    || className.contains("secure")
+                    || (textView.accessibilitySubrole() == .secureTextField)
+                elementIdentity = .inProcessTextView(WeakTextViewRef(textView))
+                role = textView.isFieldEditor ? (kAXTextFieldRole as String) : (kAXTextAreaRole as String)
+                if isSecureText {
+                    isSecureElement = true
+                } else if !isBlockedCredentialApp, textView.isEditable {
+                    acceptsText = true
+                    let selection = textView.selectedRange()
+                    if !TextInputCompatibility.alwaysPreview(bundleID),
+                       selection.location != NSNotFound,
+                       selection.length == 0
+                    {
+                        supportsAtomic = true
+                    }
+                }
+            } else if responder is NSSecureTextField {
+                isSecureElement = true
+            }
+
+            if !isSecureElement && !acceptsText {
+                return nil
+            }
+            let windowTitle: String? = elementIdentity == nil ? window?.title : nil
+            guard self.frontmostAppProvider()?.pid == appPID else { return nil }
+            let token = InjectionTargetToken(
+                appPID: appPID,
+                bundleIdentifier: bundleID,
+                element: elementIdentity,
+                windowTitle: windowTitle,
+                supportsVerifiedAX: supportsAtomic && !isSecureElement,
+                role: role,
+                acceptsText: acceptsText
+            )
+            return FocusedTargetSnapshot(
+                token: token,
+                isSecure: isSecureElement,
+                supportsAtomicAX: supportsAtomic && !isSecureElement
+            )
+        } ?? nil
+    }
+
+    private func liveFocusedInProcessTextView(_ ref: WeakTextViewRef) -> NSTextView? {
+        precondition(Thread.isMainThread)
+        guard frontmostAppProvider()?.pid == ownPID,
+              let window = keyWindowProvider(),
+              let tv = ref.textView,
+              tv.window === window,
+              window.firstResponder === tv
+        else { return nil }
+        return tv
+    }
+
+    /// Runs `work` on the main thread with a bounded wait so a blocked main runloop (e.g., modal
+    /// loop, menu tracking, shutdown, or test barrier) can never deadlock `injectionQueue`.
+    /// If the wait expires before the main thread claims the task, `work` is skipped when drained.
+    static func runOnMain<T>(timeout: TimeInterval, _ work: @escaping () -> T) -> T? {
+        if Thread.isMainThread {
+            return work()
+        }
+        let lock = NSLock()
+        var state = 0 // 0 = pending, 1 = running/done, 2 = timedOut
+        var result: T?
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            lock.lock()
+            guard state == 0 else {
+                lock.unlock()
+                return
+            }
+            state = 1
+            lock.unlock()
+            let value = work()
+            lock.lock()
+            result = value
+            lock.unlock()
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            lock.lock()
+            if state == 0 {
+                state = 2
+                lock.unlock()
+                return nil
+            }
+            lock.unlock()
+            // Main thread already started executing `work`; wait briefly for completion so we
+            // never report a committed in-process edit as failed.
+            if sem.wait(timeout: .now() + 2.0) == .timedOut {
+                return nil
+            }
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return result
     }
 
     // MARK: - Private AX inspection helpers

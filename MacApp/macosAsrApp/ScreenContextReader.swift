@@ -33,6 +33,9 @@ enum ScreenContextReader {
 
         let app = targetApp ?? NSWorkspace.shared.frontmostApplication
         guard let app, !app.isTerminated else { return nil }
+        if app.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            return nil
+        }
         if let bundleID = app.bundleIdentifier, blockedBundleIDs.contains(bundleID) {
             return nil
         }
