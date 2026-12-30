@@ -6,6 +6,8 @@
 
 ## Current phase
 
+设置热词框的听写通过主线程 AppKit 事务写入，写入前复核取消、焦点、选区和输入法组字状态，成功后才登记撤销。MLX 缓冲池上限默认 768 MiB，内存指标见[日志约定](LOGGING.md)。
+
 中文技术单位规范化默认开启，可在 Settings 独立关闭。普通定稿和静音预跑在拼接整句后共用 [unit_normalizer.py](../../asr/unit_normalizer.py)。顺稿和翻译使用规范化后的文本校验量值。见[转换、保护区和预取回归测试](../../tests/test_unit_normalizer.py)。
 
 **v0.3.x 流式、顺稿与原生 HUD 体验** — 已完成全局 **⌥Z Toggle**、设置页热更新、后台注入、按需开麦、四项 ASR 核心突破，以及 Top 1 & Top 2 产品级体验升级：
@@ -151,5 +153,6 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 2026-12-02 | 实时跨语种听写翻译（`Output Language`：中/英/法）与体验加固：分语种 Prefix KV + 静音窗预跑（实测 14/14 `speculative_hit=True`、`final_ms=0.0–0.1ms`）、小数字数词与借词词形守卫优化（M4 31/31）、连续英文/法文句间自动补空格（代际守卫零竞态）、修复菜单栏切语言后退出误清自定义热词 Bug、同步中英文 README |
 | 2026-12-02 | P2 回声根治与译域自适应：4 槽位 `_PROMPT_KV_CACHE` + 原地 `~34ms` 零提示词 GPU 回声恢复与单句降级（实机 12/12 零回声报警）、窗口感知 `general`/`technical` 双域预缓存翻译（点击清理前文后仍保留窗口译域）、完成 `Qwen3-ASR-1.7B-8bit` 实机验证并同步 README / PROGRESS |
 | 2026-12-03 | 彻底根治跨语种输入框中英混杂：源语言草稿与目标框物理分离（移入 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚视窗，零水平字符抖动、目标框 0 中文写入/0 退格）、`cjk==0` 零汉字泄漏严检、修复 `meta_prefix` 与普通首字母大写词误杀、热词驱动术语保护与失败 1 次纠偏重试自愈 |
+| 2026-12-30 | 修复热词框听写死锁、提交前取消和撤销误删，补充共享编辑器归属变更回归。Python、Swift 自测与会话集成测试通过。离线预热 0.6B 和 1.7B，均回读到 768 MiB 缓冲池上限。 |
 
 Agent 交接归档见 [`archive/AGENT_HANDOFF.md`](./archive/AGENT_HANDOFF.md)。

@@ -60,9 +60,11 @@
 | `macapp.log` · `final` | `speech_end_to_write_ms` | 从 VAD 最后一个人声块的采集时间到 Swift 确认定稿写入成功，单位为毫秒。包含断句、推理和注入等待。已有相同草稿时记定稿确认时间。被拦截、失败或缺少有效时间戳时不计。 |
 | `daemon.log` · `speech_resume` | `resume_gap_ms` | 同一听写会话内，从上一段有效人声结束到下一段有效人声开始的音频时长，单位为毫秒。句内和跨句均记录，`u` 是恢复说话时的语句编号。跨句排除新句起音确认所需时间，录音重置、音频缺失或主动丢弃时断开统计。 |
 | `daemon.log` · `final_metrics` | `encoder_reuse_ratio` | 每句累计复用的 Mel 帧数除以累计请求编码的 Mel 帧数，范围 0–1。包含草稿、封窗、预取、重试和定稿的实际解码调用，整份候选直接复用不重复计数。无编码帧时省略。 |
-| `daemon.log` · `mlx_cache_limit set` / `daemon_ready` / `final_metrics` | `limit_mb`、`mem_mb`、`rss_mb` | 启动时记录 MLX Metal 缓冲池限流前后值（默认 `768 MiB`，可通过 `MACOSASR_MLX_CACHE_LIMIT_MB` 覆盖，`0` 表示不限制）；就绪与每句定稿附带 `proc_pid_rusage(RUSAGE_INFO_V4)` 采样得到的进程物理内存占用（`ri_phys_footprint` → `mem_mb`，`ri_resident_size` → `rss_mb`），非 macOS 或采样不可用时省略。 |
+| `daemon.log` · `mlx_cache_limit set` | `limit_mb`、`prev_mb` | 成功设置 MLX 可复用缓冲池上限后记录新值与原值，单位为 MiB。默认值为 768，可用 `MACOSASR_MLX_CACHE_LIMIT_MB` 覆盖。非正值跳过设置，保留 MLX 原有上限。此项不限制整个进程的内存。 |
+| `daemon.log` · `daemon_ready` | `mem_mb`、`rss_mb` | 就绪时通过 `proc_pid_rusage(RUSAGE_INFO_V4)` 采样进程物理内存占用（`ri_phys_footprint`）和驻留集大小（`ri_resident_size`），单位为 MiB。采样不可用时不输出此事件。 |
+| `daemon.log` · `final_metrics` | `mem_mb` | 定稿时采样的进程物理内存占用，单位为 MiB。采样不可用时省略该字段。 |
 
-停嘴时间由 VAD 估计，写入时间以注入层成功返回为准，屏幕绘制可能稍晚。复用比例仅衡量音频编码器的输入帧，不表示 KV 命中率或 GPU 节省比例。三个指标都不记录音频或识别文本。
+停嘴时间由 VAD 估计，写入时间以注入层成功返回为准，屏幕绘制可能稍晚。复用比例仅衡量音频编码器的输入帧，不表示 KV 命中率或 GPU 节省比例。以上指标都不记录音频或识别文本。
 
 ## Git
 

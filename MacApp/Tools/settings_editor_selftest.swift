@@ -412,6 +412,7 @@ struct SettingsEditorSelfTest {
         fieldB.stringValue = "KEEPXtail"
         check(window.makeFirstResponder(fieldA), "commit: focus fieldA")
         guard let feA = window.firstResponder as? NSTextView else { fatalError("commit: missing feA") }
+        feA.allowsUndo = true
         feA.setSelectedRange(NSRange(location: 4, length: 0))
         guard case let .ready(tokA) = injector.probeTarget() else { fatalError("commit: probe fieldA") }
         check(
@@ -420,6 +421,11 @@ struct SettingsEditorSelfTest {
         )
         check(feA.string == "KEEPXtail", "commit: fieldA mismatch: \(feA.string)")
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        guard let undoA = feA.undoManager, undoA.canUndo else { fatalError("commit: fieldA missing undo") }
+        undoA.undo()
+        check(feA.string == "KEEPtail" && undoA.canRedo, "commit: fieldA undo failed")
+        undoA.redo()
+        check(feA.string == "KEEPXtail" && undoA.canUndo, "commit: fieldA redo failed")
         check(window.makeFirstResponder(fieldB), "commit: focus fieldB")
         guard let feB = window.firstResponder as? NSTextView else { fatalError("commit: missing feB") }
         check(feA === feB && feB.string == "KEEPXtail", "commit: shared fieldEditor setup mismatch")
@@ -427,6 +433,24 @@ struct SettingsEditorSelfTest {
         RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         check(feB.string == "KEEPXtail" && fieldB.stringValue == "KEEPXtail",
               "commit: fieldA undo record mutated fieldB: \(feB.string)")
+
+        // AppKit can clear the undo stack on a real focus switch. Change just the
+        // owner while keeping the same manager, text and a known pending undo.
+        feB.allowsUndo = true
+        feB.setSelectedRange(NSRange(location: 5, length: 0))
+        guard case let .ready(tokB) = injector.probeTarget() else { fatalError("commit: probe fieldB") }
+        check(injector.replaceSuffixChecked(removedSuffix: "X", insertText: "", target: tokB) { true } == .succeeded,
+              "commit: fieldB removal failed")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        guard let undoB = feB.undoManager else { fatalError("commit: fieldB missing undo manager") }
+        let originalOwner = feB.delegate
+        let otherOwner = DirtyTracker()
+        feB.delegate = otherOwner
+        defer { feB.delegate = originalOwner }
+        check(undoB.canUndo && feB.string == "KEEPtail", "commit: missing undo before owner change check")
+        undoB.undo()
+        check(feB.string == "KEEPtail" && !undoB.canRedo && otherOwner.changeCount == 0,
+              "commit: stale deletion undo wrote into reassigned field editor")
         print("PASS: stale undo safely ignores reloaded content and reassigned fieldEditor")
     }
 
@@ -906,8 +930,10 @@ struct SettingsEditorSelfTest {
                     supportsVerifiedAX: true
                 )
             }
-            _ = pumpMainRunLoop(until: { weakView == nil }, timeout: 0.5)
-            check(weakView == nil, "Lifetime: WeakTextViewRef retained NSTextView strongly")
+            // Even a control NSTextView with no token can stay alive for just over
+            // 0.5 s. Require deallocation while the token is still held, before dropping it.
+            check(pumpMainRunLoop(until: { weakView == nil }, timeout: 3.0),
+                  "Lifetime: view did not deallocate while the token was held")
             let droppedOffMain: Bool = runOffMain {
                 let hadToken = (bgToken != nil)
                 bgToken = nil

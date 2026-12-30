@@ -209,6 +209,8 @@ final class InjectionStateMachine {
     /// `(sessionGeneration, utterance, outcome, isFinal, textForRecovery)`
     var onProtectedOutcome: ((UInt64, DictationUtterance, TextInjectionOutcome, Bool, String) -> Void)?
 
+    /// Synchronous test helper. Production UI code must use hasPendingEditorDraft
+    /// because the injection queue may be waiting for a main-thread AppKit transaction.
     var pendingLen: Int {
         if DispatchQueue.getSpecific(key: queueKey) != nil {
             return pendingText.count

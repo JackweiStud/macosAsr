@@ -266,7 +266,8 @@ struct InjectionTargetToken {
     }
 }
 
-/// Used only on the serial injection queue. No window, element, or dictated text is retained.
+/// InjectionStateMachine protects this cache with stateLock for both the main-thread HUD
+/// probe and the injection queue. No window, element, or dictated text is retained.
 struct TextInputCompatibility {
     private struct Control: Hashable {
         let pid: pid_t
