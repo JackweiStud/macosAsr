@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
+import os
 import re
+import struct
+import sys
 import time
 
 import numpy as np
@@ -258,6 +262,30 @@ def audio_rms(samples: np.ndarray) -> float:
     arr = np.asarray(samples, dtype=np.float32)
     energy = float(np.dot(arr, arr))
     return float(np.sqrt(energy / n)) if energy > 0.0 else 0.0
+
+
+def get_process_memory_mb() -> tuple[float | None, float | None]:
+    """Return ``(phys_footprint_mb, resident_mb)`` for the current process on macOS.
+
+    ``ri_phys_footprint`` from ``proc_pid_rusage(RUSAGE_INFO_V4)`` matches macOS Activity
+    Monitor's Memory column and accounts for both CPU RAM and Apple Silicon MLX GPU
+    unified memory. Returns ``(None, None)`` safely if unavailable.
+    """
+    if sys.platform != "darwin":
+        return None, None
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        libc.proc_pid_rusage.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(512)
+        rc = libc.proc_pid_rusage(os.getpid(), 4, buf)
+        if rc != 0:
+            return None, None
+        resident_bytes, phys_bytes = struct.unpack_from("<QQ", buf, 64)
+        mib = 1024.0 * 1024.0
+        return phys_bytes / mib, resident_bytes / mib
+    except Exception:
+        return None, None
 
 
 def stream_utterance_text(model, blocks: list[AudioBlock], config: AsrConfig) -> str:

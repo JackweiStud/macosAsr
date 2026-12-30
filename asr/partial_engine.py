@@ -20,6 +20,7 @@ from asr.asr_core import (
     audio_rms,
     compact_text,
     generate_utterance_text,
+    get_process_memory_mb,
     is_prompt_echo_hallucination,
     load_model,
     merge_context_system_prompt,
@@ -696,6 +697,21 @@ class PartialEngine:
                     self._model = load_model(cfg.model, on_progress=self._set_load_status)
                 except TypeError:
                     self._model = load_model(cfg.model)
+            if cfg.mlx_cache_limit_mb > 0 and (
+                supports_native_streaming(self._model) or cfg.requires_post_processor_llm
+            ):
+                try:
+                    import mlx.core as mx
+
+                    limit_bytes = int(cfg.mlx_cache_limit_mb) * 1024 * 1024
+                    prev_bytes = mx.set_cache_limit(limit_bytes)
+                    logger.info(
+                        "mlx_cache_limit set limit_mb=%s prev_mb=%.1f",
+                        cfg.mlx_cache_limit_mb,
+                        prev_bytes / (1024.0 * 1024.0),
+                    )
+                except Exception:
+                    logger.debug("mlx.set_cache_limit skipped", exc_info=True)
             if cfg.warmup_enabled:
                 self._set_load_status("warming_up")
                 try:
@@ -729,6 +745,15 @@ class PartialEngine:
             self._calibrate_noise(cfg)
             self._close_mic_stream()
             self._set_load_status("ready")
+            phys_mb, rss_mb = get_process_memory_mb()
+            if phys_mb is not None and rss_mb is not None:
+                logger.info(
+                    "daemon_ready model=%s native_streaming=%s mem_mb=%.1f rss_mb=%.1f",
+                    cfg.model,
+                    self._use_native_streaming(),
+                    phys_mb,
+                    rss_mb,
+                )
             while not self._stop_event.is_set():
                 self._drain_control_queue()
                 self._drain_audio_blocks()
@@ -2436,6 +2461,8 @@ class PartialEngine:
             session_suffix = f" session_utt={utterance.session_utterance_index}"
             if utterance.session_utterance_index == 1 and self._session_idle_seconds is not None:
                 session_suffix += f" idle_s={self._session_idle_seconds:.1f}"
+        phys_mb, _ = get_process_memory_mb()
+        mem_suffix = f" mem_mb={phys_mb:.1f}" if phys_mb is not None else ""
         logger.info(
             "final_metrics u=%s reason=%s utterance_seconds=%.2f final_audio_seconds=%.2f "
             "trimmed_seconds=%.2f final_ms=%.1f partial_count=%s final_len=%s%s silence_seconds=%.2f"
@@ -2462,7 +2489,7 @@ class PartialEngine:
             first_emit_suffix,
             first_partial_suffix,
             session_suffix,
-            queue_suffix + encoder_suffix,
+            queue_suffix + encoder_suffix + mem_suffix,
         )
 
         if translation_failed:

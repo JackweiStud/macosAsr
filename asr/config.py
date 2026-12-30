@@ -109,6 +109,7 @@ class AsrConfig:
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
     polisher_idle_unload_seconds: float = 300.0  # 非听写空闲超此时长自动释放顺稿/翻译模型（<=0 禁用），避免被换入 Swap
+    mlx_cache_limit_mb: int = 768  # MLX Metal 缓冲池水位上限（MiB，0 表示不限）；M4 16GB 实测可降 ~4 GB 峰值内存且零延迟代价
     hf_endpoint_mode: str = "auto"  # "auto" | "official" | "mirror"（国内自动切 hf-mirror.com）
 
     def __post_init__(self) -> None:

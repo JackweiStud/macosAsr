@@ -130,6 +130,10 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
     if polisher_idle_unload_env:
         config.polisher_idle_unload_seconds = max(0.0, float(polisher_idle_unload_env))
 
+    mlx_cache_limit_env = environ.get("MACOSASR_MLX_CACHE_LIMIT_MB")
+    if mlx_cache_limit_env:
+        config.mlx_cache_limit_mb = max(0, int(mlx_cache_limit_env))
+
     output_lang_env = environ.get("MACOSASR_OUTPUT_LANGUAGE")
     if output_lang_env is not None:
         normalized_out = normalize_output_language(output_lang_env)

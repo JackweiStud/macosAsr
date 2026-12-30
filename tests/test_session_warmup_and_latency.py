@@ -671,6 +671,24 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
         self.assertIn("latency_hud_draft", live_ctrl)
         self.assertIn("latency_session_summary", live_ctrl)
 
+    def test_mlx_cache_limit_config_and_process_memory_telemetry(self) -> None:
+        from asr.asr_core import get_process_memory_mb
+        from asr_daemon.__main__ import apply_env_overrides
+
+        cfg = AsrConfig()
+        self.assertEqual(cfg.mlx_cache_limit_mb, 768)
+        apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "1024"})
+        self.assertEqual(cfg.mlx_cache_limit_mb, 1024)
+        apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "0"})
+        self.assertEqual(cfg.mlx_cache_limit_mb, 0)
+
+        phys_mb, rss_mb = get_process_memory_mb()
+        self.assertIsNotNone(phys_mb)
+        self.assertIsNotNone(rss_mb)
+        assert phys_mb is not None and rss_mb is not None
+        self.assertGreater(phys_mb, 1.0)
+        self.assertGreater(rss_mb, 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
