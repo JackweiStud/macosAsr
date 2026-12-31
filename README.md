@@ -104,7 +104,7 @@ What this does automatically:
 
 ### Option 2: Download `.dmg` / `.zip` from GitHub Releases
 
-1. Download **`macosAsr-v2.1.0-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) and drag `macosAsr.app` to **Applications**.
+1. Download **`macosAsr-v2.2.0-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) and drag `macosAsr.app` to **Applications**.
 2. **First launch on macOS 15 Sequoia** (currently ad-hoc signed while pre-notarization): if macOS blocks the downloaded app, either run once in Terminal:
    ```bash
    xattr -cr /Applications/macosAsr.app

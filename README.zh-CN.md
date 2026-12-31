@@ -102,7 +102,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 
 ### 方式二：去 GitHub Releases 手动下载 `.dmg` / `.zip`
 
-1. 前往 [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) 下载 **`macosAsr-v2.1.0-arm64.dmg`**（或 `.zip`），将 `macosAsr.app` 拖入「应用程序」。
+1. 前往 [GitHub Releases](https://github.com/JackweiStud/macosAsr/releases/latest) 下载 **`macosAsr-v2.2.0-arm64.dmg`**（或 `.zip`），将 `macosAsr.app` 拖入「应用程序」。
 2. **macOS 15 首次打开提示说明**（当前为免 \$99 苹果公证的社区版）：若系统提示“无法验证恶意软件”，在终端执行一行即可放行：
    ```bash
    xattr -cr /Applications/macosAsr.app
