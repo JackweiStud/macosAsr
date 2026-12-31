@@ -109,7 +109,7 @@ class AsrConfig:
     oral_polish_model: str = "mlx-community/Qwen3-1.7B-4bit"  # 按需懒加载，关闭即释放
     oral_polish_min_chars: int = 10  # 短于此字数仅跑 0ms 规则，不触发 LLM
     polisher_idle_unload_seconds: float = 3600.0  # 非听写空闲超此时长自动释放顺稿/翻译模型（<=0 禁用），兼顾连续办公低延迟与长离席内存释放
-    mlx_cache_limit_mb: int = 768  # MLX 可复用缓冲池上限（MiB），非正值保留 MLX 现有设置
+    mlx_cache_limit_mb: int = 128  # MLX 可复用缓冲池上限（MiB），非正值保留 MLX 现有设置（P1-A 实测 128 MiB 在 51s 长句零减速且省 ~640 MiB）
     audio_encoder_quant_bits: int = 8  # P0-1：加载时将 AudioEncoder BF16 线性层量化为 8-bit（0=原版 BF16，6/4=实验档）
     hf_endpoint_mode: str = "auto"  # "auto" | "official" | "mirror"（国内自动切 hf-mirror.com）
 

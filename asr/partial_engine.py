@@ -740,6 +740,15 @@ class PartialEngine:
                     self._polisher.preload_if_cached(cfg.oral_polish_model, target_language=target)
                 except TypeError:
                     self._polisher.preload_if_cached(cfg.oral_polish_model)
+            # P1-A：启动阶段的一次性预热/预载会在 MLX 缓冲池留下大量临时显存碎片；
+            # 就绪前清池一次可立省数百 MiB 空闲物理内存，且不释放任何模型权重或 KV 缓存。
+            if supports_native_streaming(self._model) or cfg.requires_post_processor_llm:
+                try:
+                    import mlx.core as mx
+
+                    mx.clear_cache()
+                except Exception:
+                    logger.debug("startup mx.clear_cache skipped", exc_info=True)
             self._model_loaded = True
             # 1B：在 worker 线程初始化 Silero ONNX 神经网络 VAD（纯 CPU 推理，~27ms 加载；
             # 缺失依赖/离线无缓存/显式配置 RMS 时自动降级，绝不中断守护进程启动）。

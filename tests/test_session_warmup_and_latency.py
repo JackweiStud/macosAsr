@@ -676,7 +676,7 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
         from asr_daemon.__main__ import apply_env_overrides
 
         cfg = AsrConfig()
-        self.assertEqual(cfg.mlx_cache_limit_mb, 768)
+        self.assertEqual(cfg.mlx_cache_limit_mb, 128)
         apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "1024"})
         self.assertEqual(cfg.mlx_cache_limit_mb, 1024)
         apply_env_overrides(cfg, {"MACOSASR_MLX_CACHE_LIMIT_MB": "768MiB"})
