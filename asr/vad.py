@@ -43,6 +43,8 @@ class SpeechDecision:
     is_speech: bool
     probability: float | None
     backend: str
+    # Only audio covered by a new, non-speech inference, excluding any pending tail.
+    ambient_rms: float | None = None
 
 
 class SpeechActivityDetector(Protocol):
@@ -373,10 +375,18 @@ class SileroVadDetector:
 
         if ran_any:
             self._last_probability = max_prob
+            is_speech = saw_speech or self._in_speech
+            ambient_rms = None
+            if not is_speech:
+                # A 32 ms frame can straddle two 20 ms input blocks. The tail
+                # may already contain speech and belongs to the next inference.
+                evaluated = buf[:offset]
+                ambient_rms = math.sqrt(float(np.dot(evaluated, evaluated)) / offset)
             return SpeechDecision(
-                is_speech=saw_speech or self._in_speech,
+                is_speech=is_speech,
                 probability=max_prob,
                 backend="silero",
+                ambient_rms=ambient_rms,
             )
 
         # 尚未凑满下一个 512 采样点帧：沿用上一帧的稳定状态。

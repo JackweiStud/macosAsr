@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+import threading
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import numpy as np
 
 from asr.config import AsrConfig
 import asr.partial_engine as partial_engine
 from asr.partial_engine import PartialEngine
+from asr_daemon.session import SessionController
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -48,10 +53,12 @@ class _FakeStream:
 class _FakeSoundDevice:
     def __init__(self) -> None:
         self.streams: list[_FakeStream] = []
+        self.opened = threading.Event()
 
     def InputStream(self, **kwargs) -> _FakeStream:
         stream = _FakeStream(**kwargs)
         self.streams.append(stream)
+        self.opened.set()
         return stream
 
     def query_devices(self) -> list:
@@ -93,6 +100,58 @@ class _WarningCallback(_Callback):
 
 
 class PartialEngineMicLifecycleGuardrailTests(unittest.TestCase):
+    def test_vad_failure_keeps_mic_closed_after_stop_and_preserves_restart_audio(self) -> None:
+        device = _FakeSoundDevice()
+        cfg = AsrConfig(warmup_enabled=False, vad_start_speech_seconds=0.04)
+        callback = Mock(spec=_Callback)
+        engine = PartialEngine(cfg, callback)
+        controller = SessionController(engine, cfg, lambda event: None)
+        session = Mock()
+        session.run.side_effect = [
+            (np.array([[0.01]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)),
+            RuntimeError("first live Silero frame failed"),
+        ]
+
+        def feed(level: float) -> None:
+            stream = device.streams[-1]
+            stream.kwargs["callback"](np.full((320, 1), level, dtype=np.float32), 320, None, None)
+
+        with (
+            patch.object(partial_engine, "sd", device),
+            patch.object(partial_engine, "require_runtime_dependencies"),
+            patch.object(partial_engine, "load_model", return_value=object()),
+            patch("asr.vad._create_silero_session", return_value=session),
+            patch.object(partial_engine, "generate_utterance_text", return_value="重新开始听写"),
+        ):
+            engine.start_background_mic()
+            try:
+                deadline = time.monotonic() + 3
+                while engine.load_status()["stage"] != "ready" and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertEqual(engine.load_status()["stage"], "ready")
+                controller.start_session()
+                device.opened.clear()
+                feed(0.0)
+                feed(0.0)
+                controller.stop_session()
+                self.assertEqual(engine.vad_backend, "rms")
+                self.assertFalse(device.opened.wait(0.1), "fallback reopened the mic while idle")
+                self.assertFalse(engine.recording_active)
+                self.assertTrue(device.streams[0].closed)
+
+                # Exactly two 20 ms blocks must reach the 40 ms onset, including the first.
+                controller.start_session()
+                self.assertTrue(engine.recording_active)
+                feed(0.025)
+                feed(0.025)
+                controller.stop_session()
+                self.assertEqual(len(device.streams), 2)
+                self.assertTrue(device.streams[-1].closed)
+                callback.on_final.assert_called_once()
+                callback.on_error.assert_not_called()
+            finally:
+                engine.stop()
+
     def test_partial_engine_can_close_mic_after_calibration_and_reopen_for_sessions(self) -> None:
         source = (ROOT / "asr/partial_engine.py").read_text()
 

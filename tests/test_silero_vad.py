@@ -734,6 +734,29 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         self.assertEqual(eng_hs.vad_backend, "rms")
         self.assertTrue(any("has_speech" in m and "RuntimeError" in m for m in logs_hs.output))
 
+    def test_fallback_excludes_unexamined_speech_after_a_quiet_silero_frame(self) -> None:
+        for rate in (8_000, 16_000):
+            with self.subTest(rate=rate):
+                cfg = AsrConfig(sample_rate=rate, vad_start_speech_seconds=0.04)
+                engine = PartialEngine(cfg, _NoopCallback())
+                session = _StubOnnxSession([0.02, float("nan")])
+                engine._vad = SileroVadDetector(session, sample_rate=rate)
+                engine._calibrate_noise(cfg)
+                engine.set_listening(True)
+
+                # The first 32 ms are quiet. The tail of block 2 and all of
+                # block 3 have not been evaluated when the next frame fails.
+                samples = np.full(rate // 10, 0.025, dtype=np.float32)
+                samples[:rate * 32 // 1000] = 0.005
+                with self.assertLogs("asr.vad", level="WARNING"):
+                    for i, block in enumerate(np.split(samples, 5)):
+                        engine._audio_queue.put_nowait(AudioBlock(block, 1.0 + i * 0.02))
+                    engine._drain_audio_blocks()
+                self.assertEqual(engine.vad_backend, "rms")
+                self.assertAlmostEqual(engine.noise_floor, 0.005, places=5)
+                self.assertAlmostEqual(engine.active_threshold, 0.018, places=5)
+                self.assertIsNotNone(engine._utterance)
+
     def test_runtime_fallback_to_rms_estimates_ambient_floor_and_rejects_room_noise(self) -> None:
         """P2 regression: Silero skips 3s startup sampling, yet runtime fallback to RMS must
         reuse Silero-verified ambient noise blocks so 0.005 white noise never opens a false
@@ -808,7 +831,8 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         engine._drain_audio_blocks()
         self.assertIsNone(engine._utterance)
         self.assertEqual(engine.vad_backend, "silero")
-        self.assertGreaterEqual(len(engine._ambient_noise_samples), 10)
+        # 300 ms contains nine complete 32 ms Silero windows and a pending tail.
+        self.assertEqual(len(engine._ambient_noise_samples), 9)
 
         # Inject runtime failure and replay 15 blocks of identical 0.005 white noise.
         sess.fail = True
@@ -869,7 +893,7 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         self.assertTrue(eng_hs._blocks_have_speech(speech_clip))
         self.assertEqual(sess_hs.fail_calls, 1)
 
-        # --- Case 3: 0 ambient samples at fallback -> instant current-block judgment + idle calibration ---
+        # --- Case 3: no ambient samples -> keep the first speech, learn only from live quiet blocks ---
         sess_zero = _ToggleFailSession()
         det_zero = SileroVadDetector(sess_zero, sample_rate=16_000)
         det_zero.verify_ready()
@@ -902,20 +926,25 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(eng_idle._utterance)
         self.assertTrue(eng_idle._pending_rms_calibration)
 
-        # Stop listening (idle) -> _maybe_run_pending_rms_calibration calibrates against 0.005 room noise.
         eng_idle._release_utterance()
         eng_idle.set_listening(False)
-        now = time.perf_counter()
-        for i in range(10):
-            eng_idle._audio_queue.put_nowait(AudioBlock(samples=_make_noise_block(0.005), captured_at=now))
-        with (
-            patch.object(eng_idle, "_open_mic_stream"),
-            patch.object(eng_idle, "_close_mic_stream"),
-        ):
-            eng_idle._maybe_run_pending_rms_calibration()
+        # Stop-time draining and digital silence are not calibration samples.
+        for i in range(6):
+            eng_idle._audio_queue.put_nowait(AudioBlock(_make_noise_block(0.001), 71.0 + i * 0.02))
+        eng_idle._drain_audio_blocks(listening_override=True)
+        self.assertAlmostEqual(eng_idle.active_threshold, 0.003)
+        eng_idle.set_listening(True)
+        for i in range(6):
+            eng_idle._audio_queue.put_nowait(AudioBlock(np.zeros(320, dtype=np.float32), 72.0 + i * 0.02))
+        eng_idle._drain_audio_blocks()
+        self.assertTrue(eng_idle._pending_rms_calibration)
+        for i in range(5):
+            eng_idle._audio_queue.put_nowait(AudioBlock(_make_noise_block(0.002), 73.0 + i * 0.02))
+        eng_idle._drain_audio_blocks()
         self.assertFalse(eng_idle._pending_rms_calibration)
         self.assertTrue(eng_idle._noise_floor_measured)
-        self.assertAlmostEqual(eng_idle.active_threshold, 0.018, delta=0.002)
+        self.assertAlmostEqual(eng_idle.active_threshold, 0.009, places=5)
+        self.assertIsNone(eng_idle._utterance)
 
         # --- Case 4: explicit manual vad_rms_threshold > 0 is never overwritten on fallback ---
         cfg_manual = AsrConfig(
