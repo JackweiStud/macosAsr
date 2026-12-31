@@ -7,11 +7,14 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 import wave
 
 import numpy as np
 
+from asr.config import AsrConfig
 from asr.qwen3_asr_mlx.config import AudioEncoderConfig, ModelConfig, TextConfig
 from asr.qwen3_asr_mlx.loader import load_model
 
@@ -182,6 +185,202 @@ class Qwen3AsrMlxLoaderUnitTests(unittest.TestCase):
         # Calling a second time must be a safe no-op (never double-quantize).
         count2 = _quantize_audio_encoder(m, bits=8, group_size=64)
         self.assertEqual(count2, 0)
+
+    def test_asr_core_load_model_preserves_bitwidth_and_never_retries_internal_type_error(self) -> None:
+        import asr.asr_core as asr_core
+
+        for bits in (0, 4, 6, 8):
+            resolve_calls: list[tuple[str, object, object]] = []
+            progress_events: list[str] = []
+            loader_calls: list[tuple[str, int]] = []
+
+            def _fake_resolve(model_name: str, *, on_progress=None, hf_endpoint_mode=None):
+                resolve_calls.append((model_name, on_progress, hf_endpoint_mode))
+                return f"/resolved/{model_name}"
+
+            def _fake_loader(resolved: str, *, audio_encoder_quant_bits: int = 8):
+                loader_calls.append((resolved, audio_encoder_quant_bits))
+                return {"model": resolved, "bits": audio_encoder_quant_bits}
+
+            def _on_progress(stage: str, *_args) -> None:
+                progress_events.append(stage)
+
+            with (
+                patch.object(asr_core, "resolve_or_download_model", side_effect=_fake_resolve),
+                patch.object(asr_core, "load_asr_model", side_effect=_fake_loader),
+            ):
+                loaded = asr_core.load_model(
+                    "dummy-qwen",
+                    on_progress=_on_progress,
+                    hf_endpoint_mode="mirror",
+                    audio_encoder_quant_bits=bits,
+                )
+            self.assertEqual(loaded, {"model": "/resolved/dummy-qwen", "bits": bits})
+            self.assertEqual(loader_calls, [("/resolved/dummy-qwen", bits)])
+            self.assertEqual(len(resolve_calls), 1)
+            self.assertEqual(resolve_calls[0][2], "mirror")
+            self.assertIn("loading", progress_events)
+
+            # Inject an internal TypeError (e.g. n_fft=None in preprocessor_config.json):
+            # must call underlying loader ONCE and re-raise the original exception verbatim.
+            fail_calls: list[int] = []
+
+            def _failing_loader(_resolved: str, *, audio_encoder_quant_bits: int = 8):
+                fail_calls.append(audio_encoder_quant_bits)
+                raise TypeError(f"internal n_fft=None failure at bits={audio_encoder_quant_bits}")
+
+            with (
+                patch.object(asr_core, "resolve_or_download_model", return_value="/resolved/bad"),
+                patch.object(asr_core, "load_asr_model", side_effect=_failing_loader),
+            ):
+                with self.assertRaises(TypeError) as ctx:
+                    asr_core.load_model("bad-qwen", audio_encoder_quant_bits=bits)
+            self.assertEqual(fail_calls, [bits])
+            self.assertIn(f"bits={bits}", str(ctx.exception))
+
+    def test_partial_engine_worker_forwards_bitwidth_and_fails_once_on_type_error(self) -> None:
+        import asr.asr_core as asr_core
+        import asr.partial_engine as partial_engine
+        from asr.partial_engine import PartialEngine
+        from asr.vad import RmsSpeechDetector
+
+        class _RecordingCallback:
+            def __init__(self) -> None:
+                self.errors: list[str] = []
+                self.error_event = threading.Event()
+
+            def on_partial(self, *_args) -> None:
+                pass
+
+            def on_final(self, *_args) -> None:
+                pass
+
+            def on_filtered(self, *_args) -> None:
+                pass
+
+            def on_error(self, message: str) -> None:
+                self.errors.append(message)
+                self.error_event.set()
+
+            def on_warning(self, *_args) -> None:
+                pass
+
+        # 1. Normal path: 0, 4, 6, 8 all reach underlying load_asr_model verbatim.
+        for bits in (0, 4, 6, 8):
+            seen_bits: list[int] = []
+            ready = threading.Event()
+            cb = _RecordingCallback()
+            cfg = AsrConfig(
+                model="dummy-qwen",
+                audio_encoder_quant_bits=bits,
+                warmup_enabled=False,
+                noise_calibration_seconds=0.0,
+                vad_backend="rms",
+                oral_polish_enabled=False,
+            )
+            engine = PartialEngine(cfg, cb)
+            orig_status = engine._set_load_status
+
+            def _status(stage: str, *args, _orig=orig_status, _ready=ready) -> None:
+                _orig(stage, *args)
+                if stage == "ready":
+                    _ready.set()
+
+            def _ok_loader(_resolved: str, *, audio_encoder_quant_bits: int = 8):
+                seen_bits.append(audio_encoder_quant_bits)
+                return object()
+
+            with (
+                patch.object(partial_engine, "require_runtime_dependencies"),
+                patch.object(engine, "_set_load_status", side_effect=_status),
+                patch.object(asr_core, "resolve_or_download_model", return_value="/resolved/ok"),
+                patch.object(asr_core, "load_asr_model", side_effect=_ok_loader),
+                patch.object(partial_engine, "create_speech_detector", return_value=RmsSpeechDetector()),
+            ):
+                engine.start_background_mic()
+                try:
+                    self.assertTrue(ready.wait(3.0))
+                finally:
+                    engine.stop()
+            self.assertEqual(seen_bits, [bits])
+            self.assertEqual(cb.errors, [])
+
+        # 2. Internal TypeError in underlying loader: called ONCE, error callback ONCE, original error preserved.
+        for bits in (0, 4, 6, 8):
+            fail_calls: list[int] = []
+            cb = _RecordingCallback()
+            cfg = AsrConfig(
+                model="broken-qwen",
+                audio_encoder_quant_bits=bits,
+                warmup_enabled=False,
+                noise_calibration_seconds=0.0,
+                vad_backend="rms",
+                oral_polish_enabled=False,
+            )
+            engine = PartialEngine(cfg, cb)
+
+            def _boom_loader(_resolved: str, *, audio_encoder_quant_bits: int = 8):
+                fail_calls.append(audio_encoder_quant_bits)
+                raise TypeError("simulated preprocessor n_fft=None TypeError")
+
+            with (
+                patch.object(partial_engine, "require_runtime_dependencies"),
+                patch.object(asr_core, "resolve_or_download_model", return_value="/resolved/broken"),
+                patch.object(asr_core, "load_asr_model", side_effect=_boom_loader),
+            ):
+                engine.start_background_mic()
+                try:
+                    self.assertTrue(cb.error_event.wait(3.0))
+                finally:
+                    engine.stop()
+            self.assertEqual(fail_calls, [bits])
+            self.assertEqual(len(cb.errors), 1)
+            self.assertIn("simulated preprocessor n_fft=None TypeError", cb.errors[0])
+
+        # 3. Trap stub failing ONLY at 0-bit and succeeding at 8-bit must NOT silently start at 8-bit.
+        trap_calls: list[int] = []
+        cb_trap = _RecordingCallback()
+        cfg_trap = AsrConfig(
+            model="trap-qwen",
+            audio_encoder_quant_bits=0,
+            warmup_enabled=False,
+            noise_calibration_seconds=0.0,
+            vad_backend="rms",
+            oral_polish_enabled=False,
+        )
+        engine_trap = PartialEngine(cfg_trap, cb_trap)
+
+        def _fail_only_zero(_resolved: str, *, audio_encoder_quant_bits: int = 8):
+            trap_calls.append(audio_encoder_quant_bits)
+            if audio_encoder_quant_bits == 0:
+                raise TypeError("zero-bit failure must not fall back to 8-bit")
+            return object()
+
+        with (
+            patch.object(partial_engine, "require_runtime_dependencies"),
+            patch.object(asr_core, "resolve_or_download_model", return_value="/resolved/trap"),
+            patch.object(asr_core, "load_asr_model", side_effect=_fail_only_zero),
+        ):
+            engine_trap.start_background_mic()
+            try:
+                self.assertTrue(cb_trap.error_event.wait(3.0))
+            finally:
+                engine_trap.stop()
+        self.assertEqual(trap_calls, [0])
+        self.assertFalse(engine_trap._model_loaded)
+        self.assertEqual(len(cb_trap.errors), 1)
+        self.assertIn("zero-bit failure must not fall back to 8-bit", cb_trap.errors[0])
+
+    def test_notice_and_readmes_include_upstream_mit_notices(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        notice = (root / "NOTICE").read_text(encoding="utf-8")
+        self.assertIn("Copyright (c) 2024 Prince Canuma", notice)
+        self.assertIn("Permission is hereby granted, free of charge", notice)
+        self.assertIn('THE SOFTWARE IS PROVIDED "AS IS"', notice)
+
+        for readme_name in ("README.md", "README.zh-CN.md"):
+            text = (root / readme_name).read_text(encoding="utf-8")
+            self.assertNotIn("Apache-2.0 / MIT", text)
 
 
 if __name__ == "__main__":

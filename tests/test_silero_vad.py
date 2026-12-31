@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import sys
+import tempfile
+import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
+import wave
 
 import numpy as np
 
@@ -311,55 +317,422 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         payload = session.status_payload()
         self.assertEqual(payload["vad_backend"], "silero")
 
-    def test_real_silero_onnx_rejects_clicks_and_white_noise_without_onnxruntime(self) -> None:
+    def test_real_silero_onnx_detects_speech_and_rejects_noise_at_16k_and_8k_without_ort(self) -> None:
+        from asr.silero_numpy import SUPPORTED_SILERO_ONNX_SHA256, SileroNumpySession
+
+        bundled = Path(__file__).resolve().parent.parent / "asr" / "assets" / "silero_vad.onnx"
+        self.assertIn(hashlib.sha256(bundled.read_bytes()).hexdigest(), SUPPORTED_SILERO_ONNX_SHA256)
+
+        def _make_voiced_speech(sr: int, duration_s: float = 2.0) -> np.ndarray:
+            t = np.arange(int(sr * duration_s), dtype=np.float32) / float(sr)
+            f0 = 140.0 + 25.0 * np.sin(2.0 * np.pi * 1.5 * t)
+            phase = 2.0 * np.pi * np.cumsum(f0) / float(sr)
+            sig = np.zeros_like(t)
+            for k in range(1, 20):
+                freq = k * 140.0
+                gain = (
+                    1.0 / (1.0 + ((freq - 500.0) / 120.0) ** 2)
+                    + 0.7 / (1.0 + ((freq - 1500.0) / 180.0) ** 2)
+                    + 0.4 / (1.0 + ((freq - 2500.0) / 250.0) ** 2)
+                )
+                sig += gain * np.sin(k * phase)
+            env = 0.5 * (1.0 + np.sin(2.0 * np.pi * 3.5 * t - 0.5))
+            sig = (sig * env).astype(np.float32)
+            return sig / (max(1e-6, float(np.max(np.abs(sig)))) * 3.0)
+
+        for sr, block_len in ((16_000, 320), (8_000, 160)):
+            cfg = AsrConfig(vad_backend="silero", sample_rate=sr)
+            detector = create_speech_detector(cfg)
+            self.assertEqual(detector.backend_name, "silero")
+            self.assertIsInstance(detector._session, SileroNumpySession)
+            # Pre-ready probe must leave the detector in a completely clean initial state.
+            self.assertTrue(np.all(detector._state == 0.0))
+            self.assertTrue(np.all(detector._context == 0.0))
+            self.assertEqual(detector._pending.size, 0)
+            self.assertFalse(detector._in_speech)
+            self.assertEqual(detector._last_probability, 0.0)
+
+            # 1. Pure silence -> False.
+            for _ in range(12):
+                dec = detector.process_block(
+                    np.zeros(block_len, dtype=np.float32), block_rms=0.0, rms_threshold=0.01
+                )
+                self.assertFalse(dec.is_speech)
+
+            # 2. Loud sharp click (+0.8 impulse) -> False.
+            detector.reset()
+            rng = np.random.default_rng(7)
+            for idx in range(15):
+                block = np.zeros(block_len, dtype=np.float32)
+                if idx == 5:
+                    hi = min(block_len, 110)
+                    lo = max(0, hi - 30)
+                    block[lo:hi] = rng.uniform(-0.8, 0.8, size=hi - lo).astype(np.float32)
+                dec = detector.process_block(block, block_rms=0.25, rms_threshold=0.01)
+                self.assertFalse(dec.is_speech)
+
+            # 3. Loud stationary white noise (RMS ~0.08) -> False.
+            detector.reset()
+            for _ in range(30):
+                noise = rng.normal(0.0, 0.08, size=block_len).astype(np.float32)
+                dec = detector.process_block(noise, block_rms=0.08, rms_threshold=0.01)
+                self.assertFalse(dec.is_speech)
+
+            # 4. Positive voiced speech -> True via both process_block and has_speech.
+            detector.reset()
+            speech = _make_voiced_speech(sr)
+            speech_hits = 0
+            max_prob = 0.0
+            for offset in range(0, speech.size, block_len):
+                chunk = speech[offset : offset + block_len]
+                dec = detector.process_block(chunk, block_rms=0.1, rms_threshold=0.01)
+                if dec.probability is not None and dec.probability > max_prob:
+                    max_prob = dec.probability
+                if dec.is_speech:
+                    speech_hits += 1
+            self.assertGreater(speech_hits, 20, f"expected positive speech at sr={sr}, max_prob={max_prob}")
+            self.assertGreaterEqual(max_prob, 0.50)
+            self.assertTrue(detector.has_speech(speech, rms_threshold=0.01))
+
+        # Optional check on local real speech fixture when present (never modifies repo assets).
+        real_wav = Path(__file__).resolve().parent.parent / "eval_data" / "audio" / "A1_short_tech.wav"
+        if real_wav.is_file():
+            with wave.open(str(real_wav), "rb") as wf:
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float32) / 32768.0
+            for sr, samples in ((16_000, pcm), (8_000, pcm[::2])):
+                det = create_speech_detector(AsrConfig(vad_backend="silero", sample_rate=sr))
+                self.assertTrue(det.has_speech(samples, rms_threshold=0.01))
+
+    def test_custom_onnx_variants_reject_fixed_numpy_route_to_ort_or_fallback_rms(self) -> None:
         from asr.silero_numpy import SileroNumpySession
 
-        cfg = AsrConfig(vad_backend="silero", sample_rate=16_000)
-        detector = create_speech_detector(cfg)
-        self.assertEqual(detector.backend_name, "silero")
-        self.assertIsInstance(detector._session, SileroNumpySession)
+        bundled = Path(__file__).resolve().parent.parent / "asr" / "assets" / "silero_vad.onnx"
+        original_bytes = bundled.read_bytes()
+        original_sha = hashlib.sha256(original_bytes).hexdigest()
 
-        # 1. Pure silence -> False.
-        for _ in range(10):
-            dec = detector.process_block(np.zeros(320, dtype=np.float32), block_rms=0.0, rms_threshold=0.01)
-            self.assertFalse(dec.is_speech)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
 
-        # 2. Loud sharp click (+0.8 impulse) -> False.
-        detector.reset()
-        rng = np.random.default_rng(7)
-        for idx in range(15):
-            block = np.zeros(320, dtype=np.float32)
-            if idx == 5:
-                block[80:110] = rng.uniform(-0.8, 0.8, size=30).astype(np.float32)
-            dec = detector.process_block(block, block_rms=0.25, rms_threshold=0.01)
-            self.assertFalse(dec.is_speech)
+            # Variant A: Relu -> Tanh (all 10 NodeProto op_type occurrences)
+            relu_needle = b"\x22\x04Relu"
+            self.assertEqual(original_bytes.count(relu_needle), 10)
+            tanh_path = tmp / "silero_tanh.onnx"
+            tanh_path.write_bytes(original_bytes.replace(relu_needle, b"\x22\x04Tanh"))
 
-        # 3. Loud stationary white noise (RMS ~0.08) -> False.
-        detector.reset()
-        for _ in range(30):
-            noise = rng.normal(0.0, 0.08, size=320).astype(np.float32)
-            dec = detector.process_block(noise, block_rms=0.08, rms_threshold=0.01)
-            self.assertFalse(dec.is_speech)
+            # Variant B: unit Conv stride 1 -> 0
+            stride_needle = b"\x0a\x07strides\x40\x01"
+            self.assertGreater(original_bytes.count(stride_needle), 0)
+            stride0_path = tmp / "silero_stride0.onnx"
+            stride0_path.write_bytes(original_bytes.replace(stride_needle, b"\x0a\x07strides\x40\x00", 1))
 
-        # 4. 8 kHz branch also runs cleanly via pure NumPy without onnxruntime.
-        det_8k = create_speech_detector(AsrConfig(vad_backend="silero", sample_rate=8_000))
-        self.assertEqual(det_8k.backend_name, "silero")
-        self.assertIsInstance(det_8k._session, SileroNumpySession)
-        dec_8k = det_8k.process_block(np.zeros(256, dtype=np.float32), block_rms=0.0, rms_threshold=0.01)
-        self.assertFalse(dec_8k.is_speech)
-        self.assertIsNotNone(dec_8k.probability)
+            # Variant C: truncated by 1 trailing byte + truncated header
+            trunc_tail_path = tmp / "silero_trunc_tail.onnx"
+            trunc_tail_path.write_bytes(original_bytes[:-1])
+            trunc_head_path = tmp / "silero_trunc_head.onnx"
+            trunc_head_path.write_bytes(original_bytes[:128])
+            corrupt_path = tmp / "silero_corrupt.onnx"
+            corrupt_path.write_bytes(b"not-a-valid-onnx-model")
 
-    def test_silero_numpy_rejects_corrupt_onnx_and_falls_back_to_rms(self) -> None:
-        import tempfile
+            # 1. Fixed pure-NumPy runtime must reject ALL mutated/truncated/corrupt variants.
+            for bad_path in (tanh_path, stride0_path, trunc_tail_path, trunc_head_path, corrupt_path):
+                with self.assertRaises(ValueError):
+                    SileroNumpySession(bad_path)
 
-        with tempfile.NamedTemporaryFile(suffix=".onnx") as tmp:
-            tmp.write(b"not-a-valid-onnx-model")
-            tmp.flush()
-            det = create_speech_detector(
-                AsrConfig(vad_backend="silero", vad_silero_model_path=tmp.name),
+            # 2. Without onnxruntime installed: all custom/broken files cleanly fall back to RMS.
+            with patch.dict(sys.modules, {"onnxruntime": None}):
+                for bad_path in (tanh_path, stride0_path, trunc_tail_path, trunc_head_path, corrupt_path):
+                    det = create_speech_detector(
+                        AsrConfig(vad_backend="silero", vad_silero_model_path=str(bad_path))
+                    )
+                    self.assertIsInstance(det, RmsSpeechDetector)
+                    self.assertEqual(det.backend_name, "rms")
+
+            # 3. With CPU onnxruntime available:
+            #    - valid custom graph (Relu->Tanh) routes to CPU ORT and passes pre-ready probe cleanly;
+            #    - broken graph failing at session init or probe (e.g. stride=0 / NaN / bad state) falls back to RMS.
+            ort_calls: list[tuple[str, list[str]]] = []
+
+            class _FakeSessionOptions:
+                intra_op_num_threads = 0
+                inter_op_num_threads = 0
+                log_severity_level = 0
+
+            class _FakeOrtSession:
+                def __init__(self, model_file: str, sess_options=None, providers=None) -> None:
+                    del sess_options
+                    ort_calls.append((model_file, list(providers or [])))
+                    self.model_file = model_file
+                    self.run_count = 0
+                    if model_file.endswith("trunc_tail.onnx") or model_file.endswith("corrupt.onnx"):
+                        raise RuntimeError("InvalidProtobuf")
+
+                def run(self, _names, _inputs):
+                    self.run_count += 1
+                    if self.model_file.endswith("stride0.onnx"):
+                        raise ZeroDivisionError("division by zero on stride=0")
+                    return np.array([[0.25]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)
+
+            fake_ort = types.ModuleType("onnxruntime")
+            fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+            fake_ort.InferenceSession = _FakeOrtSession  # type: ignore[attr-defined]
+
+            with patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                det_tanh = create_speech_detector(
+                    AsrConfig(vad_backend="silero", vad_silero_model_path=str(tanh_path))
+                )
+                self.assertIsInstance(det_tanh, SileroVadDetector)
+                self.assertEqual(det_tanh.backend_name, "silero")
+                self.assertIsInstance(det_tanh._session, _FakeOrtSession)
+                # Probe ran once and reset back to clean state.
+                self.assertEqual(det_tanh._session.run_count, 1)
+                self.assertTrue(np.all(det_tanh._state == 0.0))
+                self.assertTrue(np.all(det_tanh._context == 0.0))
+                self.assertEqual(ort_calls[-1], (str(tanh_path), ["CPUExecutionProvider"]))
+
+                # stride=0 fails during pre-ready probe -> falls back to RMS before reporting ready.
+                det_stride0 = create_speech_detector(
+                    AsrConfig(vad_backend="silero", vad_silero_model_path=str(stride0_path))
+                )
+                self.assertIsInstance(det_stride0, RmsSpeechDetector)
+                self.assertEqual(det_stride0.backend_name, "rms")
+
+                # Truncated file rejected by ORT -> falls back to RMS.
+                det_trunc = create_speech_detector(
+                    AsrConfig(vad_backend="silero", vad_silero_model_path=str(trunc_tail_path))
+                )
+                self.assertIsInstance(det_trunc, RmsSpeechDetector)
+
+            # 4. Pre-ready probe also rejects NaN probabilities and invalid state shapes.
+            class _BadProbSession:
+                def run(self, _names, _inputs):
+                    return np.array([[float("nan")]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)
+
+            class _BadStateSession:
+                def run(self, _names, _inputs):
+                    return np.array([[0.1]], dtype=np.float32), np.zeros((2, 1, 64), dtype=np.float32)
+
+            for bad_cls in (_BadProbSession, _BadStateSession):
+                det_bad = create_speech_detector(
+                    AsrConfig(vad_backend="silero"),
+                    session_factory=lambda _p, _cls=bad_cls: _cls(),
+                )
+                self.assertIsInstance(det_bad, RmsSpeechDetector)
+
+        # Ensure bundled model was never modified.
+        self.assertEqual(hashlib.sha256(bundled.read_bytes()).hexdigest(), original_sha)
+
+    def test_runtime_vad_errors_in_both_entrypoints_switch_once_to_rms_and_keep_worker_alive(self) -> None:
+        import asr.partial_engine as partial_engine
+
+        # 1. SileroVadDetector.process_block runtime error: one-shot switch to RMS, current block still judged.
+        class _FailOnSecondCallSession:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def run(self, _names, _inputs):
+                self.calls += 1
+                if self.calls == 1:
+                    return np.array([[0.1]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)
+                raise ZeroDivisionError("runtime conv stride=0")
+
+        sess1 = _FailOnSecondCallSession()
+        det1 = SileroVadDetector(sess1, sample_rate=16_000)
+        det1.verify_ready()  # call 1 succeeds and resets cleanly
+        self.assertEqual(det1.backend_name, "silero")
+
+        with self.assertLogs("asr.vad", level="WARNING") as logs1:
+            dec_err = det1.process_block(
+                np.full(512, 0.2, dtype=np.float32), block_rms=0.2, rms_threshold=0.05
             )
-        self.assertIsInstance(det, RmsSpeechDetector)
-        self.assertEqual(det.backend_name, "rms")
+        self.assertEqual(det1.backend_name, "rms")
+        self.assertEqual(dec_err.backend, "rms")
+        self.assertTrue(dec_err.is_speech)
+        self.assertIsNone(dec_err.probability)
+        self.assertTrue(any("process_block" in msg and "ZeroDivisionError" in msg for msg in logs1.output))
+
+        # Subsequent blocks must NOT call the broken session again.
+        calls_after_switch = sess1.calls
+        dec_next = det1.process_block(
+            np.zeros(512, dtype=np.float32), block_rms=0.0, rms_threshold=0.05
+        )
+        self.assertFalse(dec_next.is_speech)
+        self.assertEqual(dec_next.backend, "rms")
+        self.assertEqual(sess1.calls, calls_after_switch)
+
+        # 2. SileroVadDetector.has_speech runtime error: one-shot switch to RMS, current clip still judged.
+        sess2 = _FailOnSecondCallSession()
+        det2 = SileroVadDetector(sess2, sample_rate=16_000)
+        det2.verify_ready()
+        with self.assertLogs("asr.vad", level="WARNING") as logs2:
+            has_voice = det2.has_speech(np.full(640, 0.2, dtype=np.float32), rms_threshold=0.05)
+        self.assertTrue(has_voice)
+        self.assertEqual(det2.backend_name, "rms")
+        self.assertTrue(any("has_speech" in msg and "ZeroDivisionError" in msg for msg in logs2.output))
+        calls_after_switch2 = sess2.calls
+        self.assertFalse(det2.has_speech(np.zeros(640, dtype=np.float32), rms_threshold=0.05))
+        self.assertEqual(sess2.calls, calls_after_switch2)
+
+        # 3. Full PartialEngine worker loop survives a stride=0 custom model AND runtime errors in both entrypoints.
+        bundled = Path(__file__).resolve().parent.parent / "asr" / "assets" / "silero_vad.onnx"
+        stride_needle = b"\x0a\x07strides\x40\x01"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stride0_path = Path(tmpdir) / "stride0.onnx"
+            stride0_path.write_bytes(
+                bundled.read_bytes().replace(stride_needle, b"\x0a\x07strides\x40\x00", 1)
+            )
+            errors: list[str] = []
+
+            class _ErrTrackCb(_NoopCallback):
+                def on_error(self, message: str) -> None:
+                    errors.append(message)
+
+            cfg = AsrConfig(
+                sample_rate=16_000,
+                input_block_seconds=0.02,
+                vad_backend="silero",
+                vad_silero_model_path=str(stride0_path),
+                vad_start_speech_seconds=0.04,
+                noise_calibration_seconds=0.0,
+                warmup_enabled=False,
+                oral_polish_enabled=False,
+            )
+            engine = PartialEngine(cfg, _ErrTrackCb())
+            ready = threading.Event()
+            orig_status = engine._set_load_status
+
+            def _status(stage: str, *args) -> None:
+                orig_status(stage, *args)
+                if stage == "ready":
+                    ready.set()
+
+            with (
+                patch.dict(sys.modules, {"onnxruntime": None}),
+                patch.object(partial_engine, "require_runtime_dependencies"),
+                patch.object(engine, "_set_load_status", side_effect=_status),
+                patch("asr.partial_engine.load_model", return_value=object()),
+            ):
+                engine.start_background_mic()
+                try:
+                    self.assertTrue(ready.wait(3.0))
+                    self.assertEqual(engine.vad_backend, "rms")
+                    engine.set_listening(True)
+                    t = 100.0
+                    for _ in range(4):
+                        engine._audio_queue.put_nowait(
+                            AudioBlock(samples=np.full(320, 0.2, dtype=np.float32), captured_at=t)
+                        )
+                        t += 0.02
+                    engine._wake_event.set()
+                    deadline = time.monotonic() + 2.0
+                    while engine._utterance is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertIsNotNone(engine._utterance)
+                    self.assertTrue(engine._thread is not None and engine._thread.is_alive())
+                    self.assertEqual(errors, [])
+                finally:
+                    engine.stop()
+
+        # 3b. Live PartialEngine worker thread with a SileroVadDetector that passes ready-probe
+        #     and THEN fails mid-stream on the 2nd 20ms block (when 512 samples trigger inference):
+        #     worker thread MUST survive, switch once to rms, log warning, and open utterance.
+        sess_live = _FailOnSecondCallSession()
+        errors_live: list[str] = []
+
+        class _ErrTrackCbLive(_NoopCallback):
+            def on_error(self, message: str) -> None:
+                errors_live.append(message)
+
+        cfg_live = AsrConfig(
+            sample_rate=16_000,
+            input_block_seconds=0.02,
+            vad_backend="silero",
+            vad_start_speech_seconds=0.04,
+            noise_calibration_seconds=0.0,
+            warmup_enabled=False,
+            oral_polish_enabled=False,
+        )
+        eng_live = PartialEngine(cfg_live, _ErrTrackCbLive())
+        ready_live = threading.Event()
+        orig_status_live = eng_live._set_load_status
+
+        def _status_live(stage: str, *args) -> None:
+            orig_status_live(stage, *args)
+            if stage == "ready":
+                ready_live.set()
+
+        det_live = SileroVadDetector(sess_live, sample_rate=16_000)
+        det_live.verify_ready()  # probe succeeds (call 1)
+
+        with (
+            patch.object(partial_engine, "require_runtime_dependencies"),
+            patch.object(eng_live, "_set_load_status", side_effect=_status_live),
+            patch("asr.partial_engine.load_model", return_value=object()),
+            patch("asr.partial_engine.create_speech_detector", return_value=det_live),
+        ):
+            eng_live.start_background_mic()
+            try:
+                self.assertTrue(ready_live.wait(3.0))
+                self.assertEqual(eng_live.vad_backend, "silero")
+                eng_live.set_listening(True)
+                with self.assertLogs("asr.vad", level="WARNING") as live_logs:
+                    t = 200.0
+                    for _ in range(4):
+                        eng_live._audio_queue.put_nowait(
+                            AudioBlock(samples=np.full(320, 0.2, dtype=np.float32), captured_at=t)
+                        )
+                        t += 0.02
+                    eng_live._wake_event.set()
+                    deadline = time.monotonic() + 2.0
+                    while eng_live._utterance is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                self.assertIsNotNone(eng_live._utterance)
+                self.assertEqual(eng_live.vad_backend, "rms")
+                self.assertTrue(eng_live._thread is not None and eng_live._thread.is_alive())
+                self.assertEqual(errors_live, [])
+                self.assertEqual(sess_live.calls, 2)  # 1 probe + 1 failing live call, never retried
+                self.assertTrue(any("process_block" in m for m in live_logs.output))
+            finally:
+                eng_live.stop()
+
+        # 4. PartialEngine also guards non-Silero custom VAD objects throwing directly in process_block / has_speech.
+        class _RaisingVad:
+            backend_name = "custom"
+
+            def process_block(self, *_args, **_kwargs):
+                raise RuntimeError("boom in process_block")
+
+            def has_speech(self, *_args, **_kwargs):
+                raise RuntimeError("boom in has_speech")
+
+            def reset(self) -> None:
+                pass
+
+        eng_pb = PartialEngine(
+            AsrConfig(sample_rate=16_000, input_block_seconds=0.02, vad_start_speech_seconds=0.04),
+            _NoopCallback(),
+        )
+        eng_pb._configure_pre_roll()
+        eng_pb._active_threshold = 0.05
+        eng_pb._vad = _RaisingVad()
+        eng_pb.set_listening(True)
+        for i in range(3):
+            eng_pb._audio_queue.put_nowait(
+                AudioBlock(samples=np.full(320, 0.2, dtype=np.float32), captured_at=10.0 + i * 0.02)
+            )
+        with self.assertLogs("asr.partial_engine", level="WARNING") as logs_pb:
+            eng_pb._drain_audio_blocks()
+        self.assertEqual(eng_pb.vad_backend, "rms")
+        self.assertIsNotNone(eng_pb._utterance)
+        self.assertTrue(any("process_block" in m and "RuntimeError" in m for m in logs_pb.output))
+
+        eng_hs = PartialEngine(AsrConfig(sample_rate=16_000), _NoopCallback())
+        eng_hs._active_threshold = 0.05
+        eng_hs._vad = _RaisingVad()
+        loud_blocks = [AudioBlock(samples=np.full(320, 0.2, dtype=np.float32), captured_at=1.0)]
+        with self.assertLogs("asr.partial_engine", level="WARNING") as logs_hs:
+            self.assertTrue(eng_hs._blocks_have_speech(loud_blocks))
+        self.assertEqual(eng_hs.vad_backend, "rms")
+        self.assertTrue(any("has_speech" in m and "RuntimeError" in m for m in logs_hs.output))
 
 
 if __name__ == "__main__":

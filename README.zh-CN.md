@@ -138,7 +138,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 |------|------|-------------|
 | **macosAsr 代码** | App + Daemon | [MIT](LICENSE) |
 | **ASR 逻辑来源** | `asr/` 核心 | 衍生自 ASR-QWEN，见 [NOTICE](NOTICE) |
-| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | 本地推理（Qwen3-ASR 加载代码内联自 [mlx-audio](https://github.com/Blaizzy/mlx-audio)，MIT） | Apache-2.0 / MIT（见 [NOTICE](NOTICE)） |
+| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | 本地推理（Qwen3-ASR 加载代码内联自 [mlx-audio](https://github.com/Blaizzy/mlx-audio)，MIT） | MIT（见 [NOTICE](NOTICE)） |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | 默认语音识别模型 | 首次运行从 Hugging Face 下载；遵守模型卡片与 Qwen 许可 |
 | **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** | 纯 CPU NumPy 神经网络 VAD | MIT（~2.2 MB ONNX 已随包内置，纯 NumPy 执行无需 `onnxruntime`；不可用时自动回退 RMS） |
 | **numpy**, **sounddevice** | 音频与数值 | 各自上游许可（BSD / MIT） |

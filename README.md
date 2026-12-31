@@ -140,7 +140,7 @@ Distribution: **MIT open source on GitHub** ([LICENSE](LICENSE)).
 |-----------|------|-----------------|
 | **macosAsr code** | App + daemon | [MIT](LICENSE) |
 | **ASR logic** | `asr/` core | Derived from ASR-QWEN; see [NOTICE](NOTICE) |
-| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | Local inference (Qwen3-ASR loader derived from [mlx-audio](https://github.com/Blaizzy/mlx-audio), MIT) | Apache-2.0 / MIT (see [NOTICE](NOTICE)) |
+| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | Local inference (Qwen3-ASR loader derived from [mlx-audio](https://github.com/Blaizzy/mlx-audio), MIT) | MIT (see [NOTICE](NOTICE)) |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | Default ASR model | Downloaded from Hugging Face on first run; follow model card / Qwen terms |
 | **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** | Pure-NumPy CPU neural VAD | MIT (~2.2 MB ONNX bundled in app; pure NumPy, no `onnxruntime` needed; falls back to RMS if unavailable) |
 | **numpy**, **sounddevice** | Audio / numerics | Upstream licenses (BSD / MIT) |

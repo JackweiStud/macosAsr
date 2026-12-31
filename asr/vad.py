@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any, Callable, Protocol
@@ -155,17 +156,22 @@ def resolve_silero_onnx_path(
 
 
 def _create_silero_session(model_path: Path) -> Any:
-    """创建纯 CPU Silero VAD 推理会话（优先零依赖纯 NumPy，绝不占用 MLX Metal GPU）。"""
+    """创建纯 CPU Silero VAD 推理会话（已验证图走纯 NumPy，未知自定义图优先 CPU ORT）。"""
     from asr.silero_numpy import SileroNumpySession
 
     try:
         return SileroNumpySession(model_path)
     except ValueError as numpy_exc:
-        # 仅当用户提供了自定义非 Silero v5/v6 结构 .onnx 且环境恰好安装了 onnxruntime 时回退 ORT。
+        # 未知或自定义 .onnx 图不进入固定 NumPy 路径；仅当环境中已安装 onnxruntime 时走 CPU 会话。
         try:
             import onnxruntime as ort
         except ImportError:
             raise numpy_exc from None
+        logger.info(
+            "Silero NumPy runtime skipped unverified/custom model %s (%s); trying CPU onnxruntime",
+            model_path.name,
+            numpy_exc,
+        )
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
@@ -213,10 +219,11 @@ class SileroVadDetector:
         self._pending = np.empty(0, dtype=np.float32)
         self._in_speech = False
         self._last_probability = 0.0
+        self._fallback_rms: RmsSpeechDetector | None = None
 
     @property
     def backend_name(self) -> str:
-        return "silero"
+        return "rms" if self._fallback_rms is not None else "silero"
 
     @property
     def speech_threshold(self) -> float:
@@ -234,6 +241,29 @@ class SileroVadDetector:
         self._in_speech = False
         self._last_probability = 0.0
 
+    def verify_ready(self) -> None:
+        """就绪前跑一帧零输入探针，校验概率输出与隐状态合法，并在返回前恢复干净初始状态。"""
+        probe_chunk = np.zeros(self._window_samples, dtype=np.float32)
+        probe_state = np.zeros(_SILERO_STATE_SHAPE, dtype=np.float32)
+        probe_context = np.zeros((1, self._context_samples), dtype=np.float32)
+        try:
+            self._run_frame(probe_chunk, probe_state, probe_context)
+        finally:
+            self.reset()
+
+    def _switch_to_rms(self, entry: str, exc: Exception) -> RmsSpeechDetector:
+        """运行中后端推理失败时一次性永久切换到 RMS，避免工作线程中止或重复刷屏。"""
+        logger.warning(
+            "Silero VAD runtime error in %s (%s: %s); switching permanently to rms VAD",
+            entry,
+            type(exc).__name__,
+            exc,
+        )
+        self.reset()
+        self._fallback_rms = RmsSpeechDetector()
+        self._session = None
+        return self._fallback_rms
+
     def _run_frame(
         self,
         chunk: np.ndarray,
@@ -241,6 +271,8 @@ class SileroVadDetector:
         context: np.ndarray,
     ) -> tuple[float, np.ndarray, np.ndarray]:
         """对单个 512/256 采样点窗口执行一次 Silero v5/v6 前向推理。"""
+        if self._session is None:
+            raise RuntimeError("Silero VAD session is no longer active")
         frame_2d = np.asarray(chunk, dtype=np.float32).reshape(1, self._window_samples)
         model_input = np.concatenate((context, frame_2d), axis=1)
         out, next_state = self._session.run(
@@ -251,9 +283,19 @@ class SileroVadDetector:
                 "sr": self._sr_array,
             },
         )
-        prob = float(np.asarray(out).reshape(-1)[0])
+        out_arr = np.asarray(out, dtype=np.float32)
+        if out_arr.size != 1:
+            raise ValueError(f"Silero VAD expected scalar probability output, got shape {out_arr.shape}")
+        prob = float(out_arr.reshape(-1)[0])
+        if not math.isfinite(prob) or prob < 0.0 or prob > 1.0:
+            raise ValueError(f"Silero VAD probability out of range: {prob!r}")
+        state_arr = np.asarray(next_state, dtype=np.float32)
+        if state_arr.shape != _SILERO_STATE_SHAPE or not bool(np.all(np.isfinite(state_arr))):
+            raise ValueError(
+                f"Silero VAD invalid state output: shape={state_arr.shape} expected={_SILERO_STATE_SHAPE}"
+            )
         next_context = frame_2d[:, -self._context_samples :].copy()
-        return prob, np.asarray(next_state, dtype=np.float32), next_context
+        return prob, state_arr, next_context
 
     def _update_hysteresis(self, prob: float) -> bool:
         if self._in_speech:
@@ -274,9 +316,16 @@ class SileroVadDetector:
 
         由于 20 ms 块（320 采样点）小于 Silero 的 32 ms 窗口（512 采样点）：
         - 缓冲区满 512 采样点时立即前向推理并更新迟滞状态；
-        - 未满 512 采样点的过渡块沿用最近一帧的迟滞状态，保证帧间零抖动、延迟增量 ≤ 12 ms。
+        - 未满 512 采样点的过渡块沿用最近一帧的迟滞状态，保证帧间零抖动、延迟增量 ≤ 12 ms；
+        - 运行中若后端推理抛错，一次性永久切换至 RMS，并对当前块即时给出 RMS 判定。
         """
-        del block_rms, rms_threshold
+        if self._fallback_rms is not None:
+            return self._fallback_rms.process_block(
+                samples,
+                block_rms=block_rms,
+                rms_threshold=rms_threshold,
+            )
+
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             return SpeechDecision(
@@ -295,15 +344,23 @@ class SileroVadDetector:
         saw_speech = False
         max_prob = 0.0
         win = self._window_samples
-        while buf.size - offset >= win:
-            chunk = buf[offset : offset + win]
-            offset += win
-            prob, self._state, self._context = self._run_frame(chunk, self._state, self._context)
-            ran_any = True
-            if prob > max_prob:
-                max_prob = prob
-            if self._update_hysteresis(prob):
-                saw_speech = True
+        try:
+            while buf.size - offset >= win:
+                chunk = buf[offset : offset + win]
+                offset += win
+                prob, self._state, self._context = self._run_frame(chunk, self._state, self._context)
+                ran_any = True
+                if prob > max_prob:
+                    max_prob = prob
+                if self._update_hysteresis(prob):
+                    saw_speech = True
+        except Exception as exc:
+            rms = self._switch_to_rms("process_block", exc)
+            return rms.process_block(
+                samples,
+                block_rms=block_rms,
+                rms_threshold=rms_threshold,
+            )
 
         self._pending = buf[offset:].copy() if offset < buf.size else np.empty(0, dtype=np.float32)
 
@@ -329,7 +386,9 @@ class SileroVadDetector:
         rms_threshold: float,
     ) -> bool:
         """无状态批量检查音频片段是否包含人声（不污染主流程的流式 LSTM 状态）。"""
-        del rms_threshold
+        if self._fallback_rms is not None:
+            return self._fallback_rms.has_speech(samples, rms_threshold=rms_threshold)
+
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         if arr.size == 0:
             return False
@@ -338,20 +397,24 @@ class SileroVadDetector:
         state = np.zeros(_SILERO_STATE_SHAPE, dtype=np.float32)
         context = np.zeros((1, self._context_samples), dtype=np.float32)
 
-        if arr.size < win:
-            padded = np.zeros(win, dtype=np.float32)
-            padded[: arr.size] = arr
-            prob, _, _ = self._run_frame(padded, state, context)
-            return prob >= self._speech_threshold
+        try:
+            if arr.size < win:
+                padded = np.zeros(win, dtype=np.float32)
+                padded[: arr.size] = arr
+                prob, _, _ = self._run_frame(padded, state, context)
+                return prob >= self._speech_threshold
 
-        offset = 0
-        while arr.size - offset >= win:
-            chunk = arr[offset : offset + win]
-            offset += win
-            prob, state, context = self._run_frame(chunk, state, context)
-            if prob >= self._speech_threshold:
-                return True
-        return False
+            offset = 0
+            while arr.size - offset >= win:
+                chunk = arr[offset : offset + win]
+                offset += win
+                prob, state, context = self._run_frame(chunk, state, context)
+                if prob >= self._speech_threshold:
+                    return True
+            return False
+        except Exception as exc:
+            rms = self._switch_to_rms("has_speech", exc)
+            return rms.has_speech(samples, rms_threshold=rms_threshold)
 
 
 def create_speech_detector(
@@ -395,6 +458,7 @@ def create_speech_detector(
             speech_threshold=config.vad_speech_threshold,
             release_threshold=config.vad_release_threshold,
         )
+        detector.verify_ready()
         load_ms = (time.perf_counter() - t0) * 1000.0
         logger.info(
             "VAD backend=silero ready load_ms=%.1f start=%.2f release=%.2f model=%s",

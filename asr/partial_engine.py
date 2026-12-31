@@ -686,25 +686,12 @@ class PartialEngine:
         try:
             logger.info("loading model on worker thread: %s", cfg.model)
             self._set_load_status("loading")
-            try:
-                self._model = load_model(
-                    cfg.model,
-                    on_progress=self._set_load_status,
-                    hf_endpoint_mode=cfg.hf_endpoint_mode,
-                    audio_encoder_quant_bits=cfg.audio_encoder_quant_bits,
-                )
-            except TypeError:
-                try:
-                    self._model = load_model(
-                        cfg.model,
-                        on_progress=self._set_load_status,
-                        hf_endpoint_mode=cfg.hf_endpoint_mode,
-                    )
-                except TypeError:
-                    try:
-                        self._model = load_model(cfg.model, on_progress=self._set_load_status)
-                    except TypeError:
-                        self._model = load_model(cfg.model)
+            self._model = load_model(
+                cfg.model,
+                on_progress=self._set_load_status,
+                hf_endpoint_mode=cfg.hf_endpoint_mode,
+                audio_encoder_quant_bits=cfg.audio_encoder_quant_bits,
+            )
             if cfg.mlx_cache_limit_mb > 0 and (
                 supports_native_streaming(self._model) or cfg.requires_post_processor_llm
             ):
@@ -1404,11 +1391,20 @@ class PartialEngine:
                     return False
                 # 1B：必须在确认本帧被正式消费后再送入 VAD（避免退回队列的帧被 Silero LSTM 重复读取）。
                 # Silero 生效时按神经网络人声概率 + 双阈值迟滞判定；RMS 模式下等价于 block_rms >= _active_threshold。
-                is_speech = self._vad.process_block(
-                    block.samples,
-                    block_rms=block_rms,
-                    rms_threshold=self._active_threshold,
-                ).is_speech
+                # 运行中若 VAD 后端抛错，一次性永久切回 RMS 并对当前块继续判定，绝不中止工作线程。
+                try:
+                    is_speech = self._vad.process_block(
+                        block.samples,
+                        block_rms=block_rms,
+                        rms_threshold=self._active_threshold,
+                    ).is_speech
+                except Exception as exc:
+                    rms = self._fallback_vad_to_rms("process_block", exc)
+                    is_speech = rms.process_block(
+                        block.samples,
+                        block_rms=block_rms,
+                        rms_threshold=self._active_threshold,
+                    ).is_speech
                 self._pre_roll.append(block)
                 if block_rms == 0:
                     self._silent_seconds += len(block.samples) / float(cfg.sample_rate)
@@ -1847,6 +1843,20 @@ class PartialEngine:
             start = max(1, len(blocks) // 2)
         return blocks[start:]
 
+    def _fallback_vad_to_rms(self, entry: str, exc: Exception) -> RmsSpeechDetector:
+        """运行中 VAD 后端抛错时一次性永久切回 RMS，记录可定位告警并保持工作线程存活。"""
+        old_backend = self._vad.backend_name
+        logger.warning(
+            "VAD backend=%s failed in %s (%s: %s); switching permanently to rms VAD",
+            old_backend,
+            entry,
+            type(exc).__name__,
+            exc,
+        )
+        rms = RmsSpeechDetector()
+        self._vad = rms
+        return rms
+
     def _blocks_have_speech(self, blocks: list[AudioBlock]) -> bool:
         """检查音频块切片是否含有效人声（Silero 走无状态批量校验，RMS 维持逐块门限）。"""
         if not blocks:
@@ -1854,7 +1864,14 @@ class PartialEngine:
         if self._vad.backend_name == "rms":
             return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
         joined = np.concatenate([b.samples for b in blocks])
-        return self._vad.has_speech(joined, rms_threshold=self._active_threshold)
+        try:
+            result = self._vad.has_speech(joined, rms_threshold=self._active_threshold)
+        except Exception as exc:
+            self._fallback_vad_to_rms("has_speech", exc)
+            return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
+        if self._vad.backend_name == "rms":
+            return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
+        return result
 
     def _checkpoint_utterance(self, utterance: _UtteranceState) -> None:
         """Move a bounded compute window while retaining sentence ownership."""
