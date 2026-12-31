@@ -138,9 +138,9 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/JackweiStud/maco
 |------|------|-------------|
 | **macosAsr 代码** | App + Daemon | [MIT](LICENSE) |
 | **ASR 逻辑来源** | `asr/` 核心 | 衍生自 ASR-QWEN，见 [NOTICE](NOTICE) |
-| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | 本地推理 | Apache-2.0（以其仓库为准） |
+| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | 本地推理（Qwen3-ASR 加载代码内联自 [mlx-audio](https://github.com/Blaizzy/mlx-audio)，MIT） | Apache-2.0 / MIT（见 [NOTICE](NOTICE)） |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | 默认语音识别模型 | 首次运行从 Hugging Face 下载；遵守模型卡片与 Qwen 许可 |
-| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU 神经网络 VAD | MIT（~2.1 MB ONNX 已随包内置；缺失时自动回退 RMS） |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** | 纯 CPU NumPy 神经网络 VAD | MIT（~2.2 MB ONNX 已随包内置，纯 NumPy 执行无需 `onnxruntime`；不可用时自动回退 RMS） |
 | **numpy**, **sounddevice** | 音频与数值 | 各自上游许可（BSD / MIT） |
 | **PortAudio**（系统可选依赖） | 麦克风后端 | 见 [portaudio.com](http://www.portaudio.com/) |
 
@@ -178,9 +178,8 @@ cd macosAsr
 
 会创建 `.venv/` 并安装 `requirements.txt` 中的固定版本：
 
-- `mlx` / `mlx-audio` — 本地 ASR
-- `onnxruntime` — CPU Silero 神经网络 VAD（缺失时自动优雅降级为 RMS）
-- `numpy` / `sounddevice` — 音频采集
+- `mlx` / `mlx-lm` — 本地 ASR（`asr/qwen3_asr_mlx` 内置加载器）与口语顺稿 / 翻译
+- `numpy` / `sounddevice` — 音频采集与纯 CPU NumPy Silero 神经网络 VAD（不可用时自动优雅降级为 RMS）
 
 **若麦克风无数据**，安装 PortAudio：
 
@@ -337,7 +336,7 @@ cd /path/to/macosAsr
 
 **流式、神经 VAD 与断句机制（当前默认启用）**：
 
-- **Silero ONNX 神经网络 VAD（纯 CPU 推理 + 自动优雅降级）**：使用轻量 `silero_vad.onnx`（~2.2 MB，`onnxruntime` 单线程 CPU 每 32 ms 帧约 `~0.13 ms`，零 MLX GPU 竞争）+ 双阈值迟滞（`0.50` 触发 / `0.35` 释放）判断真实人声，精准滤除键盘敲击、鼠标点击、空调/风扇与突发杂音，保留轻声尾字，且启动无需等待 3 秒安静校准；支持通过 `MACOSASR_VAD_BACKEND` / `MACOSASR_VAD_SPEECH_THRESHOLD` / `MACOSASR_VAD_RELEASE_THRESHOLD` / `MACOSASR_VAD_SILERO_MODEL` 微调或强制切换 RMS，缺失运行环境时自动无缝回退原 RMS 门限。
+- **Silero ONNX 神经网络 VAD（纯 CPU NumPy 推理 + 自动优雅降级）**：使用内置轻量 `silero_vad.onnx`（~2.2 MB，纯 CPU NumPy + Apple Accelerate BLAS，每 32 ms 帧约 `~0.06 ms`，无需 `onnxruntime`，零 MLX GPU 竞争）+ 双阈值迟滞（`0.50` 触发 / `0.35` 释放）判断真实人声，精准滤除键盘敲击、鼠标点击、空调/风扇与突发杂音，保留轻声尾字，且启动无需等待 3 秒安静校准；支持通过 `MACOSASR_VAD_BACKEND` / `MACOSASR_VAD_SPEECH_THRESHOLD` / `MACOSASR_VAD_RELEASE_THRESHOLD` / `MACOSASR_VAD_SILERO_MODEL` 微调或强制切换 RMS，不可用时自动无缝回退原 RMS 门限。
 - **Qwen3-ASR 原生 8 秒块缓存 + 三层 KV + 全链路防卡顿流式引擎**：缓存已完成 8 秒音频编码块，单次因果前向冻结静态提示词与已完成 8 秒音频块 KV；每次按 `⌥Z` 开启听写时在原 MLX 工作线程按需执行一次非阻塞会话预热（即时预建提示词 KV，空闲超过 `30s` 时顺带唤醒冷 `AudioEncoder` 权重页，真实语音到达时立即让路，且会话内句间保留 Metal 缓冲池、停麦时统一清理）；停止听写满 `3600s` 后自动卸载顺稿/翻译模型（`MACOSASR_POLISHER_IDLE_UNLOAD_SECONDS`，设 `0` 禁用，下次使用时重新加载）；首帧以 `≥ 0.45s` 有效人声触发并带 10-token 提示词回声早停 + **`~34 ms` 原地零提示词 GPU 恢复**；句末采用两段式可打断推测预跑（停嘴 `0.32s` 先跑极速定稿 ASR，顺稿/翻译推迟至距断句阈值 `0.75s` 内才触发，避免句中思考停顿阻塞实时识别），定稿瞬间仍维持 `final_ms ≈ 0.1 ms` 零等待命中。
 - **语义标点双速断句**：完整陈述句 / 问句及闭合中文「……的。」句式在默认 `1.5s` 档下约 **`0.65s`** 即干脆定稿；遇到逗号、连接词或未闭合定语/思考停顿自动保持完整 `Sentence end wait`，防止抢话切句。
 - **写入保护与找回**　切换输入框、出现选区或无法确认写入时，App 会暂停本句，避免误删或重复输入。遇到“Write unverified”时，先检查输入框里已有的文字。需要补全时，从悬浮窗的 **Copy** 或菜单里的 **Copy Unconfirmed Sentence** 复制整句，再替换残留草稿。仅保留最近一条未确认定稿，60 秒后从内存清除。复制需要你主动点击，密码框不写入也不缓存。

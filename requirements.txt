@@ -1,7 +1,7 @@
 # Pinned for reproducible installs (Python 3.11–3.14 tested on Apple Silicon).
+# Qwen3-ASR runs directly on mlx + mlx-lm (no mlx-audio/scipy/miniaudio),
+# and Silero VAD runs on pure CPU NumPy (no onnxruntime).
 mlx==0.31.2
-mlx-audio==0.4.3
+mlx-lm==0.31.3
 numpy==2.4.6
-# CPU-only neural VAD runtime (Silero VAD ONNX); gracefully falls back to RMS if absent.
-onnxruntime==1.32.0
 sounddevice==0.5.5

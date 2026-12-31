@@ -61,8 +61,8 @@ class AsrConfig:
     speculative_polish_lead_seconds: float = 0.75  # 距预期断句剩余 ≤ 该时长时才跑 Stage 2（顺稿/翻译），避免句中思考停顿被长 LLM 阻塞
 
     # --- VAD ---
-    # 1B：默认启用 Silero ONNX 神经网络 VAD（纯 CPU 推理，零 MLX GPU 竞争）；
-    # 若 onnxruntime / 模型不可用或显式设置了 vad_rms_threshold > 0 / vad_backend="rms"，
+    # 1B / P0-2：默认启用 Silero ONNX 神经网络 VAD（纯 CPU NumPy 推理，零 MLX GPU 竞争，无需 onnxruntime）；
+    # 若模型不可用或显式设置了 vad_rms_threshold > 0 / vad_backend="rms"，
     # 自动优雅降级为原 RMS 能量门限，不影响既有功能与测试。
     vad_backend: str = "silero"  # "silero"（默认，自动回退 rms）| "rms"
     vad_silero_repo: str = "onnx-community/silero-vad"  # HuggingFace Silero ONNX 仓库（MIT）
@@ -92,7 +92,7 @@ class AsrConfig:
     noise_max_threshold: float = 0.05  # 阈值上限；防止嘈杂校准环境屏蔽正常语音
 
     # --- 推理与过滤 ---
-    stream_chunk_duration: float = 1200.0  # mlx_audio 流式分块时长（秒）；很大则整段一次
+    stream_chunk_duration: float = 1200.0  # Qwen3-ASR 流式分块时长（秒）；很大则整段一次
     stream_min_chunk_duration: float = 1.0  # 最小分块时长
     warmup_enabled: bool = True  # 启动时用静音跑一次推理预热
     warmup_audio_seconds: float = 1.0  # 预热音频时长

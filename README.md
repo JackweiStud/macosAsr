@@ -140,9 +140,9 @@ Distribution: **MIT open source on GitHub** ([LICENSE](LICENSE)).
 |-----------|------|-----------------|
 | **macosAsr code** | App + daemon | [MIT](LICENSE) |
 | **ASR logic** | `asr/` core | Derived from ASR-QWEN; see [NOTICE](NOTICE) |
-| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-audio](https://github.com/ml-explore/mlx-audio)** | Local inference | Apache-2.0 (see upstream repos) |
+| **[mlx](https://github.com/ml-explore/mlx)** / **[mlx-lm](https://github.com/ml-explore/mlx-lm)** | Local inference (Qwen3-ASR loader derived from [mlx-audio](https://github.com/Blaizzy/mlx-audio), MIT) | Apache-2.0 / MIT (see [NOTICE](NOTICE)) |
 | **[Qwen3-ASR](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)** | Default ASR model | Downloaded from Hugging Face on first run; follow model card / Qwen terms |
-| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** / **[onnxruntime](https://onnxruntime.ai/)** | CPU neural VAD | MIT (~2.1 MB ONNX bundled in app; falls back to RMS if absent) |
+| **[Silero VAD](https://huggingface.co/onnx-community/silero-vad)** | Pure-NumPy CPU neural VAD | MIT (~2.2 MB ONNX bundled in app; pure NumPy, no `onnxruntime` needed; falls back to RMS if unavailable) |
 | **numpy**, **sounddevice** | Audio / numerics | Upstream licenses (BSD / MIT) |
 | **PortAudio** (optional system dep) | Mic backend | [portaudio.com](http://www.portaudio.com/) |
 
@@ -180,9 +180,8 @@ cd macosAsr
 
 Creates `.venv/` and installs pinned packages from `requirements.txt`:
 
-- `mlx` / `mlx-audio` — local ASR
-- `onnxruntime` — CPU Silero neural VAD (automatically falls back to RMS if unavailable)
-- `numpy` / `sounddevice` — audio capture
+- `mlx` / `mlx-lm` — local ASR (via bundled `asr/qwen3_asr_mlx`) and oral polish / translation
+- `numpy` / `sounddevice` — audio capture and pure-NumPy CPU Silero neural VAD (automatically falls back to RMS if unavailable)
 
 If the mic produces no data, install PortAudio:
 
@@ -340,7 +339,7 @@ Open **🎤 ASR → Settings…** to configure and persist options in `~/Library
 
 **Streaming, neural VAD & endpointing (enabled by default)**:
 
-- **Silero ONNX neural VAD (CPU-only + automatic RMS fallback)**: runs `silero_vad.onnx` (~2.2 MB via single-thread `onnxruntime` CPU, `~0.13 ms` per 32 ms frame, zero MLX GPU contention) with dual-threshold hysteresis (`0.50` enter / `0.35` release) to ignore keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings without blocking startup for 3s quiet calibration; configurable via `MACOSASR_VAD_BACKEND`, `MACOSASR_VAD_SPEECH_THRESHOLD`, `MACOSASR_VAD_RELEASE_THRESHOLD`, and `MACOSASR_VAD_SILERO_MODEL`, and automatically falls back to RMS when unavailable.
+- **Silero ONNX neural VAD (pure-NumPy CPU + automatic RMS fallback)**: runs bundled `silero_vad.onnx` (~2.2 MB on pure CPU NumPy + Apple Accelerate BLAS, `~0.06 ms` per 32 ms frame, no `onnxruntime` required, zero MLX GPU contention) with dual-threshold hysteresis (`0.50` enter / `0.35` release) to ignore keyboard clicks, mouse taps, fans, and ambient noise while preserving soft speech endings without blocking startup for 3s quiet calibration; configurable via `MACOSASR_VAD_BACKEND`, `MACOSASR_VAD_SPEECH_THRESHOLD`, `MACOSASR_VAD_RELEASE_THRESHOLD`, and `MACOSASR_VAD_SILERO_MODEL`, and automatically falls back to RMS when unavailable.
 - **Native Qwen3-ASR 8s block-cached + 3-layer KV + speech-first anti-stutter streaming**: caches completed 8s `AudioEncoder` blocks, freezes static prompt + completed 8s audio block KV in a single causal pass, runs a non-blocking one-shot session warmup at `⌥Z` start (building prompt KV immediately and warming cold `AudioEncoder` pages after `30s+` idle, yielding whenever real speech arrives, and keeping the MLX Metal buffer pool warm between sentences), releases the post-processing model after `3600s` without dictation (`MACOSASR_POLISHER_IDLE_UNLOAD_SECONDS`, `0` disables; it reloads on next use), gates the first partial on `≥ 0.45s` voiced speech with 10-token prompt-echo early-abort + in-place `~34 ms` zero-prompt GPU recovery, and uses two-stage speech-interruptible speculative prefetch during trailing silence (Stage 1 fast ASR at `0.32s`, Stage 2 `OralPolisher`/translation deferred until within `0.75s` of sentence end so mid-sentence thinking pauses never block live recognition) for `~0.1 ms` finalization tail latency.
 - **Semantic dual-speed endpointing**: closes complete declarative/question sentences (including closed Mandarin `……的。` predicates) quickly (`0.65s` on the default `1.5s` end-wait) while holding the full configured `Sentence end wait` on mid-thought pauses, conjunctions, or unfinished modifiers.
 - **Write protection and recovery.** Dictation pauses the current sentence if focus moves, a selection appears or a write cannot be confirmed. If you see “Write unverified”, check the field first. Use **Copy** in the floating preview or **Copy Unconfirmed Sentence** in the menu to replace any leftover draft with the complete sentence. Only the latest unconfirmed final is held in memory for up to 60 seconds. The clipboard changes only when you choose Copy. Secure fields block both input and recovery.

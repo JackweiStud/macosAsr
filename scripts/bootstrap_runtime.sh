@@ -28,7 +28,7 @@ REQ_HASH="$(shasum -a 256 "$REQ_FILE" | awk '{print $1}')"
 
 if [[ -x "${VENV_DIR}/bin/python" && -f "$STAMP_FILE" ]]; then
   if [[ "$(cat "$STAMP_FILE" 2>/dev/null || true)" == "$REQ_HASH" ]]; then
-    if "${VENV_DIR}/bin/python" -c "import mlx, mlx_audio, numpy, sounddevice, onnxruntime" >/dev/null 2>&1; then
+    if "${VENV_DIR}/bin/python" -c "import mlx, mlx_lm, numpy, sounddevice" >/dev/null 2>&1; then
       exit 0
     fi
   fi
@@ -126,6 +126,6 @@ else
   fi
 fi
 
-"${VENV_DIR}/bin/python" -c "import mlx, mlx_audio, numpy, sounddevice, onnxruntime"
+"${VENV_DIR}/bin/python" -c "import mlx, mlx_lm, numpy, sounddevice"
 printf '%s\n' "$REQ_HASH" > "$STAMP_FILE"
 echo "=== [bootstrap] runtime ready ==="

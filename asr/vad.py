@@ -1,16 +1,16 @@
 """Neural (Silero ONNX) and RMS voice activity detection with graceful fallback.
 
-设计目标与架构边界（1B 局部优化）：
-1. 在 Apple Silicon 上使用 ``onnxruntime`` 的 ``CPUExecutionProvider`` 运行轻量
-   Silero VAD v5/v6 ONNX（约 2.2 MB、每 32 ms 帧 ~0.13 ms），彻底避开 MLX Metal GPU
-   推理队列，绝不与 Qwen3-ASR / Qwen3-1.7B 争抢显存或算力。
+设计目标与架构边界（1B / P0-2 局部优化）：
+1. 在 Apple Silicon 上使用纯 CPU NumPy（``asr.silero_numpy.SileroNumpySession``）直接解析
+   并执行轻量 Silero VAD v5/v6 ONNX（约 2.2 MB、每 32 ms 帧 ~0.06 ms），彻底避开 MLX Metal GPU
+   推理队列，绝不与 Qwen3-ASR / Qwen3-1.7B 争抢显存或算力，且无需安装 81 MB 的 ``onnxruntime``。
 2. 对外仅暴露极窄的 ``SpeechActivityDetector`` 接口（``process_block`` / ``has_speech`` /
    ``reset``），直接服务于 ``PartialEngine`` 的语音起止判定，不改动流式解码器、语义双速
    断句、口语顺稿、翻译、文本注入与 IPC 协议。
 3. 桥接 20 ms（320 采样点 @ 16 kHz）音频块与 Silero 512 采样点（32 ms）推理窗口，并
    使用双阈值迟滞（Schmitt trigger：高阈值进入语音、低阈值退出语音），防止轻声字尾
    或弱辅音处发生抖动误切。
-4. 若未安装 ``onnxruntime``、模型不可用、采样率不受支持或显式配置了 ``vad_backend="rms"`` /
+4. 若模型不可用、自定义非 Silero 图不受支持、采样率不受支持或显式配置了 ``vad_backend="rms"`` /
    ``vad_rms_threshold > 0``，自动无缝回退到原有的 ``RmsSpeechDetector``，保证零启动崩溃、
    零测试回归。
 """
@@ -154,20 +154,31 @@ def resolve_silero_onnx_path(
     return path
 
 
-def _create_onnx_session(model_path: Path) -> Any:
-    """创建单线程 CPU ONNX Runtime 会话，避免与 MLX Metal GPU 产生资源竞争。"""
-    import onnxruntime as ort
+def _create_silero_session(model_path: Path) -> Any:
+    """创建纯 CPU Silero VAD 推理会话（优先零依赖纯 NumPy，绝不占用 MLX Metal GPU）。"""
+    from asr.silero_numpy import SileroNumpySession
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
-    # 抑制 ORT 信息级日志，避免污染 log/daemon.log。
-    opts.log_severity_level = 3
-    return ort.InferenceSession(
-        str(model_path),
-        sess_options=opts,
-        providers=["CPUExecutionProvider"],
-    )
+    try:
+        return SileroNumpySession(model_path)
+    except ValueError as numpy_exc:
+        # 仅当用户提供了自定义非 Silero v5/v6 结构 .onnx 且环境恰好安装了 onnxruntime 时回退 ORT。
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            raise numpy_exc from None
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.log_severity_level = 3
+        return ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+
+
+# 保留旧内部函数名兼容既有调用与单测引用。
+_create_onnx_session = _create_silero_session
 
 
 class SileroVadDetector:
@@ -354,7 +365,7 @@ def create_speech_detector(
     回退规则（确保零破坏）：
     1. ``config.vad_rms_threshold > 0``：用户或测试显式锁死了固定 RMS 阈值 → 尊重并走 RMS。
     2. ``config.vad_backend == "rms"``：显式关闭神经网络 VAD → 走 RMS。
-    3. ``onnxruntime`` 缺失、模型下载失败或采样率非 8k/16k → 记录告警并自动回退 RMS。
+    3. 模型文件缺失、解析失败或采样率非 8k/16k → 记录告警并自动回退 RMS。
     """
     backend = (config.vad_backend or "silero").strip().lower()
     if config.vad_rms_threshold > 0:
@@ -376,7 +387,7 @@ def create_speech_detector(
             download_fn=download_fn,
             hf_endpoint_mode=config.hf_endpoint_mode,
         )
-        factory = session_factory or _create_onnx_session
+        factory = session_factory or _create_silero_session
         session = factory(model_path)
         detector = SileroVadDetector(
             session,

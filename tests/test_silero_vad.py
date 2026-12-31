@@ -311,28 +311,13 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
         payload = session.status_payload()
         self.assertEqual(payload["vad_backend"], "silero")
 
-    def test_real_silero_onnx_rejects_clicks_and_white_noise_when_available(self) -> None:
-        try:
-            import onnxruntime  # noqa: F401
-        except ImportError:
-            self.skipTest("onnxruntime not installed")
+    def test_real_silero_onnx_rejects_clicks_and_white_noise_without_onnxruntime(self) -> None:
+        from asr.silero_numpy import SileroNumpySession
 
         cfg = AsrConfig(vad_backend="silero", sample_rate=16_000)
-        # Only use locally cached model so CI stays offline-safe.
-        try:
-            from huggingface_hub import hf_hub_download
-
-            model_path = hf_hub_download(
-                repo_id=cfg.vad_silero_repo,
-                filename=cfg.vad_silero_filename,
-                local_files_only=True,
-            )
-        except Exception:
-            self.skipTest("silero_vad.onnx not present in local HF cache")
-
-        cfg.vad_silero_model_path = model_path
         detector = create_speech_detector(cfg)
         self.assertEqual(detector.backend_name, "silero")
+        self.assertIsInstance(detector._session, SileroNumpySession)
 
         # 1. Pure silence -> False.
         for _ in range(10):
@@ -355,6 +340,26 @@ class PartialEngineNeuralVadIntegrationTests(unittest.TestCase):
             noise = rng.normal(0.0, 0.08, size=320).astype(np.float32)
             dec = detector.process_block(noise, block_rms=0.08, rms_threshold=0.01)
             self.assertFalse(dec.is_speech)
+
+        # 4. 8 kHz branch also runs cleanly via pure NumPy without onnxruntime.
+        det_8k = create_speech_detector(AsrConfig(vad_backend="silero", sample_rate=8_000))
+        self.assertEqual(det_8k.backend_name, "silero")
+        self.assertIsInstance(det_8k._session, SileroNumpySession)
+        dec_8k = det_8k.process_block(np.zeros(256, dtype=np.float32), block_rms=0.0, rms_threshold=0.01)
+        self.assertFalse(dec_8k.is_speech)
+        self.assertIsNotNone(dec_8k.probability)
+
+    def test_silero_numpy_rejects_corrupt_onnx_and_falls_back_to_rms(self) -> None:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(suffix=".onnx") as tmp:
+            tmp.write(b"not-a-valid-onnx-model")
+            tmp.flush()
+            det = create_speech_detector(
+                AsrConfig(vad_backend="silero", vad_silero_model_path=tmp.name),
+            )
+        self.assertIsInstance(det, RmsSpeechDetector)
+        self.assertEqual(det.backend_name, "rms")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
     sd = None
 
 try:
-    from mlx_audio.stt import load as load_asr_model
+    from asr.qwen3_asr_mlx import load_model as load_asr_model
 except (ImportError, RuntimeError) as exc:  # pragma: no cover
     load_asr_model = None
     _IMPORT_ERROR = exc
@@ -54,9 +54,17 @@ class AudioBlock:
 def require_runtime_dependencies() -> None:
     if _IMPORT_ERROR is not None:
         raise RuntimeError(
-            "mlx_audio is not installed or failed to import: "
+            "Qwen3-ASR runtime loader failed to import: "
             f"{_IMPORT_ERROR}. Install with: pip install -r requirements.txt"
         )
+    try:
+        import mlx.core  # noqa: F401
+        import mlx_lm  # noqa: F401
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError(
+            "MLX runtime (mlx / mlx-lm) is not installed or failed to import: "
+            f"{exc}. Install with: pip install -r requirements.txt"
+        ) from exc
     if sd is None:
         raise RuntimeError(
             "sounddevice is not installed. Install with: pip install -r requirements.txt"
@@ -71,7 +79,7 @@ def load_model(
 ):
     if load_asr_model is None:
         raise RuntimeError(
-            "mlx_audio is not installed or failed to import.\n"
+            "Qwen3-ASR runtime loader is unavailable.\n"
             "Install with: pip install -r requirements.txt"
         )
     print(f"Loading model: {model_name}")
@@ -83,7 +91,7 @@ def load_model(
             hf_endpoint_mode=hf_endpoint_mode,
         )
     except Exception:
-        # Preserve original mlx_audio loading fallback if pre-resolution fails.
+        # Preserve fallback to loader's own Hugging Face resolution if pre-resolution fails.
         resolved = model_name
     if on_progress is not None:
         on_progress("loading", None, 0, 0)
