@@ -3,16 +3,39 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import glob
 import json
+import logging
 from pathlib import Path
+import time
 from typing import Any, Callable, Dict, List, Optional, Union
 import wave
 
 import numpy as np
 
 from .config import ModelConfig
+
+logger = logging.getLogger(__name__)
+
+SUPPORTED_AUDIO_ENCODER_QUANT_BITS = (0, 4, 6, 8)
+
+
+def normalize_audio_encoder_quant_bits(value: Any) -> Optional[int]:
+    """Parse ``audio_encoder_quant_bits`` into one of ``{0, 4, 6, 8}``, or ``None`` if invalid."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value in SUPPORTED_AUDIO_ENCODER_QUANT_BITS else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return None
+        return parsed if parsed in SUPPORTED_AUDIO_ENCODER_QUANT_BITS else None
+    return None
 
 _DEFAULT_ALLOW_PATTERNS: List[str] = [
     "*.json",
@@ -187,6 +210,54 @@ def sanitize_weights(weights: Dict[str, Any]) -> Dict[str, Any]:
     return sanitized
 
 
+def _quantize_audio_encoder(
+    model: Any,
+    *,
+    bits: int,
+    group_size: int = 64,
+) -> int:
+    """Quantize BF16 Linear layers inside ``model.audio_tower`` in-place (leaving Conv2d/LayerNorm intact)."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    audio_tower = getattr(model, "audio_tower", None)
+    if audio_tower is None:
+        return 0
+
+    t0 = time.perf_counter()
+    quantized_layers = 0
+
+    def _predicate(_path: str, module: Any) -> bool:
+        nonlocal quantized_layers
+        if isinstance(module, nn.QuantizedLinear):
+            return False
+        if not isinstance(module, nn.Linear) or not hasattr(module, "to_quantized"):
+            return False
+        if hasattr(module, "weight") and module.weight.shape[-1] % group_size != 0:
+            return False
+        quantized_layers += 1
+        return True
+
+    nn.quantize(
+        audio_tower,
+        group_size=group_size,
+        bits=bits,
+        class_predicate=_predicate,
+    )
+    if quantized_layers > 0:
+        mx.eval(audio_tower.parameters())
+        mx.clear_cache()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        logger.info(
+            "audio_encoder quantized bits=%d group_size=%d layers=%d elapsed_ms=%.1f",
+            bits,
+            group_size,
+            quantized_layers,
+            elapsed_ms,
+        )
+    return quantized_layers
+
+
 def load_model(
     model_path: Union[str, Path],
     *,
@@ -194,8 +265,16 @@ def load_model(
     strict: bool = False,
     revision: Optional[str] = None,
     force_download: bool = False,
+    audio_encoder_quant_bits: int = 8,
 ):
     """Load a Qwen3-ASR model checkpoint from a local directory or Hugging Face repo."""
+    normalized_bits = normalize_audio_encoder_quant_bits(audio_encoder_quant_bits)
+    if normalized_bits is None:
+        raise ValueError(
+            f"Unsupported audio_encoder_quant_bits={audio_encoder_quant_bits!r}; "
+            f"expected one of {SUPPORTED_AUDIO_ENCODER_QUANT_BITS}"
+        )
+
     resolved_path = _resolve_model_dir(
         model_path,
         revision=revision,
@@ -228,8 +307,15 @@ def load_model(
     _apply_quantization(model, config, weights, model.model_quant_predicate)
 
     model.load_weights(list(weights.items()), strict=strict)
+    del weights
+
+    if normalized_bits > 0:
+        _quantize_audio_encoder(model, bits=normalized_bits, group_size=64)
+
     if not lazy:
         mx.eval(model.parameters())
+        if normalized_bits > 0:
+            mx.clear_cache()
     model.eval()
 
     return Qwen3ASRModel.post_load_hook(model, resolved_path)

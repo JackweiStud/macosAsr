@@ -107,6 +107,82 @@ class Qwen3AsrMlxLoaderUnitTests(unittest.TestCase):
         cleaned2 = sanitize_weights(already)
         self.assertEqual(tuple(cleaned2["audio_tower.conv2d1.weight"].shape), (4, 3, 3, 1))
 
+    def test_audio_encoder_quant_bits_config_and_env_override(self) -> None:
+        from asr.config import AsrConfig
+        from asr.qwen3_asr_mlx.loader import normalize_audio_encoder_quant_bits
+        from asr_daemon.__main__ import apply_env_overrides
+
+        cfg = AsrConfig()
+        self.assertEqual(cfg.audio_encoder_quant_bits, 8)
+        self.assertIn("audio_encoder_quant_bits=8", cfg.log_summary())
+
+        self.assertEqual(normalize_audio_encoder_quant_bits(0), 0)
+        self.assertEqual(normalize_audio_encoder_quant_bits("8"), 8)
+        self.assertEqual(normalize_audio_encoder_quant_bits("6"), 6)
+        self.assertEqual(normalize_audio_encoder_quant_bits("4"), 4)
+        self.assertIsNone(normalize_audio_encoder_quant_bits("7"))
+        self.assertIsNone(normalize_audio_encoder_quant_bits("bf16"))
+        self.assertIsNone(normalize_audio_encoder_quant_bits(True))
+
+        apply_env_overrides(cfg, {"MACOSASR_AUDIO_ENCODER_QUANT_BITS": "0"})
+        self.assertEqual(cfg.audio_encoder_quant_bits, 0)
+
+        apply_env_overrides(cfg, {"MACOSASR_AUDIO_ENCODER_QUANT_BITS": "invalid"})
+        self.assertEqual(cfg.audio_encoder_quant_bits, 0)
+
+        apply_env_overrides(cfg, {"MACOSASR_AUDIO_ENCODER_QUANT_BITS": "6"})
+        self.assertEqual(cfg.audio_encoder_quant_bits, 6)
+
+    def test_load_model_rejects_invalid_audio_encoder_quant_bits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps({"model_type": "qwen3_asr"}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_model(tmpdir, audio_encoder_quant_bits=5)
+
+    def test_quantize_audio_encoder_converts_linear_and_is_idempotent(self) -> None:
+        try:
+            import mlx.core as mx
+            import mlx.nn as nn
+
+            _ = mx.zeros((1,))
+            mx.eval(_)
+        except Exception as exc:
+            self.skipTest(f"Metal GPU unavailable in test environment: {exc}")
+
+        from asr.qwen3_asr_mlx.loader import _quantize_audio_encoder
+
+        class _ToyAudioTower(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv2d1 = nn.Conv2d(1, 8, kernel_size=3, stride=2, padding=1)
+                self.ln = nn.LayerNorm(128)
+                self.fc1 = nn.Linear(128, 256)
+                self.fc2 = nn.Linear(256, 128)
+
+        class _ToyModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.audio_tower = _ToyAudioTower()
+                self.decoder_proj = nn.Linear(128, 128)
+
+        m = _ToyModel()
+        count1 = _quantize_audio_encoder(m, bits=8, group_size=64)
+        self.assertEqual(count1, 2)
+        self.assertIsInstance(m.audio_tower.fc1, nn.QuantizedLinear)
+        self.assertIsInstance(m.audio_tower.fc2, nn.QuantizedLinear)
+        self.assertIsInstance(m.audio_tower.conv2d1, nn.Conv2d)
+        self.assertIsInstance(m.audio_tower.ln, nn.LayerNorm)
+        # Decoder linear outside audio_tower must remain untouched.
+        self.assertIsInstance(m.decoder_proj, nn.Linear)
+        self.assertNotIsInstance(m.decoder_proj, nn.QuantizedLinear)
+
+        # Calling a second time must be a safe no-op (never double-quantize).
+        count2 = _quantize_audio_encoder(m, bits=8, group_size=64)
+        self.assertEqual(count2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -691,12 +691,20 @@ class PartialEngine:
                     cfg.model,
                     on_progress=self._set_load_status,
                     hf_endpoint_mode=cfg.hf_endpoint_mode,
+                    audio_encoder_quant_bits=cfg.audio_encoder_quant_bits,
                 )
             except TypeError:
                 try:
-                    self._model = load_model(cfg.model, on_progress=self._set_load_status)
+                    self._model = load_model(
+                        cfg.model,
+                        on_progress=self._set_load_status,
+                        hf_endpoint_mode=cfg.hf_endpoint_mode,
+                    )
                 except TypeError:
-                    self._model = load_model(cfg.model)
+                    try:
+                        self._model = load_model(cfg.model, on_progress=self._set_load_status)
+                    except TypeError:
+                        self._model = load_model(cfg.model)
             if cfg.mlx_cache_limit_mb > 0 and (
                 supports_native_streaming(self._model) or cfg.requires_post_processor_llm
             ):

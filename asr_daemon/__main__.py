@@ -11,6 +11,7 @@ from pathlib import Path
 from asr.asr_core import format_hotwords_prompt
 from asr.config import AsrConfig, normalize_hf_endpoint_mode
 from asr.oral_polisher import normalize_output_language
+from asr.qwen3_asr_mlx.loader import normalize_audio_encoder_quant_bits
 from asr.run_utils import DEFAULT_DAEMON_LOG, PROJECT_ROOT, flush_tee, setup_tee
 from asr_daemon.server import DaemonServer
 
@@ -139,6 +140,18 @@ def apply_env_overrides(config: AsrConfig, environ: dict[str, str]) -> None:
                 "Ignoring invalid MACOSASR_MLX_CACHE_LIMIT_MB=%r; keeping default=%d",
                 mlx_cache_limit_env,
                 config.mlx_cache_limit_mb,
+            )
+
+    audio_quant_env = environ.get("MACOSASR_AUDIO_ENCODER_QUANT_BITS")
+    if audio_quant_env is not None and audio_quant_env.strip():
+        parsed_bits = normalize_audio_encoder_quant_bits(audio_quant_env)
+        if parsed_bits is not None:
+            config.audio_encoder_quant_bits = parsed_bits
+        else:
+            logging.warning(
+                "Ignoring invalid MACOSASR_AUDIO_ENCODER_QUANT_BITS=%r; keeping default=%d",
+                audio_quant_env,
+                config.audio_encoder_quant_bits,
             )
 
     output_lang_env = environ.get("MACOSASR_OUTPUT_LANGUAGE")

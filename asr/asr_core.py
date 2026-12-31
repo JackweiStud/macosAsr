@@ -76,6 +76,7 @@ def load_model(
     *,
     on_progress: ProgressCallback | None = None,
     hf_endpoint_mode: str | None = None,
+    audio_encoder_quant_bits: int = 8,
 ):
     if load_asr_model is None:
         raise RuntimeError(
@@ -95,7 +96,10 @@ def load_model(
         resolved = model_name
     if on_progress is not None:
         on_progress("loading", None, 0, 0)
-    return load_asr_model(resolved)
+    try:
+        return load_asr_model(resolved, audio_encoder_quant_bits=audio_encoder_quant_bits)
+    except TypeError:
+        return load_asr_model(resolved)
 
 
 CONTEXT_PREFIX_MARKER = "前文："
