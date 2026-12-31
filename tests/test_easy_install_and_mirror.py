@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -92,6 +95,120 @@ class EasyInstallAndMirrorTests(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, f"expected failure for {env_override}")
             self.assertIn("macosAsr", proc.stderr)
+
+    def test_bootstrap_runtime_downloads_uv_cleanly_on_first_run_primary_and_mirror(self) -> None:
+        script_src = (ROOT / "scripts" / "bootstrap_runtime.sh").read_text(encoding="utf-8")
+        self.assertIn('UV_BIN="$(download_uv)"', script_src)
+
+        for mode in ("primary", "mirror"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                support_dir = tmp / "support"
+                shim_bin = tmp / "shim_bin"
+                shim_bin.mkdir()
+
+                # Build a valid tar.gz containing a runnable fake uv binary.
+                fake_uv_stage = tmp / "uv-aarch64-apple-darwin"
+                fake_uv_stage.mkdir()
+                fake_uv = fake_uv_stage / "uv"
+                fake_uv.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "cmd=\"${1:-}\"\n"
+                    "shift || true\n"
+                    "if [[ \"$cmd\" == \"venv\" ]]; then\n"
+                    "  venv_dir=\"${@: -1}\"\n"
+                    "  mkdir -p \"$venv_dir/bin\"\n"
+                    "  cat > \"$venv_dir/bin/python\" <<'PY'\n"
+                    "#!/usr/bin/env bash\n"
+                    "exit 0\n"
+                    "PY\n"
+                    "  chmod +x \"$venv_dir/bin/python\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "if [[ \"$cmd\" == \"pip\" ]]; then\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 1\n",
+                    encoding="utf-8",
+                )
+                fake_uv.chmod(fake_uv.stat().st_mode | stat.S_IEXEC)
+
+                archive_path = tmp / "uv.tar.gz"
+                with tarfile.open(archive_path, "w:gz") as tf:
+                    tf.add(fake_uv, arcname="uv-aarch64-apple-darwin/uv")
+
+                # Fake curl shim serving local archive (failing primary GitHub URL in mirror mode).
+                fake_curl = shim_bin / "curl"
+                fake_curl.write_text(
+                    "#!/usr/bin/env bash\n"
+                    "set -euo pipefail\n"
+                    "out=\"\"\n"
+                    "url=\"\"\n"
+                    "while [[ $# -gt 0 ]]; do\n"
+                    "  case \"$1\" in\n"
+                    "    -o) out=\"$2\"; shift 2 ;;\n"
+                    "    http://*|https://*) url=\"$1\"; shift ;;\n"
+                    "    *) shift ;;\n"
+                    "  esac\n"
+                    "done\n"
+                    "if [[ \"$url\" == *\"pypi.org\"* ]]; then\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    f"if [[ \"{mode}\" == \"mirror\" && \"$url\" == https://github.com/* ]]; then\n"
+                    "  exit 22\n"
+                    "fi\n"
+                    "if [[ -n \"$out\" ]]; then\n"
+                    f"  cp \"{archive_path}\" \"$out\"\n"
+                    "  exit 0\n"
+                    "fi\n"
+                    "exit 1\n",
+                    encoding="utf-8",
+                )
+                fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IEXEC)
+
+                # Copy bootstrap_runtime.sh and force find_uv to miss so bare-Mac download_uv runs.
+                test_script = tmp / "bootstrap_runtime.sh"
+                patched_script = script_src.replace(
+                    "find_uv() {\n",
+                    "find_uv() {\n  return 1\n",
+                    1,
+                )
+                self.assertNotEqual(patched_script, script_src)
+                test_script.write_text(patched_script, encoding="utf-8")
+                test_script.chmod(test_script.stat().st_mode | stat.S_IEXEC)
+
+                req_file = tmp / "requirements.txt"
+                req_file.write_text("mlx==0.31.2\n", encoding="utf-8")
+
+                env = {
+                    "PATH": f"{shim_bin}:/usr/bin:/bin:/usr/sbin:/sbin",
+                    "HOME": str(tmp / "home"),
+                    "MACOSASR_APP_SUPPORT_DIR": str(support_dir),
+                    "MACOSASR_REQUIREMENTS_FILE": str(req_file),
+                }
+                proc = subprocess.run(
+                    ["bash", str(test_script)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"mode={mode} failed rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}",
+                )
+                expected_uv = support_dir / "bin" / "uv"
+                self.assertTrue(expected_uv.is_file())
+                self.assertTrue(os.access(expected_uv, os.X_OK))
+                self.assertTrue((support_dir / "venv" / ".runtime-stamp").is_file())
+
+                log_text = (support_dir / "log" / "bootstrap.log").read_text(encoding="utf-8")
+                self.assertIn("[bootstrap] Downloading uv package manager...", log_text)
+                self.assertIn(f"[bootstrap] Using uv: {expected_uv}\n", log_text)
+                if mode == "mirror":
+                    self.assertIn("[bootstrap] Downloaded uv via mirror.", log_text)
 
 
 if __name__ == "__main__":

@@ -64,17 +64,17 @@ download_uv() {
   local mirror_url="https://ghfast.top/${gh_url}"
   local archive="${tmp_dir}/uv.tar.gz"
 
-  echo "[bootstrap] Downloading uv package manager..."
+  echo "[bootstrap] Downloading uv package manager..." >&2
   if curl -fsSL --connect-timeout 5 --max-time 60 "$gh_url" -o "$archive"; then
     :
   elif curl -fsSL --connect-timeout 8 --max-time 90 "$mirror_url" -o "$archive"; then
-    echo "[bootstrap] Downloaded uv via mirror."
+    echo "[bootstrap] Downloaded uv via mirror." >&2
   else
     echo "[bootstrap] ERROR: Failed to download uv from GitHub and mirror." >&2
     return 1
   fi
 
-  tar -xzf "$archive" -C "$tmp_dir"
+  tar -xzf "$archive" -C "$tmp_dir" >&2
   local found_uv
   found_uv="$(find "$tmp_dir" -type f -name uv | head -n 1)"
   if [[ -z "$found_uv" ]]; then
