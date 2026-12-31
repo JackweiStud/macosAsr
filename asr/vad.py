@@ -219,11 +219,16 @@ class SileroVadDetector:
         self._pending = np.empty(0, dtype=np.float32)
         self._in_speech = False
         self._last_probability = 0.0
+        self._evaluated_frames = 0
         self._fallback_rms: RmsSpeechDetector | None = None
 
     @property
     def backend_name(self) -> str:
         return "rms" if self._fallback_rms is not None else "silero"
+
+    @property
+    def evaluated_frames(self) -> int:
+        return self._evaluated_frames
 
     @property
     def speech_threshold(self) -> float:
@@ -240,6 +245,7 @@ class SileroVadDetector:
         self._pending = np.empty(0, dtype=np.float32)
         self._in_speech = False
         self._last_probability = 0.0
+        self._evaluated_frames = 0
 
     def verify_ready(self) -> None:
         """就绪前跑一帧零输入探针，校验概率输出与隐状态合法，并在返回前恢复干净初始状态。"""
@@ -349,6 +355,7 @@ class SileroVadDetector:
                 chunk = buf[offset : offset + win]
                 offset += win
                 prob, self._state, self._context = self._run_frame(chunk, self._state, self._context)
+                self._evaluated_frames += 1
                 ran_any = True
                 if prob > max_prob:
                     max_prob = prob

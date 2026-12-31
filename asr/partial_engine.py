@@ -232,6 +232,13 @@ class PartialEngine:
         self._pause_samples: int | None = None
         self._active_threshold = 0.0
         self._measured_noise_floor = 0.0
+        # 区分「启动校准阶段已完成(_calibrated)」与「已有真实环境噪声样本(_noise_floor_measured)」。
+        # Silero 启动时跳过 3 秒静音采样以零阻塞就绪；运行期间持续收集 Silero 确认的非人声块 RMS，
+        # 万一运行中降级至 RMS，可立即估出真实噪声底门限，若样本仍不足则在空闲时补采校准。
+        self._ambient_noise_samples: Deque[float] = deque(maxlen=150)
+        self._pending_ambient_rms: list[float] = []
+        self._noise_floor_measured = False
+        self._pending_rms_calibration = False
         # 1B：构造期默认挂接无状态 RMS 检测器（保持既有单元测试在不跑 _worker_loop 时 100% 兼容）；
         # 真实守护进程启动时在 _worker_loop 内初始化 Silero ONNX 神经网络 VAD（不可用自动降级 RMS）。
         self._vad: SpeechActivityDetector = RmsSpeechDetector()
@@ -658,6 +665,7 @@ class PartialEngine:
             self._pending_audio_blocks.clear()
             # 1B：清空音频态时同步复位 VAD（清零 Silero LSTM 隐状态与未满帧缓冲），防止跨会话串扰。
             self._vad.reset()
+            self._pending_ambient_rms.clear()
         if old_utterance is not None and old_utterance.streaming_session is not None:
             self._reset_streaming_session(old_utterance.streaming_session, clear_gpu_cache=clear_gpu_cache)
         if clear_gpu_cache and self._model is not None and supports_native_streaming(self._model):
@@ -764,6 +772,7 @@ class PartialEngine:
                 self._maybe_warn_silent_mic()
                 if not self.is_listening():
                     if self._control_queue.empty():
+                        self._maybe_run_pending_rms_calibration()
                         self._maybe_unload_idle_polisher()
                         self._wake_event.wait(timeout=0.25)
                         self._wake_event.clear()
@@ -911,6 +920,7 @@ class PartialEngine:
             self._pending_audio_blocks.extendleft(reversed(replay))
             # 1B：用户输入打断并丢弃未定稿语音后，复位 Silero 隐状态，避免旧句上下文污染回放帧。
             self._vad.reset()
+            self._pending_ambient_rms.clear()
         logger.debug("utterance discarded before=%.6f replay_blocks=%s", before, len(replay))
 
     def _release_utterance(self) -> None:
@@ -921,6 +931,7 @@ class PartialEngine:
             self._voiced_run_started_at = None
             # 1B：每句定稿释放后复位 Silero 隐状态（句末已经历 0.65~1.5s 静音），防止长会话数值漂移。
             self._vad.reset()
+            self._pending_ambient_rms.clear()
 
     def _maybe_unload_idle_polisher(self) -> None:
         """Worker only: release post-processor LLM weights after prolonged idle to avoid swap thrashing."""
@@ -1144,12 +1155,20 @@ class PartialEngine:
     def _emit_audio_level_if_due(self, block_rms: float, speaking: bool) -> None:
         self._invoke_audio_level_emit(self._prepare_audio_level_emit(block_rms, speaking))
 
-    def _calibrate_noise(self, cfg: AsrConfig) -> None:
+    def _calibrate_noise(self, cfg: AsrConfig, *, stop_on_listen: bool = False) -> bool:
+        """Estimate room noise floor and update active RMS threshold.
+
+        Returns True when backed by real measured samples (or an explicit manual
+        ``vad_rms_threshold > 0``); returns False when startup completed without
+        ambient samples (e.g. Silero zero-wait startup or interrupted idle calibration).
+        """
         if cfg.noise_calibration_seconds <= 0:
             self._measured_noise_floor = 0.0
             self._set_threshold(cfg, 0.0)
+            self._noise_floor_measured = cfg.vad_rms_threshold > 0
+            self._pending_rms_calibration = False
             self._calibrated = True
-            return
+            return self._noise_floor_measured
 
         block_seconds = max(0.005, float(cfg.input_block_seconds))
         target_blocks = max(1, int(round(cfg.noise_calibration_seconds / block_seconds)))
@@ -1191,9 +1210,10 @@ class PartialEngine:
                 len(calibration_rms) < target_blocks
                 and time.perf_counter() < calibration_deadline
                 and not self._stop_event.is_set()
+                and not (stop_on_listen and self.is_listening())
             ):
                 remaining = max(0.0, calibration_deadline - time.perf_counter())
-                timeout = min(0.1, remaining) if remaining > 0 else 0.1
+                timeout = min(0.05 if stop_on_listen else 0.1, remaining) if remaining > 0 else 0.05
                 try:
                     block = self._audio_queue.get(timeout=timeout)
                 except queue.Empty:
@@ -1204,19 +1224,96 @@ class PartialEngine:
 
         # Use 60th percentile rather than 90th so a brief click or cough during
         # the 3s startup calibration cannot inflate the threshold 3x.
+        min_cal_samples = 5 if (self._vad.backend_name == "silero" and not self._recalibrating) else 1
+        has_samples = len(calibration_rms) >= min_cal_samples
+        if calibration_rms:
+            self._ambient_noise_samples.extend(rms for rms in calibration_rms if rms > 0.0)
         measured = float(np.percentile(calibration_rms, 60)) if calibration_rms else 0.0
         self._measured_noise_floor = measured
         self._set_threshold(cfg, measured)
+        self._noise_floor_measured = has_samples or (cfg.vad_rms_threshold > 0)
+        if self._noise_floor_measured:
+            self._pending_rms_calibration = False
         self._calibrated = True
         logger.info(
-            "VAD threshold=%.3f noise_floor=%.4f backend=%s samples=%d buffered_s=%.2f waited_s=%.2f",
+            "VAD threshold=%.3f noise_floor=%.4f backend=%s samples=%d measured=%s buffered_s=%.2f waited_s=%.2f",
             self._active_threshold,
             self._measured_noise_floor,
             self._vad.backend_name,
             len(calibration_rms),
+            self._noise_floor_measured,
             buffered_seconds,
             waited_seconds,
         )
+        return self._noise_floor_measured
+
+    def _apply_rms_fallback_threshold(self, entry: str) -> None:
+        """运行中降级至 RMS 时刷新噪声底门限：优先复用 Silero 确认的环境块，不足则安排空闲补采。"""
+        cfg = self._config
+        self._pending_ambient_rms.clear()
+        if cfg.vad_rms_threshold > 0:
+            self._noise_floor_measured = True
+            self._pending_rms_calibration = False
+            return
+        if self._noise_floor_measured:
+            self._pending_rms_calibration = False
+            return
+
+        min_ambient_samples = 5
+        samples = list(self._ambient_noise_samples)
+        if samples:
+            measured = float(np.percentile(samples, 60))
+            self._measured_noise_floor = measured
+            self._set_threshold(cfg, measured)
+            enough = len(samples) >= min_ambient_samples
+            self._noise_floor_measured = enough
+            self._pending_rms_calibration = (not enough) and (cfg.noise_calibration_seconds > 0)
+            logger.info(
+                "RMS fallback threshold estimated from %d ambient blocks (entry=%s): "
+                "noise_floor=%.4f threshold=%.3f pending_idle_cal=%s",
+                len(samples),
+                entry,
+                self._measured_noise_floor,
+                self._active_threshold,
+                self._pending_rms_calibration,
+            )
+            return
+
+        if cfg.noise_calibration_seconds > 0:
+            self._pending_rms_calibration = True
+            logger.info(
+                "RMS fallback has no measured ambient samples yet (entry=%s); "
+                "keeping threshold=%.3f and scheduling idle calibration",
+                entry,
+                self._active_threshold,
+            )
+
+    def _maybe_run_pending_rms_calibration(self) -> None:
+        """空闲时对运行中降级但缺环境样本的 RMS VAD 补采噪声底；用户一旦开麦立即让出。"""
+        cfg = self._config
+        if (
+            not self._pending_rms_calibration
+            or self._vad.backend_name != "rms"
+            or cfg.vad_rms_threshold > 0
+            or cfg.noise_calibration_seconds <= 0
+            or self.is_listening()
+            or self._stop_event.is_set()
+        ):
+            return
+        self._pending_rms_calibration = False
+        opened_here = False
+        try:
+            if not self.recording_active:
+                self._open_mic_stream()
+                opened_here = True
+            measured = self._calibrate_noise(cfg, stop_on_listen=True)
+            if not measured and self.is_listening() and not self._stop_event.is_set():
+                self._pending_rms_calibration = True
+        except Exception as exc:
+            logger.warning("idle RMS calibration after VAD fallback failed: %s", exc)
+        finally:
+            if opened_here and not self.is_listening():
+                self._close_mic_stream()
 
     def _set_threshold(self, cfg: AsrConfig, measured_noise_floor: float) -> None:
         if cfg.vad_rms_threshold > 0:
@@ -1391,7 +1488,8 @@ class PartialEngine:
                     return False
                 # 1B：必须在确认本帧被正式消费后再送入 VAD（避免退回队列的帧被 Silero LSTM 重复读取）。
                 # Silero 生效时按神经网络人声概率 + 双阈值迟滞判定；RMS 模式下等价于 block_rms >= _active_threshold。
-                # 运行中若 VAD 后端抛错，一次性永久切回 RMS 并对当前块继续判定，绝不中止工作线程。
+                # 运行中若 VAD 后端抛错，一次性永久切回 RMS、用已积累环境噪声块刷新门限，并对当前块继续判定。
+                was_non_rms = self._vad.backend_name != "rms"
                 try:
                     is_speech = self._vad.process_block(
                         block.samples,
@@ -1405,6 +1503,23 @@ class PartialEngine:
                         block_rms=block_rms,
                         rms_threshold=self._active_threshold,
                     ).is_speech
+                else:
+                    if was_non_rms and self._vad.backend_name == "rms":
+                        self._apply_rms_fallback_threshold("process_block")
+                        is_speech = block_rms >= self._active_threshold
+                    elif self._vad.backend_name != "rms":
+                        if not is_speech and block_rms > 0.0 and (
+                            self._utterance is None or self._utterance.silence_run_seconds >= 0.20
+                        ):
+                            if getattr(self._vad, "evaluated_frames", 1) > 0:
+                                if self._pending_ambient_rms:
+                                    self._ambient_noise_samples.extend(self._pending_ambient_rms)
+                                    self._pending_ambient_rms.clear()
+                                self._ambient_noise_samples.append(block_rms)
+                            else:
+                                self._pending_ambient_rms.append(block_rms)
+                        else:
+                            self._pending_ambient_rms.clear()
                 self._pre_roll.append(block)
                 if block_rms == 0:
                     self._silent_seconds += len(block.samples) / float(cfg.sample_rate)
@@ -1844,7 +1959,7 @@ class PartialEngine:
         return blocks[start:]
 
     def _fallback_vad_to_rms(self, entry: str, exc: Exception) -> RmsSpeechDetector:
-        """运行中 VAD 后端抛错时一次性永久切回 RMS，记录可定位告警并保持工作线程存活。"""
+        """运行中 VAD 后端抛错时一次性永久切回 RMS，刷新环境门限并保持工作线程存活。"""
         old_backend = self._vad.backend_name
         logger.warning(
             "VAD backend=%s failed in %s (%s: %s); switching permanently to rms VAD",
@@ -1855,6 +1970,7 @@ class PartialEngine:
         )
         rms = RmsSpeechDetector()
         self._vad = rms
+        self._apply_rms_fallback_threshold(entry)
         return rms
 
     def _blocks_have_speech(self, blocks: list[AudioBlock]) -> bool:
@@ -1870,6 +1986,7 @@ class PartialEngine:
             self._fallback_vad_to_rms("has_speech", exc)
             return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
         if self._vad.backend_name == "rms":
+            self._apply_rms_fallback_threshold("has_speech")
             return any(audio_rms(b.samples) >= self._active_threshold for b in blocks)
         return result
 
