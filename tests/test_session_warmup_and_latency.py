@@ -44,10 +44,10 @@ class SessionWarmupAndLatencyTests(unittest.TestCase):
         cfg = AsrConfig()
         self.assertTrue(cfg.session_warmup_enabled)
         self.assertEqual(cfg.session_warmup_idle_seconds, 30.0)
-        self.assertEqual(cfg.polisher_idle_unload_seconds, 300.0)
+        self.assertEqual(cfg.polisher_idle_unload_seconds, 3600.0)
         self.assertIn("session_warmup=True", cfg.log_summary())
         self.assertIn("session_warmup_idle=30s", cfg.log_summary())
-        self.assertIn("polisher_idle_unload=300s", cfg.log_summary())
+        self.assertIn("polisher_idle_unload=3600s", cfg.log_summary())
 
         apply_env_overrides(
             cfg,
