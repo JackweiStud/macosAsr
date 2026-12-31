@@ -6,7 +6,7 @@
 
 ## Current phase
 
-设置热词框的听写通过主线程 AppKit 事务写入，写入前复核取消、焦点、选区和输入法组字状态，成功后才登记撤销。MLX 缓冲池上限默认 768 MiB，内存指标见[日志约定](LOGGING.md)。
+设置热词框的听写通过主线程 AppKit 事务写入，写入前复核取消、焦点、选区和输入法组字状态，成功后才登记撤销。运行环境已移除 `onnxruntime` / `mlx-audio` / `scipy` / `miniaudio` / `flatbuffers` 五项重依赖，内置 Silero VAD 改为纯 CPU NumPy 推理（`asr/silero_numpy.py`，未知自定义图按需回退 CPU ORT 或 RMS，运行中异常一次性切 RMS 并复用已验证非人声帧估测底噪，严守停听不开麦隐私边界）；Qwen3-ASR 加载期就地 8-bit 量化 `AudioEncoder` 线性层；MLX 缓冲池上限默认 128 MiB 并在启动预热/预载后清池，内存指标与新环境变量见[日志约定](LOGGING.md)。
 
 中文技术单位规范化默认开启，可在 Settings 独立关闭。普通定稿和静音预跑在拼接整句后共用 [unit_normalizer.py](../../asr/unit_normalizer.py)。顺稿和翻译使用规范化后的文本校验量值。见[转换、保护区和预取回归测试](../../tests/test_unit_normalizer.py)。
 
@@ -32,7 +32,7 @@
     - `FloatingHUDController.swift`：新增 `HUDRollingDraftLayout` 与 `anchoredResizedPillOrigin`；跨语种开口说话时从 `188×32pt` 小胶囊锚定底边向上展开为固定 `300×82pt` 黑曜石灵动岛（顶部声波 + `ZH → EN` 角标 + 细分隔线 + 底部 `draftClipView` 2 行固定 `19pt` 行高视窗；前两行静止不动，换行至第 3 行及以上时以 `0.18s easeOut` 逐行平滑上推，零水平字符抖动，停嘴自动收拢回原胶囊）
     - `asr/oral_polisher.py` & `asr/partial_engine.py`：英文/法文译文零容忍残留汉字（`cjk == 0`）、拆分 `_TRANSLATION_META_PREFIXES` 消除「当然/好的/抱歉」自然起句误杀、以结构性技术标识 + 核心品牌 + 用户 `customHotwords` 精准界定保护词；中/英/法翻译提示词升级 `<text>...</text>` 数据隔离与多句长段/第二人称提问 few-shot，严格按序逐句直译、杜绝小模型代答提问或长段擅自汇总，并新增 `answered_question` 与 20+ 汉字防压缩下限护栏、一次携带失败原因的自愈纠偏重试、`max_tokens` 上限升至 `768` 以及无文本泄露的 `raw_len` 指标（164/164 Python 单测 + 16/16 注入自测 + 10/10 HUD 自测 + M4 实机 14/14 长段/提问回归及 26s–29s 真实口述全部一次通过）
 11. **1B 局部底座优化 — Silero ONNX 神经网络 VAD + 可选 CoreAudio 听写自动静音**：
-    - `asr/vad.py` + `asr/partial_engine.py` + `asr/config.py`：引入单线程 CPU `onnxruntime` + `silero_vad.onnx`（~2.2 MB、每 32 ms 帧 ~0.13 ms、零 MLX GPU 竞争），桥接 20 ms 音频块至 512 采样点 + 64 采样点上下文并加入 `0.50/0.35` 双阈值迟滞，精准拦截敲键盘/鼠标/白噪/突发杂音且启动零阻塞校准；显式 `vad_rms_threshold > 0` / `MACOSASR_VAD_BACKEND=rms` 或无依赖时自动无缝回退 RMS，既有流式/断句/顺稿/翻译/注入模块零破坏
+    - `asr/silero_numpy.py` + `asr/vad.py` + `asr/partial_engine.py` + `asr/config.py`：内置轻量 `silero_vad.onnx`（~2.2 MB），现已升级为纯 CPU NumPy + Apple Accelerate BLAS 推理（每 32 ms 帧 ~0.06 ms、零 `onnxruntime` 依赖、零 MLX GPU 竞争；通过 SHA-256 摘要锁定已验证图，未知自定义图按需回退环境内 CPU ORT 或 RMS，就绪前跑探针帧校验并复位，运行中异常一次性切 RMS 且复用已验证非人声帧估测底噪、停听后绝不私自开麦）；桥接 20 ms 音频块至 512 采样点 + 64 采样点上下文并加入 `0.50/0.35` 双阈值迟滞，精准拦截敲键盘/鼠标/白噪/突发杂音且启动零阻塞校准；显式 `vad_rms_threshold > 0` / `MACOSASR_VAD_BACKEND=rms` 时自动无缝回退 RMS，既有流式/断句/顺稿/翻译/注入模块零破坏
     - `MacApp/macosAsrApp/SystemAudioMuter.swift` + `AppConfig.swift` + `SettingsWindowController.swift` + `AppDelegate.swift`：原生 CoreAudio 可选「听写期间自动静音系统外放」开关（默认关闭，不接管用户原本已静音的设备、不支持静音的 HDMI/虚拟声卡静默跳过、听写结束/异常/设置热关/⌘Q 退出均精准还原）
 12. **全链路防偶发卡顿 + 统一三段延迟计时 + 受保护文本注入与手动找回**：
     - `asr/streaming_decoder.py` + `asr/oral_polisher.py` + `asr/partial_engine.py` + `asr_daemon/session.py` + `LiveDictationController.swift`：统一以 `utterance_started_at` 为起点补充 daemon 发出（`emitted_at`）、Swift 收到、首次写入成功 / HUD 草稿分离三段耗时与会话级无草稿/取消/写入失败/无结果汇总；上线按需单次会话预热（Prompt KV + 30s+ 空闲恢复时触摸 `AudioEncoder` 权重页，真实语音到达立即让路；停止听写 300s 后卸载顺稿/翻译模型）、会话内保留 MLX Metal 缓冲池、以及两段式可打断静音推测预跑（`0.32s` 仅先跑极速 ASR，顺稿/翻译推迟至距断句阈值 `0.75s` 内，且队列积压指标入日志）
@@ -89,7 +89,8 @@
 | 实时跨语种听写翻译（中/英/法输出） | ✅ | Settings 与菜单栏热切 `Output Language`（`Chinese` / `English` / `French`）；复用 `Qwen3-1.7B-4bit` 分语种 Prefix KV + 静音期预跑（实测 14/14 零误杀、`final_ms=0.0–0.1ms`）+ 精准术语守卫 + 源语言前文隔离 + 连续外文句间自动补空格 + 设置窗退出防误清热词守卫 + 菜单栏/HUD 语种角标 |
 | P2 回声零提示词恢复 + 窗口双域翻译 | ✅ | 4 槽位 `_PROMPT_KV_CACHE` + `clear_decode_state()` + `~34ms` 零提示词 GPU 回声原地恢复与单句连错降级；基于窗口标题的 `general` / `technical` 双域预缓存翻译 KV（跨点击保留窗口译域）；`Qwen3-ASR-1.7B-8bit` 实机验证 0 回声、100% 预跑命中 |
 | 跨语种灵动岛逐行滚动预览 + 忠实逐句翻译护栏 | ✅ | 跨语种草稿仅在 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚预览（锚定底边向上展开、满 3 行 `0.18s` 上推、目标输入框 0 中文写入/0 退格）；`<text>...</text>` 输入隔离严禁汇总与助手代答 + 译文 `cjk==0` / `answered_question` / 长句防压缩严检 + 自然起句不误杀 + 热词驱动术语保护 + 失败 1 次聚焦重试自愈 |
-| 1B：Silero 神经网络 VAD + 可选 CoreAudio 自动静音 | ✅ | `asr/vad.py` 单线程 CPU `onnxruntime` Silero VAD（双阈值迟滞 + 自动回退 RMS + 启动免等待）与 `SystemAudioMuter.swift` 原生 CoreAudio 听写自动静音/还原开关（默认关闭） |
+| 1B / P0-2：纯 NumPy Silero 神经网络 VAD + 可选 CoreAudio 自动静音 | ✅ | `asr/silero_numpy.py` + `asr/vad.py` 纯 CPU NumPy Silero VAD（SHA-256 校验、就绪探针、双阈值迟滞、运行中一次性切 RMS 与非人声噪声底承接、零 `onnxruntime` 依赖）与 `SystemAudioMuter.swift` 原生 CoreAudio 听写自动静音/还原开关（默认关闭） |
+| 运行环境瘦身 + 8-bit 编码器 + 128 MiB MLX 缓冲池 | ✅ | 移除 `onnxruntime`/`mlx-audio`/`scipy`/`miniaudio`/`flatbuffers`（干净 `.venv` -32.9%）；内联精简 `asr/qwen3_asr_mlx/` 加载器并在 `mx.eval` 前就地 8-bit 量化 `AudioEncoder`（14/14 零差异、1.90× 编码提速）；MLX 缓冲池默认 128 MiB + 启动清池（稳态内存直降 ~1 GB）；修复 `bootstrap_runtime.sh` 裸机无 `uv` 首次引导并补齐 `mlx-audio v0.4.3` 上游 MIT 许可 |
 | 全链路防卡顿 + 受保护文本注入与手动找回 | ✅ | 统一三段延迟计时 + 按需单次会话预热 + 两段式可打断推测预跑 + 会话内保留 Metal 缓冲池；AX/安全输入/焦点/后缀/回读分级防误删与防重复 + 非 AX HUD 预览单次落字 + 60s 内存手动复制找回 |
 | v0.1.0 开源准备 | ✅ | LICENSE、pin deps、CI、双语 README |
 | 移除 xcodeproj | ✅ | 仅 swiftc 构建 |
@@ -154,5 +155,6 @@ Quit（⌘Q）关闭 App **并** shutdown daemon。
 | 2026-12-02 | P2 回声根治与译域自适应：4 槽位 `_PROMPT_KV_CACHE` + 原地 `~34ms` 零提示词 GPU 回声恢复与单句降级（实机 12/12 零回声报警）、窗口感知 `general`/`technical` 双域预缓存翻译（点击清理前文后仍保留窗口译域）、完成 `Qwen3-ASR-1.7B-8bit` 实机验证并同步 README / PROGRESS |
 | 2026-12-03 | 彻底根治跨语种输入框中英混杂：源语言草稿与目标框物理分离（移入 `300×82pt` 灵动岛 HUD 2 行逐行平滑上滚视窗，零水平字符抖动、目标框 0 中文写入/0 退格）、`cjk==0` 零汉字泄漏严检、修复 `meta_prefix` 与普通首字母大写词误杀、热词驱动术语保护与失败 1 次纠偏重试自愈 |
 | 2026-12-30 | 修复热词框听写死锁、提交前取消和撤销误删，补充共享编辑器归属变更回归。Python、Swift 自测与会话集成测试通过。离线预热 0.6B 和 1.7B，均回读到 768 MiB 缓冲池上限。 |
+| 2026-12-31 | 完成运行环境瘦身与内存优化：纯 CPU NumPy Silero VAD 替代 `onnxruntime`、内联精简 `asr/qwen3_asr_mlx/` 并移除 `mlx-audio`/`scipy`/`miniaudio`/`flatbuffers`（干净 `.venv` 483→324 MB，-32.9%）；`AudioEncoder` 加载期就地 8-bit 量化（14/14 逐字零差异、1.90× 提速）；MLX 缓冲池默认调至 128 MiB + 启动清池（1.7B+顺稿稳态内存 4.7→3.7 GiB，-22%）；收口模型加载重试/位宽透传、自定义 VAD 摘要校验与运行时 RMS 兜底（含停听不开麦隐私护栏与按推理帧 `ambient_rms` 估噪）、`bootstrap_runtime.sh` 裸机首次引导与上游 MIT 许可；308 项 Python 单测、Swift 全套自测、隔离全新引导、临时 Release 打包与 Codex 独立复验通过。 |
 
 Agent 交接归档见 [`archive/AGENT_HANDOFF.md`](./archive/AGENT_HANDOFF.md)。
